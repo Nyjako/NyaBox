@@ -27,7 +27,8 @@ class QBit:
 
     def _login(self) -> None:
         r = self._client.post("/auth/login", data={"username": self.user, "password": self.password})
-        if r.status_code != 200 or r.text.strip() != "Ok.":
+        # qBittorrent <= 4.x: 200 + body "Ok."/"Fails.". qBittorrent 5.x: 204 + Set-Cookie, or 401.
+        if r.status_code not in (200, 204) or r.text.strip() == "Fails.":
             raise ServiceError("qBittorrent login failed (wrong password in /etc/nyabox/.env?)")
         self._logged_in = True
 

@@ -213,3 +213,28 @@ def test_change_credentials_only_updates_given_fields(web_client):
     client.post("/api/account/credentials", json={"qbit_username": "bob", "qbit_password": "newqbitpw"})
     assert web.ADMIN_PASSWORD == "changeme"  # untouched
     assert "ADMIN_PASSWORD=changeme" in env_file.read_text()
+
+
+# ------------------------------------------------------------------ qBittorrent client API compat
+def test_qbit_login_accepts_both_api_response_shapes(monkeypatch):
+    import httpx
+
+    from mediactl.clients import QBit
+
+    for status, body in [(200, "Ok."), (204, "")]:  # qBittorrent <= 4.x, and 5.x
+        qbit = QBit(url="http://qbit.invalid", user="admin", password="changeme")
+        monkeypatch.setattr(qbit._client, "post", lambda *a, s=status, b=body, **kw: httpx.Response(s, text=b))
+        qbit._login()  # must not raise
+        assert qbit._logged_in is True
+
+
+def test_qbit_login_rejects_both_api_failure_shapes(monkeypatch):
+    import httpx
+
+    from mediactl.clients import QBit, ServiceError
+
+    for status, body in [(200, "Fails."), (401, "Unauthorized")]:  # qBittorrent <= 4.x, and 5.x
+        qbit = QBit(url="http://qbit.invalid", user="admin", password="wrong")
+        monkeypatch.setattr(qbit._client, "post", lambda *a, s=status, b=body, **kw: httpx.Response(s, text=b))
+        with pytest.raises(ServiceError):
+            qbit._login()
