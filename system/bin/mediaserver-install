@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# mediaserver-install - install the live system to an internal disk.
+#
+# A short wizard: 1) system  2) network & firewall  3) storage  4) confirm -> install.
+# Wipes the chosen disk, installs Arch Linux + the media stack, copies everything configured on the
+# live USB (passwords, storage, firewall, Jellyfin/qBittorrent/dashboard settings) and boots with
+# systemd-boot (UEFI).
+#
+#   mediaserver install                      interactive
+#   mediaserver install --config FILE        answers from a file (see install.conf.example), asks the rest
+#   mediaserver install --config FILE --yes  fully unattended
+#
+# Options: --disk /dev/nvme0n1 --hostname NAME --user NAME --timezone TZ --keymap pl --locale en_US.UTF-8
+set -euo pipefail
+MS_LIB=${MS_LIB:-/usr/local/lib/mediaserver}
+# shellcheck source=../lib/mediaserver/common.sh
+source "$MS_LIB/common.sh"
+# shellcheck source=../lib/mediaserver/storage.sh
+source "$MS_LIB/storage.sh"
+# shellcheck source=../lib/mediaserver/firewall.sh
+source "$MS_LIB/firewall.sh"
+
+DISK="" HOSTNAME_NEW="" USERNAME="" USER_PASSWORD="" TIMEZONE="" KEYMAP="" LOCALE="" ASSUME_YES=0 CONFIG_FILE=""
+TARGET=/install-target
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --config) CONFIG_FILE=$2; shift 2 ;;
+        --disk) DISK=$2; shift 2 ;;
+        --hostname) HOSTNAME_NEW=$2; shift 2 ;;
+        --user) USERNAME=$2; shift 2 ;;
+        --timezone) TIMEZONE=$2; shift 2 ;;
+        --keymap) KEYMAP=$2; shift 2 ;;
+        --locale) LOCALE=$2; shift 2 ;;
+        --yes) ASSUME_YES=1; shift ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        *) die "unknown option $1" ;;
+    esac
+done
+
+[[ $EUID -eq 0 ]] || die "run as root"
+[[ -d /run/archiso ]] || die "this only runs from the live USB"
+[[ -d /sys/firmware/efi ]] || die "boot the USB in UEFI mode (legacy BIOS boot is not supported)"
+ensure_conf
+
+# Answers from a config file: system keys + any mediaserver.conf key.
+if [[ -n $CONFIG_FILE ]]; then
+    [[ -f $CONFIG_FILE ]] || die "$CONFIG_FILE not found"
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+    while IFS= read -r key; do
+        conf_set "$key" "${!key}"
+    done < <(grep -oE '^[A-Z_][A-Z0-9_]*=' "$CONFIG_FILE" | tr -d = | sort -u \
+             | grep -xFf <(grep -oE '^[A-Z_][A-Z0-9_]*=' "$MS_SHARE/mediaserver.conf.default" | tr -d =) || true)
+fi
+interactive() { [[ $ASSUME_YES -ne 1 ]]; }
+step() { echo; echo "${B}== $* ==${N}"; }
+
+# ======================================================================== 1. system
+step "1/4 System"
+live_dev=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
+live_disk=${live_dev:+$(lsblk -no PKNAME "$live_dev" 2>/dev/null || true)}
+echo "Disks:"
+lsblk -dpno NAME,SIZE,MODEL,TRAN | grep -vE '/dev/(loop|sr|zram)' | while read -r line; do
+    name=${line%% *}
+    if [[ -n $live_disk && $name == "/dev/$live_disk" ]]; then echo "  $line   <- this USB stick"; else echo "  $line"; fi
+done
+default_disk=$(lsblk -dpno NAME,TRAN | awk '$2!="usb"{print $1}' | grep -E 'nvme|sd|vd' | grep -v "${live_disk:-^$}" | head -1 || true)
+[[ -n $DISK ]] || DISK=$(ask "Install to disk" "$default_disk")
+[[ -b $DISK ]] || die "$DISK is not a block device"
+[[ -n $live_disk && $DISK == "/dev/$live_disk" ]] && die "that is the USB stick you booted from"
+[[ -n $HOSTNAME_NEW ]] || HOSTNAME_NEW=$( interactive && ask "Hostname" mediaserver || echo mediaserver)
+[[ -n $USERNAME ]] || USERNAME=$( interactive && ask "Your login user" media || echo media)
+[[ -n $TIMEZONE ]] || TIMEZONE=$( interactive && ask "Timezone" Europe/Warsaw || echo Europe/Warsaw)
+[[ -n $KEYMAP ]] || KEYMAP=$( interactive && ask "Console keymap" pl || echo pl)
+[[ -n $LOCALE ]] || LOCALE=$( interactive && ask "Locale" en_US.UTF-8 || echo en_US.UTF-8)
+[[ $USERNAME =~ ^[a-z_][a-z0-9_-]*$ ]] || die "invalid user name"
+[[ $HOSTNAME_NEW =~ ^[a-zA-Z0-9-]{1,63}$ ]] || die "invalid hostname"
+[[ -f /usr/share/zoneinfo/$TIMEZONE ]] || die "unknown timezone $TIMEZONE"
+while [[ -z $USER_PASSWORD ]]; do
+    p1=$(ask_secret "Password for $USERNAME (also used for sudo)")
+    p2=$(ask_secret "Repeat")
+    if [[ -n $p1 && $p1 == "$p2" ]]; then USER_PASSWORD=$p1; else echo "Passwords empty or different, try again."; fi
+done
+
+# ======================================================================== 2. network & firewall
+step "2/4 Network & firewall"
+load_conf
+echo "This machine: $(host_ip)   LAN detected: $(detect_lan)"
+if interactive; then
+    if ask_yn "Enable the firewall (only the ports below are reachable)?" y; then conf_set FIREWALL yes; else conf_set FIREWALL no; fi
+    conf_set SSH_FROM "$(ask "SSH from (lan / any / off)" "$SSH_FROM")"
+    if ask_yn "Make Jellyfin reachable from the internet? (also needs a router port-forward of $JELLYFIN_PORT; most people use a VPN instead)" n; then
+        conf_set JELLYFIN_FROM any; else conf_set JELLYFIN_FROM lan; fi
+    conf_set TORRENT_PORT "$(ask "Torrent listening port (forward it TCP+UDP on your router; UPnP is tried too)" "$TORRENT_PORT")"
+    if ask_yn "Mount USB drives automatically under /mnt/usb/<label>?" y; then conf_set USB_AUTOMOUNT yes; else conf_set USB_AUTOMOUNT no; fi
+fi
+# Freeze "auto" to the subnet seen now, so the installed system doesn't depend on detection at boot.
+load_conf
+if [[ " $LAN_SUBNETS " == *" auto "* ]]; then
+    lan=$(detect_lan)
+    [[ -n $lan ]] && conf_set LAN_SUBNETS "${LAN_SUBNETS/auto/$lan}"
+fi
+fw_status | sed -n '2,$p'
+
+# ======================================================================== 3. storage
+step "3/4 Storage (NAS shares, extra disks)"
+storage_list
+if interactive; then
+    while ask_yn "Add a storage now? (you can always do it later: mediaserver storage add)" "$( [[ -z $(storage_names) ]] && echo y || echo n)"; do
+        storage_add || warn "not mounted - you can fix it after installing"
+        storage_list
+    done
+fi
+
+# ======================================================================== 4. confirm
+step "4/4 Summary"
+cat <<EOF
+  Disk:      $DISK  (WILL BE ERASED)
+  Hostname:  $HOSTNAME_NEW      User: $USERNAME      Timezone: $TIMEZONE   Keymap: $KEYMAP
+  Firewall:  $(load_conf; echo "$FIREWALL")   LAN: $(load_conf; echo "$LAN_SUBNETS")
+  Storage:   $(storage_names | xargs || true)
+EOF
+lsblk "$DISK"
+if interactive; then
+    read -rp "Type YES to erase $DISK and install: " confirm </dev/tty
+    [[ $confirm == YES ]] || die "aborted"
+fi
+
+# ======================================================================== install
+info "Partitioning $DISK"
+umount -R "$TARGET" 2>/dev/null || true
+wipefs -af "$DISK"
+sgdisk --zap-all "$DISK"
+sgdisk -n1:0:+1G -t1:ef00 -c1:EFI -n2:0:0 -t2:8304 -c2:root "$DISK"
+partprobe "$DISK"; udevadm settle
+mapfile -t PARTS < <(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2=="part"{print $1}')
+EFI_PART=${PARTS[0]}; ROOT_PART=${PARTS[1]}
+mkfs.fat -F32 -n EFI "$EFI_PART"
+mkfs.ext4 -F -L mediaserver "$ROOT_PART"
+mkdir -p "$TARGET"
+mount "$ROOT_PART" "$TARGET"
+mount --mkdir -o fmask=0077,dmask=0077 "$EFI_PART" "$TARGET/boot"
+
+info "Installing packages (needs internet)"
+mapfile -t PKGS < <(grep -vE '^\s*(#|$)' "$MS_SHARE/install-packages.txt")
+pacstrap -K "$TARGET" "${PKGS[@]}"
+genfstab -U "$TARGET" >> "$TARGET/etc/fstab"
+
+info "Installing media server files + git checkout (/opt/mediaserver/src)"
+[[ -x $SRC_DIR/deploy.sh ]] || die "$SRC_DIR is missing on this live system"
+"$SRC_DIR/deploy.sh" "$TARGET" --with-src
+
+info "Copying configuration from the live system"
+systemctl stop mediaserver.service 2>/dev/null || true
+cp -a "$ETC_DIR" "$TARGET/etc/"
+[[ -d $DATA_DIR ]] && cp -a "$DATA_DIR" "$TARGET/srv/"
+install -d -o "$MEDIA_UID" -g "$MEDIA_GID" -m 775 "$TARGET/srv/media" "$TARGET/srv/downloads" "$TARGET/srv/scratch"
+cp -a /etc/systemd/network/. "$TARGET/etc/systemd/network/" 2>/dev/null || true
+
+info "Configuring the new system"
+ROOT_UUID=$(blkid -s UUID -o value "$ROOT_PART")
+arch-chroot "$TARGET" /usr/bin/env \
+    HOSTNAME_NEW="$HOSTNAME_NEW" USERNAME="$USERNAME" TIMEZONE="$TIMEZONE" KEYMAP="$KEYMAP" \
+    LOCALE="$LOCALE" ROOT_UUID="$ROOT_UUID" \
+    /bin/bash -euo pipefail <<'CHROOT'
+ln -sf "/usr/share/zoneinfo/$TIMEZONE" /etc/localtime
+hwclock --systohc || true
+sed -i "s/^#\(${LOCALE} \)/\1/" /etc/locale.gen
+grep -q "^${LOCALE} " /etc/locale.gen || echo "${LOCALE} UTF-8" >> /etc/locale.gen
+locale-gen
+echo "LANG=$LOCALE" > /etc/locale.conf
+echo "KEYMAP=$KEYMAP" > /etc/vconsole.conf
+echo "$HOSTNAME_NEW" > /etc/hostname
+printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 %s.localdomain %s\n' "$HOSTNAME_NEW" "$HOSTNAME_NEW" > /etc/hosts
+
+# uid 1000 = the uid all containers run as, so files are shared cleanly
+useradd -m -u 1000 -U -G wheel,docker,video,render -s /bin/bash "$USERNAME"
+echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/10-wheel
+chmod 440 /etc/sudoers.d/10-wheel
+passwd -l root
+chown -R "$USERNAME:$USERNAME" /opt/mediaserver/src
+git config --system --add safe.directory /opt/mediaserver/src
+
+if ! ls /etc/systemd/network/*.network >/dev/null 2>&1; then
+    printf '[Match]\nType=ether\nKind=!*\n\n[Network]\nDHCP=yes\nMulticastDNS=yes\n' > /etc/systemd/network/20-wired.network
+fi
+mkdir -p /etc/systemd/resolved.conf.d
+printf '[Resolve]\nMulticastDNS=yes\n' > /etc/systemd/resolved.conf.d/mdns.conf   # http://<hostname>.local
+
+bootctl --esp-path=/boot install
+printf 'default mediaserver.conf\ntimeout 2\neditor no\n' > /boot/loader/loader.conf
+cat > /boot/loader/entries/mediaserver.conf <<EOF
+title   Mediaserver (Arch Linux)
+linux   /vmlinuz-linux
+initrd  /intel-ucode.img
+initrd  /initramfs-linux.img
+options root=UUID=$ROOT_UUID rw quiet
+EOF
+sed -e 's/initramfs-linux.img/initramfs-linux-fallback.img/' -e 's/ quiet$//' -e 's/^title .*/title   Mediaserver (fallback)/' \
+    /boot/loader/entries/mediaserver.conf > /boot/loader/entries/mediaserver-fallback.conf
+
+systemctl enable systemd-networkd systemd-resolved systemd-timesyncd sshd docker fstrim.timer \
+    systemd-boot-update.service mediaserver-firewall.service mediaserver.service
+# storage units (generated from /etc/mediaserver/storage, enabled, mounted on first boot)
+mediaserver storage apply --no-start
+CHROOT
+
+echo "$USERNAME:$USER_PASSWORD" | arch-chroot "$TARGET" chpasswd
+ln -sf ../run/systemd/resolve/stub-resolv.conf "$TARGET/etc/resolv.conf"
+# SSH keys you used on the live system (e.g. dev builds) work for your user too
+if [[ -s /root/.ssh/authorized_keys ]]; then
+    install -d -m 700 "$TARGET/home/$USERNAME/.ssh"
+    install -m 600 /root/.ssh/authorized_keys "$TARGET/home/$USERNAME/.ssh/authorized_keys"
+    arch-chroot "$TARGET" chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh"
+fi
+
+sync
+umount -R "$TARGET"
+echo
+info "Installed. Remove the USB stick and reboot:  reboot"
+echo "First boot downloads the containers again (a few minutes). Then: http://$HOSTNAME_NEW.local/"
+echo "SSH: ssh $USERNAME@$HOSTNAME_NEW.local    Update later: sudo mediaserver self-update"

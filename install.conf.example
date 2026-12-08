@@ -1,0 +1,16 @@
+# Answers for `mediaserver install --config install.conf` (add --yes for no questions at all).
+# Anything left out is asked interactively.
+DISK="/dev/nvme0n1"
+HOSTNAME_NEW="mediaserver"
+USERNAME="media"
+# USER_PASSWORD="..."        # leave commented to be asked (keeps it out of files)
+TIMEZONE="Europe/Warsaw"
+KEYMAP="pl"
+LOCALE="en_US.UTF-8"
+
+# Any setting from mediaserver.conf can go here too:
+FIREWALL="yes"
+SSH_FROM="lan"
+JELLYFIN_FROM="lan"
+TORRENT_PORT="6881"
+USB_AUTOMOUNT="yes"
