@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# nyabox (alias: nya) - command dispatcher.
+# Each command is a file: /usr/local/lib/nyabox/commands/<name>.sh  (from the git repo)
+#                    or:  /etc/nyabox/commands/<name>.sh            (your local additions)
+# A command file defines main() and has a "# help: ..." line for `nyabox help`.
+set -euo pipefail
+MS_LIB=${MS_LIB:-/usr/local/lib/nyabox}
+# shellcheck source=../lib/nyabox/common.sh
+source "$MS_LIB/common.sh"
+
+cmd=${1:-help}
+[[ $# -gt 0 ]] && shift
+case $cmd in   # old names / shortcuts
+    nas-add) cmd=storage; set -- add smb "$@" ;;
+    nas-list) cmd=storage; set -- list ;;
+    nas-remove) cmd=storage; set -- remove "$@" ;;
+    -h|--help) cmd=help ;;
+esac
+[[ $cmd =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid command name"
+
+file=""
+for dir in "$MS_LIB/commands" "$ETC_DIR/commands"; do
+    [[ -f $dir/$cmd.sh ]] && { file=$dir/$cmd.sh; break; }
+done
+[[ -n $file ]] || { echo "unknown command: $cmd" >&2; cmd=help; file=$MS_LIB/commands/help.sh; }
+
+MS_CMD=$cmd
+# shellcheck disable=SC1090
+source "$file"
+main "$@"

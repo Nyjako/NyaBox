@@ -1,0 +1,495 @@
+"""Admin dashboard API + static UI."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import os
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import db, system
+from .clients import Jellyfin, QBit, ServiceError
+from .encoder import EncodeError, restore_from_trash
+from .scanner import is_candidate, queue_paths
+
+log = logging.getLogger("mediactl.web")
+STATIC = Path(__file__).parent / "static"
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+SECRET = (os.environ.get("SESSION_SECRET") or ADMIN_PASSWORD or "dev").encode()
+COOKIE = "mediactl_session"
+SESSION_DAYS = 30
+BROWSE_ROOTS = ("/srv", "/mnt")
+
+qbit = QBit()
+jellyfin = Jellyfin()
+
+
+def _init_qbit():
+    for _ in range(30):
+        try:
+            qbit.ensure_prefs()
+            log.info("qBittorrent preferences applied (RSS auto-download on)")
+            return
+        except ServiceError:
+            time.sleep(10)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    db.conn()
+    threading.Thread(target=_init_qbit, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="mediactl", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+# ------------------------------------------------------------------ auth
+def _sign(exp: int) -> str:
+    return hmac.new(SECRET, str(exp).encode(), hashlib.sha256).hexdigest()
+
+
+def make_token() -> str:
+    exp = int(time.time()) + SESSION_DAYS * 86400
+    return f"{exp}.{_sign(exp)}"
+
+
+def valid_token(tok: str | None) -> bool:
+    if not tok or "." not in tok:
+        return False
+    exp, sig = tok.split(".", 1)
+    return exp.isdigit() and int(exp) > time.time() and hmac.compare_digest(sig, _sign(int(exp)))
+
+
+def auth(request: Request) -> None:
+    if not ADMIN_PASSWORD:
+        return  # dev mode
+    if not valid_token(request.cookies.get(COOKIE)):
+        raise HTTPException(401, "login required")
+
+
+class Login(BaseModel):
+    password: str
+
+
+@app.post("/api/login")
+def login(body: Login, response: Response):
+    if not ADMIN_PASSWORD or hmac.compare_digest(body.password, ADMIN_PASSWORD):
+        response.set_cookie(COOKIE, make_token(), max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax")
+        return {"ok": True}
+    time.sleep(1.5)
+    raise HTTPException(401, "wrong password")
+
+
+@app.post("/api/logout")
+def logout(response: Response):
+    response.delete_cookie(COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True}
+
+
+def _svc(fn) -> Any:
+    try:
+        return fn()
+    except ServiceError as e:
+        raise HTTPException(502, str(e)) from e
+
+
+# ------------------------------------------------------------------ overview
+@app.get("/api/overview", dependencies=[Depends(auth)])
+def overview():
+    s = db.get_settings()
+    snap = system.snapshot(s["library_roots"])
+    snap["hostname"] = os.environ.get("HOST_NAME") or snap["hostname"]
+    services = {}
+    try:
+        info = jellyfin.public_info()
+        services["jellyfin"] = {"ok": True, "version": info.get("Version")}
+    except ServiceError as e:
+        services["jellyfin"] = {"ok": False, "error": str(e)}
+    try:
+        services["qbittorrent"] = {"ok": True, "version": qbit.version()}
+    except ServiceError as e:
+        services["qbittorrent"] = {"ok": False, "error": str(e)}
+    worker = db.get_state("worker", {}) or {}
+    services["worker"] = {"ok": time.time() - worker.get("heartbeat", 0) < 120, "blocked": worker.get("blocked")}
+
+    counts = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) n FROM jobs GROUP BY status")}
+    running = db.q1("SELECT * FROM jobs WHERE status IN ('running','paused','canceling') ORDER BY started DESC LIMIT 1")
+    saved = db.q1("SELECT COALESCE(SUM(size_before-size_after),0) s, COUNT(*) n FROM jobs WHERE status='done'")
+    try:
+        torrents = qbit.torrents()
+        tstats = {"total": len(torrents),
+                  "downloading": sum(1 for t in torrents if t["state"] in ("downloading", "metaDL", "forcedDL", "stalledDL")),
+                  "dl_rate": sum(t.get("dlspeed", 0) for t in torrents),
+                  "up_rate": sum(t.get("upspeed", 0) for t in torrents)}
+    except ServiceError:
+        tstats = None
+    return {
+        "system": snap, "services": services,
+        "streams": jellyfin.sessions(s["jellyfin_api_key"]), "has_jellyfin_key": bool(s["jellyfin_api_key"]),
+        "queue": counts, "running": running, "saved": saved, "torrents": tstats,
+        "scan": db.get_state("scan", {}), "last_scan": db.get_state("last_scan", 0),
+        "encoding_paused": db.get_state("encoding_paused", False),
+        "live": os.path.isdir("/run/archiso") or os.environ.get("LIVE") == "1",
+        "ports": {"jellyfin": os.environ.get("JELLYFIN_PORT", "8096"),
+                  "qbittorrent": os.environ.get("QBIT_WEBUI_PORT", "8080")},
+    }
+
+
+# ------------------------------------------------------------------ library
+@app.get("/api/library", dependencies=[Depends(auth)])
+def library(filter: str = "candidates", search: str = "", offset: int = 0, limit: int = 200):
+    s = db.get_settings()
+    rows = db.q("SELECT * FROM files ORDER BY path")
+    if search:
+        needle = search.lower()
+        rows = [r for r in rows if needle in r["path"].lower()]
+    if filter == "candidates":
+        rows = [r for r in rows if is_candidate(r, s)]
+    elif filter == "hevc":
+        rows = [r for r in rows if r["codec"] in s["skip_codecs"]]
+    elif filter == "errors":
+        rows = [r for r in rows if r["error"]]
+    active = {r["path"]: r["status"] for r in db.q(
+        "SELECT path, status FROM jobs WHERE status IN ('queued','running','paused','canceling')")}
+    for r in rows:
+        r["job"] = active.get(r["path"])
+    total_size = sum(r["size"] or 0 for r in rows)
+    all_rows = db.q1("SELECT COUNT(*) n, COALESCE(SUM(size),0) s FROM files")
+    by_codec = db.q("SELECT codec, COUNT(*) n, COALESCE(SUM(size),0) s FROM files GROUP BY codec ORDER BY s DESC")
+    return {"rows": rows[offset:offset + limit], "count": len(rows), "size": total_size,
+            "library": all_rows, "by_codec": by_codec, "scan": db.get_state("scan", {}),
+            "last_scan": db.get_state("last_scan", 0)}
+
+
+@app.get("/api/scan", dependencies=[Depends(auth)])
+def scan_state():
+    return {"scan": db.get_state("scan", {}), "last_scan": db.get_state("last_scan", 0)}
+
+
+@app.post("/api/library/scan", dependencies=[Depends(auth)])
+def request_scan():
+    db.set_state("scan_requested", True)
+    return {"ok": True}
+
+
+class QueueReq(BaseModel):
+    paths: list[str] = []
+    all_candidates: bool = False
+    priority: int = 0
+
+
+@app.post("/api/queue", dependencies=[Depends(auth)])
+def queue(req: QueueReq):
+    paths = req.paths
+    if req.all_candidates:
+        s = db.get_settings()
+        paths = [r["path"] for r in db.q("SELECT * FROM files ORDER BY size DESC") if is_candidate(r, s)]
+    known = {r["path"] for r in db.q("SELECT path FROM files")}
+    paths = [p for p in paths if p in known]
+    return {"added": queue_paths(paths, req.priority)}
+
+
+# ------------------------------------------------------------------ jobs
+@app.get("/api/jobs", dependencies=[Depends(auth)])
+def jobs():
+    active = db.q("""SELECT * FROM jobs WHERE status IN ('queued','running','paused','canceling')
+                     ORDER BY CASE status WHEN 'queued' THEN 1 ELSE 0 END, priority DESC, id""")
+    history = db.q("SELECT * FROM jobs WHERE status IN ('done','failed','canceled','skipped') ORDER BY finished DESC LIMIT 100")
+    worker = db.get_state("worker", {}) or {}
+    return {"active": active, "history": history, "blocked": worker.get("blocked"),
+            "encoding_paused": db.get_state("encoding_paused", False)}
+
+
+@app.post("/api/jobs/{jid}/cancel", dependencies=[Depends(auth)])
+def cancel_job(jid: int):
+    j = db.q1("SELECT status FROM jobs WHERE id=?", (jid,))
+    if not j:
+        raise HTTPException(404)
+    if j["status"] == "queued":
+        db.ex("UPDATE jobs SET status='canceled', finished=? WHERE id=?", (time.time(), jid))
+    elif j["status"] in ("running", "paused"):
+        db.ex("UPDATE jobs SET status='canceling' WHERE id=?", (jid,))
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{jid}/retry", dependencies=[Depends(auth)])
+def retry_job(jid: int):
+    j = db.q1("SELECT path FROM jobs WHERE id=?", (jid,))
+    if not j:
+        raise HTTPException(404)
+    db.ex("UPDATE files SET note=NULL WHERE path=?", (j["path"],))
+    return {"added": queue_paths([j["path"]], priority=1)}
+
+
+@app.post("/api/jobs/{jid}/top", dependencies=[Depends(auth)])
+def top_job(jid: int):
+    top = db.q1("SELECT COALESCE(MAX(priority),0) p FROM jobs WHERE status='queued'")["p"]
+    db.ex("UPDATE jobs SET priority=? WHERE id=? AND status='queued'", (top + 1, jid))
+    return {"ok": True}
+
+
+@app.delete("/api/jobs/history", dependencies=[Depends(auth)])
+def clear_history():
+    db.ex("DELETE FROM jobs WHERE status IN ('done','failed','canceled','skipped')")
+    return {"ok": True}
+
+
+class PauseReq(BaseModel):
+    paused: bool
+
+
+@app.post("/api/encoding/pause", dependencies=[Depends(auth)])
+def pause_encoding(req: PauseReq):
+    db.set_state("encoding_paused", req.paused)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ trash
+@app.get("/api/trash", dependencies=[Depends(auth)])
+def trash():
+    s = db.get_settings()
+    rows = db.q("SELECT * FROM trash ORDER BY created DESC")
+    for r in rows:
+        r["expires"] = r["created"] + s["keep_originals_days"] * 86400
+    return {"rows": rows, "size": sum(r["size"] or 0 for r in rows)}
+
+
+@app.post("/api/trash/{tid}/restore", dependencies=[Depends(auth)])
+def trash_restore(tid: int):
+    try:
+        return {"restored": restore_from_trash(tid)}
+    except (EncodeError, OSError) as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.delete("/api/trash/{tid}", dependencies=[Depends(auth)])
+def trash_delete(tid: int):
+    r = db.q1("SELECT * FROM trash WHERE id=?", (tid,))
+    if not r:
+        raise HTTPException(404)
+    if os.path.exists(r["trash_path"]):
+        os.remove(r["trash_path"])
+    db.ex("DELETE FROM trash WHERE id=?", (tid,))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ RSS (stored in qBittorrent)
+@app.get("/api/rss", dependencies=[Depends(auth)])
+def rss_list():
+    feeds = _svc(qbit.feeds)
+    rules = _svc(qbit.rules)
+    out = []
+    for name, rule in rules.items():
+        urls = rule.get("affectedFeeds") or []
+        feed = next(({"name": fname, **f} for fname, f in feeds.items() if f.get("url") in urls), None)
+        save = (rule.get("torrentParams") or {}).get("save_path") or rule.get("savePath") or ""
+        out.append({
+            "name": name, "enabled": rule.get("enabled", True), "save_path": save,
+            "must_contain": rule.get("mustContain", ""), "must_not_contain": rule.get("mustNotContain", ""),
+            "use_regex": rule.get("useRegex", False), "last_match": rule.get("lastMatch", ""),
+            "feed_url": urls[0] if urls else "", "feed_name": feed["name"] if feed else None,
+            "articles": len(feed.get("articles", [])) if feed else 0,
+            "has_error": feed.get("hasError", False) if feed else False,
+            "last_build": feed.get("lastBuildDate") if feed else None,
+        })
+    ruled_urls = {u for r in rules.values() for u in (r.get("affectedFeeds") or [])}
+    orphan = [{"name": n, "url": f.get("url")} for n, f in feeds.items() if f.get("url") not in ruled_urls]
+    return {"rules": out, "orphan_feeds": orphan}
+
+
+class RssReq(BaseModel):
+    name: str
+    url: str
+    save_path: str
+    must_contain: str = ""
+    must_not_contain: str = ""
+    use_regex: bool = False
+    enabled: bool = True
+
+
+def _check_dir(path: str) -> str:
+    p = os.path.normpath(path)
+    if not p.startswith(BROWSE_ROOTS):
+        raise HTTPException(400, "folder must be under /srv or /mnt")
+    return p
+
+
+@app.post("/api/rss", dependencies=[Depends(auth)])
+def rss_add(req: RssReq):
+    name = req.name.strip().replace("\\", "-")
+    if not name or not req.url.startswith(("http://", "https://")):
+        raise HTTPException(400, "name and an http(s) feed URL are required")
+    save = _check_dir(req.save_path)
+    os.makedirs(save, exist_ok=True)
+    feeds = _svc(qbit.feeds)
+    existing = next((n for n, f in feeds.items() if f.get("url") == req.url), None)
+    if not existing:
+        _svc(lambda: qbit.add_feed(req.url, name))
+    _svc(qbit.ensure_prefs)
+    _svc(lambda: qbit.set_rule(name, req.url, save, req.must_contain, req.must_not_contain,
+                               req.use_regex, req.enabled))
+    return {"ok": True}
+
+
+@app.delete("/api/rss/{name}", dependencies=[Depends(auth)])
+def rss_delete(name: str, remove_feed: bool = True):
+    rules = _svc(qbit.rules)
+    rule = rules.get(name)
+    _svc(lambda: qbit.remove_rule(name))
+    if remove_feed and rule:
+        urls = set(rule.get("affectedFeeds") or [])
+        still_used = {u for n, r in rules.items() if n != name for u in (r.get("affectedFeeds") or [])}
+        for fname, f in _svc(qbit.feeds).items():
+            if f.get("url") in urls - still_used:
+                _svc(lambda fname=fname: qbit.remove_item(fname))
+    return {"ok": True}
+
+
+@app.post("/api/rss/{name}/preview", dependencies=[Depends(auth)])
+def rss_preview(name: str):
+    rules = _svc(qbit.rules)
+    feeds = _svc(qbit.feeds)
+    urls = (rules.get(name) or {}).get("affectedFeeds") or []
+    for fname, f in feeds.items():
+        if f.get("url") in urls:
+            _svc(lambda fname=fname: qbit.refresh_feed(fname))
+    time.sleep(2)
+    return {"matches": _svc(lambda: qbit.matching(name))}
+
+
+# ------------------------------------------------------------------ torrents
+@app.get("/api/torrents", dependencies=[Depends(auth)])
+def torrents():
+    keys = ("hash", "name", "progress", "dlspeed", "upspeed", "state", "save_path", "size", "eta",
+            "ratio", "added_on", "num_seeds", "num_leechs")
+    return [{k: t.get(k) for k in keys} for t in _svc(qbit.torrents)]
+
+
+class TorrentAdd(BaseModel):
+    magnet: str
+    save_path: str = ""
+
+
+@app.post("/api/torrents", dependencies=[Depends(auth)])
+def torrent_add(req: TorrentAdd):
+    if not req.magnet.startswith(("magnet:", "http://", "https://")):
+        raise HTTPException(400, "paste a magnet link or .torrent URL")
+    save = _check_dir(req.save_path) if req.save_path else None
+    if save:
+        os.makedirs(save, exist_ok=True)
+    _svc(lambda: qbit.add_magnet(req.magnet, save))
+    return {"ok": True}
+
+
+@app.post("/api/torrents/{h}/{action}", dependencies=[Depends(auth)])
+def torrent_action(h: str, action: str):
+    if action in ("pause", "resume"):
+        _svc(lambda: qbit.set_paused(h, action == "pause"))
+    elif action in ("delete", "delete-files"):
+        _svc(lambda: qbit.delete(h, action == "delete-files"))
+    else:
+        raise HTTPException(400, "unknown action")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ qBittorrent settings
+# Preferences the dashboard may change (qBittorrent WebUI API names). The listening port is owned by
+# /etc/nyabox/nyabox.conf (firewall + port mapping), so it is shown but not editable here.
+QBIT_PREFS = {
+    "dl_limit": int, "up_limit": int, "alt_dl_limit": int, "alt_up_limit": int,
+    "scheduler_enabled": bool, "schedule_from_hour": int, "schedule_from_min": int,
+    "schedule_to_hour": int, "schedule_to_min": int, "scheduler_days": int,
+    "queueing_enabled": bool, "max_active_downloads": int, "max_active_uploads": int, "max_active_torrents": int,
+    "max_ratio_enabled": bool, "max_ratio": float, "max_seeding_time_enabled": bool, "max_seeding_time": int,
+    "max_ratio_act": int, "upnp": bool, "dht": bool, "pex": bool, "lsd": bool, "encryption": int,
+    "max_connec": int, "max_uploads": int,
+}
+QBIT_READONLY = ("listen_port", "save_path")
+
+
+@app.get("/api/qbit/prefs", dependencies=[Depends(auth)])
+def qbit_prefs():
+    p = _svc(qbit.preferences)
+    return {k: p.get(k) for k in (*QBIT_PREFS, *QBIT_READONLY)}
+
+
+@app.put("/api/qbit/prefs", dependencies=[Depends(auth)])
+def qbit_set_prefs(values: dict[str, Any]):
+    clean = {}
+    for k, v in values.items():
+        if k not in QBIT_PREFS:
+            continue
+        try:
+            clean[k] = QBIT_PREFS[k](v)
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, f"{k}: {e}") from e
+        if QBIT_PREFS[k] in (int, float) and clean[k] < -1:
+            raise HTTPException(400, f"{k} must be >= -1")
+    _svc(lambda: qbit.set_preferences(clean))
+    return qbit_prefs()
+
+
+@app.get("/api/qbit/transfer", dependencies=[Depends(auth)])
+def qbit_transfer():
+    return _svc(qbit.transfer_info)
+
+
+@app.post("/api/qbit/altspeed", dependencies=[Depends(auth)])
+def qbit_altspeed():
+    _svc(qbit.toggle_alt_speed)
+    return _svc(qbit.transfer_info)
+
+
+# ------------------------------------------------------------------ folders + settings
+@app.get("/api/dirs", dependencies=[Depends(auth)])
+def dirs(path: str = "/srv/media"):
+    p = _check_dir(path)
+    if not os.path.isdir(p):
+        return {"path": p, "dirs": [], "exists": False}
+    try:
+        names = sorted(e.name for e in os.scandir(p) if e.is_dir() and not e.name.startswith((".", "@", "#")))
+    except OSError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"path": p, "dirs": names, "exists": True}
+
+
+@app.get("/api/settings", dependencies=[Depends(auth)])
+def get_settings():
+    s = db.get_settings()
+    s["_qbit_user"] = os.environ.get("QBIT_USERNAME", "admin")
+    s["_qbit_port"] = os.environ.get("QBIT_WEBUI_PORT", "8080")
+    s["_jellyfin_port"] = os.environ.get("JELLYFIN_PORT", "8096")
+    s["_qbit_password"] = os.environ.get("QBIT_PASSWORD", "")
+    return s
+
+
+@app.put("/api/settings", dependencies=[Depends(auth)])
+def put_settings(values: dict[str, Any]):
+    try:
+        return db.set_settings(values)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e)) from e
+
+
+# ------------------------------------------------------------------ static UI
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html")
+
+
+app.mount("/", StaticFiles(directory=STATIC), name="static")

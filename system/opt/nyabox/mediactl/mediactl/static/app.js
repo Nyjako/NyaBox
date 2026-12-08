@@ -1,0 +1,521 @@
+"use strict";
+// ---------------------------------------------------------------- helpers
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const main = $("#main");
+let timer = null;
+let view = null;
+
+function bytes(n, dec = 1) {
+  if (n == null) return "–";
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; n = Number(n);
+  while (Math.abs(n) >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i ? dec : 0)} ${u[i]}`;
+}
+const rate = (n) => bytes(n) + "/s";
+function dur(s) {
+  if (s == null || !isFinite(s)) return "–";
+  s = Math.max(0, Math.round(s));
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  if (d) return `${d}d ${h}h`; if (h) return `${h}h ${m}m`; if (m) return `${m}m`; return `${s}s`;
+}
+const ago = (t) => t ? dur(Date.now() / 1000 - t) + " ago" : "never";
+const pctBar = (p, cls = "") => `<div class="bar ${cls || (p > 90 ? "bad" : p > 75 ? "warn" : "")}"><i style="width:${Math.min(100, p || 0)}%"></i></div>`;
+const fileName = (p) => p.split("/").pop();
+const dirName = (p) => p.split("/").slice(0, -1).join("/");
+function pathCell(p) { return `<td class="path">${esc(fileName(p))}<div class="dir">${esc(dirName(p))}</div></td>`; }
+
+function toast(msg, bad = false) {
+  const d = document.createElement("div"); d.textContent = msg; if (bad) d.className = "bad";
+  $("#toast").append(d); setTimeout(() => d.remove(), 4000);
+}
+
+async function api(path, opts = {}) {
+  const o = { headers: {}, ...opts };
+  if (o.body && typeof o.body !== "string") { o.body = JSON.stringify(o.body); o.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(path, o);
+  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error("login required"); }
+  const data = r.headers.get("content-type")?.includes("json") ? await r.json() : await r.text();
+  if (!r.ok) throw new Error(data?.detail || data || r.statusText);
+  return data;
+}
+async function act(fn, okMsg) {
+  try { const r = await fn(); if (okMsg) toast(okMsg); return r; } catch (e) { toast(e.message, true); }
+}
+
+// ---------------------------------------------------------------- login
+function showLogin() { $("#login").classList.remove("hidden"); $("#loginPw").focus(); clearInterval(timer); }
+$("#loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/login", { method: "POST", body: { password: $("#loginPw").value } });
+    $("#login").classList.add("hidden"); $("#loginErr").textContent = ""; // ---------------------------------------------------------------- qBittorrent settings card
+async function qbitSettings() {
+  let p;
+  try { p = await api("/api/qbit/prefs"); } catch (e) { $("#qfb").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  const kib = (n) => Math.round((n || 0) / 1024);
+  const hm = (h, m) => `${String(h ?? 0).padStart(2, "0")}:${String(m ?? 0).padStart(2, "0")}`;
+  const chk = (k, label) => `<label><input type="checkbox" name="${k}" ${p[k] ? "checked" : ""}> ${label}</label>`;
+  const num = (k, label, v, help = "") => `<div><label>${label}</label><input type="number" min="0" step="any" name="${k}" value="${v}">${help ? `<div class="help">${help}</div>` : ""}</div>`;
+  const sel = (k, label, opts) => `<div><label>${label}</label><select name="${k}">${opts.map(([v, t]) => `<option value="${v}" ${p[k] == v ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
+  $("#qfb").outerHTML = `<div class="form">
+    <h3 class="full">Speed limits (KiB/s, 0 = unlimited)</h3>
+    ${num("dl_limit", "Download", kib(p.dl_limit))}${num("up_limit", "Upload", kib(p.up_limit))}
+    ${num("alt_dl_limit", "Slow mode download", kib(p.alt_dl_limit))}${num("alt_up_limit", "Slow mode upload", kib(p.alt_up_limit))}
+    <div class="full">${chk("scheduler_enabled", "Switch to slow mode automatically")}</div>
+    <div><label>From</label><input name="sched_from" value="${hm(p.schedule_from_hour, p.schedule_from_min)}"></div>
+    <div><label>To</label><input name="sched_to" value="${hm(p.schedule_to_hour, p.schedule_to_min)}"></div>
+    ${sel("scheduler_days", "Days", [[0, "Every day"], [1, "Weekdays"], [2, "Weekends"], [3, "Monday"], [4, "Tuesday"], [5, "Wednesday"], [6, "Thursday"], [7, "Friday"], [8, "Saturday"], [9, "Sunday"]])}
+    <h3 class="full">Queue</h3>
+    <div class="full">${chk("queueing_enabled", "Limit how many torrents run at once")}</div>
+    ${num("max_active_downloads", "Active downloads", p.max_active_downloads)}${num("max_active_uploads", "Active uploads", p.max_active_uploads)}
+    ${num("max_active_torrents", "Active torrents", p.max_active_torrents)}
+    <h3 class="full">Seeding</h3>
+    <div>${chk("max_ratio_enabled", "Stop at ratio")}<input type="number" min="0" step="0.1" name="max_ratio" value="${p.max_ratio < 0 ? 2 : p.max_ratio}"></div>
+    <div>${chk("max_seeding_time_enabled", "Stop after (minutes)")}<input type="number" min="0" name="max_seeding_time" value="${p.max_seeding_time < 0 ? 1440 : p.max_seeding_time}"></div>
+    ${sel("max_ratio_act", "Then", [[0, "Stop torrent"], [1, "Remove torrent (keep files)"], [3, "Remove torrent and files"], [2, "Super seeding"]])}
+    <h3 class="full">Network</h3>
+    <div><label>Listening port</label><input value="${p.listen_port}" disabled><div class="help">Change TORRENT_PORT in /etc/nyabox/nyabox.conf, then <code>nyabox apply</code> (keeps firewall + port mapping in sync).</div></div>
+    ${sel("encryption", "Encryption", [[0, "Prefer encryption"], [1, "Require encryption"], [2, "Disable encryption"]])}
+    ${num("max_connec", "Max connections", p.max_connec)}
+    <div class="full row">${chk("upnp", "UPnP / NAT-PMP (ask the router to open the port)")} ${chk("dht", "DHT")} ${chk("pex", "PeX")} ${chk("lsd", "Local peer discovery")}</div>
+    <div class="full"><button class="primary" type="submit">Save qBittorrent settings</button></div></div>`;
+  $("#qf").onsubmit = async (e) => {
+    e.preventDefault();
+    const el = e.target.elements, b = {};
+    for (const k of ["dl_limit", "up_limit", "alt_dl_limit", "alt_up_limit"]) b[k] = Math.round(Number(el[k].value) * 1024);
+    for (const k of ["max_active_downloads", "max_active_uploads", "max_active_torrents", "max_seeding_time", "max_connec", "scheduler_days", "max_ratio_act", "encryption"]) b[k] = Number(el[k].value);
+    b.max_ratio = Number(el.max_ratio.value);
+    for (const k of ["scheduler_enabled", "queueing_enabled", "max_ratio_enabled", "max_seeding_time_enabled", "upnp", "dht", "pex", "lsd"]) b[k] = el[k].checked;
+    const t = (v) => { const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim()); if (!m) throw new Error("time must look like 01:30"); return [Number(m[1]), Number(m[2])]; };
+    try { [b.schedule_from_hour, b.schedule_from_min] = t(el.sched_from.value); [b.schedule_to_hour, b.schedule_to_min] = t(el.sched_to.value); }
+    catch (err) { toast(err.message, true); return; }
+    await act(() => api("/api/qbit/prefs", { method: "PUT", body: b }), "qBittorrent settings saved");
+  };
+}
+
+route();
+  } catch (err) { $("#loginErr").textContent = err.message; }
+});
+
+// ---------------------------------------------------------------- router
+const views = {};
+function route() {
+  const name = (location.hash || "#overview").slice(1);
+  view = views[name] ? name : "overview";
+  $$("#nav a").forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + view));
+  clearInterval(timer);
+  main.innerHTML = `<div class="empty">Loading…</div>`;
+  views[view]();
+}
+window.addEventListener("hashchange", route);
+function every(ms, fn) { clearInterval(timer); fn(); timer = setInterval(() => { if (!document.hidden) fn(); }, ms); }
+
+// ---------------------------------------------------------------- overview
+views.overview = () => every(3000, async () => {
+  const d = await api("/api/overview");
+  if (view !== "overview") return;
+  const s = d.system, sv = d.services;
+  $("#hostname").textContent = s.hostname && s.hostname !== "nyabox" ? "@ " + s.hostname : "";
+  $("#banner").innerHTML = d.live ? `<div class="live">Live USB mode – everything runs from RAM and is lost on reboot. When you're happy, run <code>nyabox install</code> on the server.</div>` : "";
+  const svc = (name, label, link) => {
+    const x = sv[name] || {};
+    const st = x.ok ? (x.blocked ? "warn" : "ok") : "bad";
+    const info = x.ok ? (x.version ? "v" + String(x.version).replace(/^v/, "") : (x.blocked ? x.blocked : "running")) : (x.error || "down");
+    return `<div class="row"><span class="dot ${st}"></span><b>${label}</b><span class="muted small">${esc(info)}</span>
+      <span class="spacer"></span>${link ? `<a href="${link}" target="_blank">open ↗</a>` : ""}</div>`;
+  };
+  const host = location.hostname;
+  const net = s.net.filter((n) => n.rx_total || n.tx_total);
+  const job = d.running;
+  const q = d.queue || {};
+  main.innerHTML = `
+  <div class="grid">
+    <div class="card"><h3>Services</h3><div style="display:grid;gap:9px">
+      ${svc("jellyfin", "Jellyfin", `http://${host}:${d.ports.jellyfin}/`)}
+      ${svc("qbittorrent", "qBittorrent", `http://${host}:${d.ports.qbittorrent}/`)}
+      ${svc("worker", "Encoder")}
+    </div></div>
+    <div class="card"><h3>CPU</h3>
+      <div class="row between"><span class="big">${s.cpu.pct.toFixed(0)}%</span>
+        <span class="muted">${s.temps.cpu != null ? s.temps.cpu.toFixed(0) + "°C · " : ""}load ${s.cpu.load.map((x) => x.toFixed(2)).join(" ")}</span></div>
+      <div class="cores">${s.cpu.per_core.map((p) => `<i style="height:${Math.max(4, p)}%" title="${p}%"></i>`).join("")}</div>
+    </div>
+    <div class="card"><h3>Memory</h3>
+      <div class="row between"><span class="big">${s.mem.pct.toFixed(0)}%</span><span class="muted">${bytes(s.mem.used)} / ${bytes(s.mem.total)}</span></div>
+      <div style="margin-top:12px">${pctBar(s.mem.pct)}</div>
+      <div class="muted small" style="margin-top:8px">Up ${dur(s.uptime)}${s.temps.nvme != null ? ` · NVMe ${s.temps.nvme.toFixed(0)}°C` : ""}</div>
+    </div>
+    <div class="card"><h3>Network</h3>
+      ${net.map((n) => `<div class="row between"><span>${esc(n.iface)}</span><span class="muted">↓ ${rate(n.rx_rate)} · ↑ ${rate(n.tx_rate)}</span></div>`).join("") || '<span class="muted">no interfaces</span>'}
+      ${d.torrents ? `<div class="muted small" style="margin-top:10px">Torrents: ${d.torrents.downloading} downloading · ↓ ${rate(d.torrents.dl_rate)} ↑ ${rate(d.torrents.up_rate)}</div>` : ""}
+    </div>
+  </div>
+  <div class="grid wide">
+    <div class="card"><h3>Encoding</h3>
+      ${job ? `<div class="name small" style="word-break:break-all">${esc(fileName(job.path))}</div>
+        <div class="row" style="margin:8px 0"><div style="flex:1">${pctBar(job.progress, "ok")}</div><b>${(job.progress || 0).toFixed(1)}%</b></div>
+        <div class="muted small">${job.status === "paused" ? "⏸ " + esc(job.message || "paused") : `${esc(job.speed || "")} · ETA ${dur(job.eta)}`}</div>`
+      : `<div class="muted">${sv.worker?.blocked ? "Waiting: " + esc(sv.worker.blocked) : "Idle"}</div>`}
+      <div class="row small" style="margin-top:12px">
+        <span class="pill acc">${q.queued || 0} queued</span><span class="pill ok">${q.done || 0} done</span>
+        ${q.failed ? `<span class="pill bad">${q.failed} failed</span>` : ""}
+        <span class="spacer"></span><span class="muted">saved ${bytes(d.saved?.s || 0)}</span></div>
+    </div>
+    <div class="card"><h3>Now playing</h3>
+      ${!d.has_jellyfin_key ? `<div class="muted small">Add a Jellyfin API key in <a href="#settings">Settings</a> to see streams and pause encoding while someone watches.</div>`
+      : d.streams.length ? d.streams.map((x) => `<div class="row" style="margin-bottom:6px"><span class="dot ${x.paused ? "warn" : "ok"}"></span>
+          <div style="flex:1"><b>${esc(x.title)}</b><div class="muted small">${esc(x.user)} · ${esc(x.device || x.client)} · ${x.transcode ? "transcoding" + (x.hw ? " (" + esc(x.hw) + ")" : " (CPU!)") : "direct play"}</div></div></div>`).join("")
+      : '<div class="muted">Nobody is watching.</div>'}
+    </div>
+  </div>
+  <div class="card"><h3>Storage</h3><div class="table-wrap"><table>
+    <tr><th>Mount</th><th class="hide-sm">Device</th><th style="width:35%">Used</th><th class="num">Free</th><th class="num hide-sm">Size</th></tr>
+    ${s.disks.map((k) => `<tr><td>${esc(k.path)}</td><td class="muted hide-sm small">${esc(k.device)} (${esc(k.fs)})</td>
+      <td>${pctBar(k.pct)}</td><td class="num">${bytes(k.free)}</td><td class="num hide-sm">${bytes(k.total)}</td></tr>`).join("")}
+  </table></div></div>`;
+});
+
+// ---------------------------------------------------------------- library
+let libState = { filter: "candidates", search: "" };
+views.library = async () => {
+  main.innerHTML = `
+  <div class="card">
+    <div class="row">
+      <select id="lf" style="width:auto">
+        <option value="candidates">Worth encoding</option><option value="all">All files</option>
+        <option value="hevc">Already HEVC/AV1</option><option value="errors">Unreadable</option></select>
+      <input id="ls" placeholder="Search…" style="flex:1;min-width:160px">
+      <button id="scan">Scan now</button>
+    </div>
+    <div id="libsum" class="muted small" style="margin-top:10px"></div>
+  </div>
+  <div class="card">
+    <div class="row" style="margin-bottom:10px">
+      <button class="primary" id="qsel" disabled>Encode selected</button>
+      <button id="qall">Encode all candidates</button>
+      <span class="spacer"></span><span id="libcount" class="muted small"></span></div>
+    <div class="table-wrap" id="libtable"></div>
+  </div>`;
+  $("#lf").value = libState.filter; $("#ls").value = libState.search;
+  $("#lf").onchange = () => { libState.filter = $("#lf").value; load(); };
+  let t; $("#ls").oninput = () => { clearTimeout(t); t = setTimeout(() => { libState.search = $("#ls").value; load(); }, 300); };
+  $("#scan").onclick = () => act(() => api("/api/library/scan", { method: "POST" }), "Scan requested – runs in the background");
+  $("#qall").onclick = async () => {
+    if (!confirm("Queue every file in the 'worth encoding' list?")) return;
+    const r = await act(() => api("/api/queue", { method: "POST", body: { all_candidates: true } }));
+    if (r) { toast(`${r.added} files queued`); load(); }
+  };
+  $("#qsel").onclick = async () => {
+    const paths = $$("#libtable input[data-p]:checked").map((c) => c.dataset.p);
+    const r = await act(() => api("/api/queue", { method: "POST", body: { paths } }));
+    if (r) { toast(`${r.added} files queued`); load(); }
+  };
+  async function load() {
+    const d = await api(`/api/library?filter=${libState.filter}&search=${encodeURIComponent(libState.search)}&limit=500`);
+    const sc = d.scan || {};
+    $("#libsum").innerHTML = `Library: ${d.library.n} files, ${bytes(d.library.s)} · ` +
+      d.by_codec.map((c) => `<span class="pill">${esc(c.codec || "?")} ${c.n} · ${bytes(c.s, 0)}</span>`).join(" ") +
+      ` · ${sc.running ? `<b>scanning… ${sc.seen || 0} seen, ${sc.probed || 0} probed</b>` : "last scan " + ago(d.last_scan)}`;
+    $("#libcount").textContent = `${d.count} files · ${bytes(d.size)}` + (libState.filter === "candidates" ? ` · roughly ${bytes(d.size * 0.5)} could be saved` : "");
+    if (!d.rows.length) {
+      $("#libtable").innerHTML = `<div class="empty">${d.library.n ? "Nothing here." : "No files scanned yet. Check the library folders in Settings and press Scan now."}</div>`;
+      return;
+    }
+    $("#libtable").innerHTML = `<table><tr><th><input type="checkbox" id="lall"></th><th>File</th><th>Codec</th>
+      <th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th><th>Status</th></tr>
+      ${d.rows.map((r) => `<tr>
+        <td>${r.job ? "" : `<input type="checkbox" data-p="${esc(r.path)}">`}</td>${pathCell(r.path)}
+        <td>${r.error ? `<span class="pill bad" title="${esc(r.error)}">error</span>` : `${esc(r.codec)}${r.bit_depth > 8 ? ` <span class="pill">${r.bit_depth}-bit</span>` : ""}`}</td>
+        <td class="hide-sm">${r.width ? r.width + "×" + r.height : ""}</td>
+        <td class="num">${bytes(r.size)}</td><td class="num hide-sm">${r.bitrate ? (r.bitrate / 1e6).toFixed(1) + " Mb/s" : ""}</td>
+        <td>${r.job ? `<span class="pill acc">${esc(r.job)}</span>` : r.note ? `<span class="pill">${esc(r.note)}</span>` : ""}</td></tr>`).join("")}
+      </table>`;
+    const upd = () => { $("#qsel").disabled = !$$("#libtable input[data-p]:checked").length; };
+    $$("#libtable input[data-p]").forEach((c) => (c.onchange = upd));
+    $("#lall").onchange = (e) => { $$("#libtable input[data-p]").forEach((c) => (c.checked = e.target.checked)); upd(); };
+  }
+  await load();
+  let wasRunning = false;
+  timer = setInterval(async () => {
+    if (document.hidden || view !== "library") return;
+    const running = !!(await api("/api/scan")).scan?.running;
+    if (running || wasRunning) load();
+    wasRunning = running;
+  }, 4000);
+};
+
+// ---------------------------------------------------------------- queue / encoding
+views.queue = () => every(3000, async () => {
+  const [d, tr] = await Promise.all([api("/api/jobs"), api("/api/trash")]);
+  if (view !== "queue") return;
+  const statusPill = { done: "ok", failed: "bad", canceled: "", skipped: "warn" };
+  main.innerHTML = `
+  <div class="card"><div class="row">
+    <h2 style="margin:0">Encode queue</h2><span class="spacer"></span>
+    ${d.blocked ? `<span class="pill warn">waiting: ${esc(d.blocked)}</span>` : ""}
+    <button id="pz">${d.encoding_paused ? "▶ Resume encoding" : "⏸ Pause encoding"}</button>
+  </div>
+  ${d.active.length ? d.active.map((j) => `<div class="job">
+      <div class="row"><div class="name" style="flex:1">${esc(fileName(j.path))}<div class="muted small">${esc(dirName(j.path))}</div></div>
+        <span class="pill ${j.status === "running" ? "ok" : j.status === "paused" ? "warn" : "acc"}">${esc(j.status)}</span>
+        ${j.status === "queued" ? `<button class="link" data-top="${j.id}">↑ top</button>` : ""}
+        <button class="link danger" data-cancel="${j.id}">cancel</button></div>
+      ${j.status !== "queued" ? `<div class="row" style="margin-top:8px"><div style="flex:1">${pctBar(j.progress, "ok")}</div>
+        <span class="small">${(j.progress || 0).toFixed(1)}% · ${esc(j.speed || "")} · ETA ${dur(j.eta)}</span></div>
+        ${j.message ? `<div class="muted small">${esc(j.message)}</div>` : ""}` : ""}
+    </div>`).join("") : '<div class="empty">Queue is empty. Pick files in <a href="#library">Library</a>.</div>'}
+  </div>
+  <div class="card"><div class="row" style="margin-bottom:8px"><h2 style="margin:0">History</h2><span class="spacer"></span>
+    ${d.history.length ? '<button class="link" id="clr">clear</button>' : ""}</div>
+    ${d.history.length ? `<div class="table-wrap"><table><tr><th>File</th><th>Result</th><th class="num">Before</th><th class="num">After</th><th class="hide-sm">Finished</th><th></th></tr>
+    ${d.history.map((j) => `<tr>${pathCell(j.output_path || j.path)}
+      <td><span class="pill ${statusPill[j.status] || ""}">${esc(j.status)}</span> <span class="muted small">${esc(j.message || "")}</span></td>
+      <td class="num">${bytes(j.size_before)}</td><td class="num">${j.size_after ? bytes(j.size_after) : "–"}</td>
+      <td class="muted small hide-sm">${ago(j.finished)}</td>
+      <td>${j.status !== "done" ? `<button class="link" data-retry="${j.id}">retry</button>` : ""}</td></tr>`).join("")}</table></div>`
+      : '<div class="muted">Nothing encoded yet.</div>'}
+  </div>
+  <div class="card"><h2>Kept originals <span class="muted small">${tr.rows.length} files · ${bytes(tr.size)}</span></h2>
+    ${tr.rows.length ? `<div class="table-wrap"><table><tr><th>Original</th><th class="hide-sm">Deleted in</th><th></th></tr>
+      ${tr.rows.map((t) => `<tr>${pathCell(t.original_path)}<td class="muted small hide-sm">${dur(t.expires - Date.now() / 1000)}</td>
+        <td style="white-space:nowrap"><button class="link" data-restore="${t.id}">restore</button>
+        <button class="link danger" data-tdel="${t.id}">delete now</button></td></tr>`).join("")}</table></div>`
+      : '<div class="muted small">Originals of encoded files are kept here for the number of days set in Settings.</div>'}
+  </div>`;
+  $("#pz").onclick = () => act(() => api("/api/encoding/pause", { method: "POST", body: { paused: !d.encoding_paused } })).then(views.queue);
+  $("#clr") && ($("#clr").onclick = () => act(() => api("/api/jobs/history", { method: "DELETE" })).then(views.queue));
+  $$("[data-cancel]").forEach((b) => (b.onclick = () => act(() => api(`/api/jobs/${b.dataset.cancel}/cancel`, { method: "POST" }), "Canceling…")));
+  $$("[data-top]").forEach((b) => (b.onclick = () => act(() => api(`/api/jobs/${b.dataset.top}/top`, { method: "POST" }))));
+  $$("[data-retry]").forEach((b) => (b.onclick = () => act(() => api(`/api/jobs/${b.dataset.retry}/retry`, { method: "POST" }), "Queued again")));
+  $$("[data-restore]").forEach((b) => (b.onclick = () => confirm("Put the original back and delete the encoded version?") &&
+    act(() => api(`/api/trash/${b.dataset.restore}/restore`, { method: "POST" }), "Original restored")));
+  $$("[data-tdel]").forEach((b) => (b.onclick = () => confirm("Delete this original permanently?") &&
+    act(() => api(`/api/trash/${b.dataset.tdel}`, { method: "DELETE" }), "Deleted")));
+});
+
+// ---------------------------------------------------------------- folder suggestions for path inputs
+function folderInput(input) {
+  input.setAttribute("list", "dirlist");
+  const update = async () => {
+    const v = input.value || "/srv/media/";
+    const base = v.endsWith("/") ? v.slice(0, -1) : dirName(v) || "/srv";
+    try {
+      const d = await api(`/api/dirs?path=${encodeURIComponent(base || "/srv")}`);
+      $("#dirlist").innerHTML = d.dirs.map((n) => `<option value="${esc(d.path + "/" + n)}">`).join("");
+    } catch { /* outside allowed roots */ }
+  };
+  input.addEventListener("input", update); input.addEventListener("focus", update);
+}
+
+// ---------------------------------------------------------------- RSS
+views.rss = async () => {
+  const s = await api("/api/settings");
+  main.innerHTML = `
+  <div class="card"><h2>Add RSS feed</h2>
+    <form id="rf" class="form">
+      <div><label>Name</label><input name="name" required placeholder="e.g. Frieren S2"></div>
+      <div class="full"><label>Feed URL</label><input name="url" required placeholder="https://…/rss?q=…"></div>
+      <div class="full"><label>Save new episodes to</label><input name="save_path" required value="${esc(s.default_save_root)}/">
+        <div class="help">Folder under /srv or /mnt (NAS). It's created if missing – point your Jellyfin library at the parent folder.</div></div>
+      <div><label>Must contain</label><input name="must_contain" placeholder="1080p"><div class="help">Space = AND, | = OR (qBittorrent syntax)</div></div>
+      <div><label>Must not contain</label><input name="must_not_contain" placeholder="720p|480p"></div>
+      <div><label><input type="checkbox" name="use_regex"> Filters are regular expressions</label></div>
+      <div class="full"><button class="primary" type="submit">Add feed</button></div>
+    </form></div>
+  <div class="card"><h2>Feeds</h2><div id="rl"><div class="empty">Loading…</div></div></div>`;
+  folderInput($("#rf [name=save_path]"));
+  $("#rf").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target)); f.use_regex = !!f.use_regex;
+    if (await act(() => api("/api/rss", { method: "POST", body: f }), "Feed added – qBittorrent checks it every 15 min")) { e.target.reset(); list(); }
+  };
+  async function list() {
+    let d;
+    try { d = await api("/api/rss"); } catch (e) { $("#rl").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+    $("#rl").innerHTML = d.rules.length ? d.rules.map((r) => `<div class="job">
+      <div class="row"><b style="flex:1">${esc(r.name)}</b>${r.has_error ? '<span class="pill bad">feed error</span>' : ""}
+        <span class="pill">${r.articles} items</span>
+        <button class="link" data-prev="${esc(r.name)}">preview</button><button class="link danger" data-del="${esc(r.name)}">delete</button></div>
+      <div class="kv small" style="margin-top:6px"><span class="k">Folder</span><span>${esc(r.save_path)}</span>
+        <span class="k">Feed</span><span style="word-break:break-all">${esc(r.feed_url)}</span>
+        ${r.must_contain ? `<span class="k">Contains</span><span>${esc(r.must_contain)}</span>` : ""}
+        ${r.must_not_contain ? `<span class="k">Excludes</span><span>${esc(r.must_not_contain)}</span>` : ""}
+        <span class="k">Last match</span><span>${esc(r.last_match || "–")}</span></div>
+      <div class="small" data-out="${esc(r.name)}"></div></div>`).join("")
+      : '<div class="muted">No feeds yet.</div>';
+    $$("[data-del]").forEach((b) => (b.onclick = () => confirm(`Delete feed "${b.dataset.del}"? Downloaded files stay.`) &&
+      act(() => api(`/api/rss/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" }), "Deleted").then(list)));
+    $$("[data-prev]").forEach((b) => (b.onclick = async () => {
+      const out = $(`[data-out="${CSS.escape(b.dataset.prev)}"]`); out.textContent = "Checking feed…";
+      const r = await act(() => api(`/api/rss/${encodeURIComponent(b.dataset.prev)}/preview`, { method: "POST" }));
+      if (!r) { out.textContent = ""; return; }
+      const items = Object.values(r.matches).flat();
+      out.innerHTML = items.length ? `<div class="muted" style="margin-top:6px">Matching items (${items.length}):</div>` + items.slice(0, 15).map((x) => `<div>• ${esc(x)}</div>`).join("")
+        : '<div class="muted" style="margin-top:6px">No items match the filters right now.</div>';
+    }));
+  }
+  list();
+};
+
+// ---------------------------------------------------------------- downloads
+views.downloads = async () => {
+  const s = await api("/api/settings");
+  main.innerHTML = `
+  <div class="card"><h2>Add magnet / torrent URL</h2><form id="tf" class="form">
+    <div class="full"><input name="magnet" required placeholder="magnet:?xt=urn:btih:…"></div>
+    <div class="full"><label>Save to</label><input name="save_path" value="${esc(s.default_save_root)}/"></div>
+    <div><button class="primary" type="submit">Add</button></div></form></div>
+  <div class="card"><div class="row" id="xfer"><span class="muted">…</span></div></div>
+  <div class="card"><div class="table-wrap" id="tl"></div></div>`;
+  folderInput($("#tf [name=save_path]"));
+  const host = location.hostname;
+  async function xfer() {
+    let x; try { x = await api("/api/qbit/transfer"); } catch (e) { $("#xfer").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+    if (view !== "downloads") return;
+    const lim = (n) => n ? rate(n) : "∞";
+    $("#xfer").innerHTML = `<b>↓ ${rate(x.dl_info_speed)}</b><span class="muted small">limit ${lim(x.dl_rate_limit)}</span>
+      <b>↑ ${rate(x.up_info_speed)}</b><span class="muted small">limit ${lim(x.up_rate_limit)}</span>
+      <span class="pill ${x.connection_status === "connected" ? "ok" : "warn"}" title="firewalled = incoming connections don't reach the torrent port; forward it on your router">${esc(x.connection_status)}</span>
+      <span class="spacer"></span>
+      <button id="alt" class="${x.alt_speed ? "primary" : ""}" title="qBittorrent's alternative speed limits">🐢 Slow mode ${x.alt_speed ? "on" : "off"}</button>
+      <a href="#settings" class="small">limits & seeding…</a>
+      <a href="http://${host}:${(await api("/api/settings"))._qbit_port}/" target="_blank" class="small">qBittorrent UI ↗</a>`;
+    $("#alt").onclick = () => act(() => api("/api/qbit/altspeed", { method: "POST" })).then(xfer);
+  }
+  xfer();
+  $("#tf").onsubmit = async (e) => {
+    e.preventDefault();
+    if (await act(() => api("/api/torrents", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }), "Added")) e.target.magnet.value = "";
+  };
+  const stopped = (st) => /paused|stopped/i.test(st);
+  let tick = 0;
+  every(3000, async () => {
+    if (++tick % 2 === 0) xfer();
+    let t;
+    try { t = await api("/api/torrents"); } catch (e) { $("#tl").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+    if (view !== "downloads") return;
+    $("#tl").innerHTML = t.length ? `<table><tr><th>Name</th><th style="width:22%">Progress</th><th class="hide-sm">State</th>
+      <th class="num">↓ / ↑</th><th class="num hide-sm">Size</th><th class="num hide-sm">ETA</th><th></th></tr>
+      ${t.map((x) => `<tr><td class="path">${esc(x.name)}<div class="dir">${esc(x.save_path)}</div></td>
+        <td>${pctBar(x.progress * 100, x.progress >= 1 ? "ok" : "")}<span class="small muted">${(x.progress * 100).toFixed(1)}%</span></td>
+        <td class="hide-sm"><span class="pill">${esc(x.state)}</span></td>
+        <td class="num small">${rate(x.dlspeed)}<br>${rate(x.upspeed)}</td><td class="num hide-sm">${bytes(x.size)}</td>
+        <td class="num hide-sm">${x.eta < 8640000 && x.progress < 1 ? dur(x.eta) : "–"}</td>
+        <td style="white-space:nowrap"><button class="link" data-h="${x.hash}" data-a="${stopped(x.state) ? "resume" : "pause"}">${stopped(x.state) ? "resume" : "pause"}</button>
+          <button class="link danger" data-h="${x.hash}" data-a="delete">remove</button></td></tr>`).join("")}</table>`
+      : '<div class="empty">No torrents.</div>';
+    $$("#tl [data-a]").forEach((b) => (b.onclick = () => {
+      let a = b.dataset.a;
+      if (a === "delete") {
+        if (!confirm("Remove this torrent from qBittorrent?")) return;
+        if (confirm("Also delete the downloaded files? (Cancel = keep files)")) a = "delete-files";
+      }
+      act(() => api(`/api/torrents/${b.dataset.h}/${a}`, { method: "POST" }));
+    }));
+  });
+};
+
+// ---------------------------------------------------------------- settings
+views.settings = async () => {
+  const s = await api("/api/settings");
+  const opt = (name, values) => values.map((v) => `<option ${s[name] === v[0] ? "selected" : ""} value="${v[0]}">${v[1]}</option>`).join("");
+  main.innerHTML = `<form id="sf">
+  <div class="card"><h2>Library</h2><div class="form">
+    <div class="full"><label>Library folders to scan (one per line)</label><textarea name="library_roots">${esc(s.library_roots.join("\n"))}</textarea>
+      <div class="help">Local: /srv/media. NAS shares appear under /mnt/&lt;name&gt; after <code>nyabox nas-add</code>.</div></div>
+    <div><label>Rescan every (hours)</label><input type="number" name="scan_interval_hours" min="1" value="${s.scan_interval_hours}"></div>
+    <div><label>Ignore files smaller than (MB)</label><input type="number" name="min_size_mb" min="0" value="${s.min_size_mb}"></div>
+    <div><label>Default download folder</label><input name="default_save_root" value="${esc(s.default_save_root)}"></div>
+    <div class="full"><label><input type="checkbox" name="auto_queue" ${s.auto_queue ? "checked" : ""}> Automatically queue new non-HEVC files found by scans</label></div>
+  </div></div>
+  <div class="card"><h2>Encoding</h2><div class="form">
+    <div><label>Encoder</label><select name="encoder">${opt("encoder", [["qsv", "Intel Quick Sync (fast)"], ["x265", "x265 on CPU (slow, smallest)"]])}</select></div>
+    <div><label>Quality (lower = better, bigger)</label><input type="number" name="quality" min="1" max="51" value="${s.quality}">
+      <div class="help">Quick Sync: 21–25 is a good range. x265: 20–24.</div></div>
+    <div><label>Preset</label><select name="preset">${opt("preset", ["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"].map((x) => [x, x]))}</select></div>
+    <div><label>10-bit output</label><select name="ten_bit">${opt("ten_bit", [["auto", "Match source"], ["always", "Always (less banding)"], ["never", "Never (old TVs)"]])}</select></div>
+    <div><label>Keep result only if it saves at least (%)</label><input type="number" name="min_saving_pct" min="0" value="${s.min_saving_pct}"></div>
+    <div><label>Keep originals for (days, 0 = delete)</label><input type="number" name="keep_originals_days" min="0" value="${s.keep_originals_days}"></div>
+    <div><label>Scratch folder (temp files)</label><input name="scratch_dir" value="${esc(s.scratch_dir)}"></div>
+  </div></div>
+  <div class="card"><h2>When to encode</h2><div class="form">
+    <div><label>Schedule</label><select name="schedule_mode">${opt("schedule_mode", [["always", "Any time"], ["window", "Only in a time window"]])}</select></div>
+    <div><label>From</label><input name="window_start" value="${esc(s.window_start)}" placeholder="01:00"></div>
+    <div><label>To</label><input name="window_end" value="${esc(s.window_end)}" placeholder="08:00"></div>
+    <div class="full"><label><input type="checkbox" name="pause_while_streaming" ${s.pause_while_streaming ? "checked" : ""}> Pause encoding while someone is watching (needs the API key below)</label></div>
+  </div></div>
+  <div class="card"><h2>Jellyfin & qBittorrent</h2><div class="form">
+    <div class="full"><label>Jellyfin API key</label><input name="jellyfin_api_key" value="${esc(s.jellyfin_api_key)}" placeholder="Jellyfin → Dashboard → API Keys → +">
+      <div class="help">Used to see who's watching, pause encoding during playback and refresh the library after encodes.</div></div>
+    <div class="full kv small"><span class="k">qBittorrent login</span><span><code>${esc(s._qbit_user)}</code> / <code>${esc(s._qbit_password)}</code>
+      · <a href="http://${location.hostname}:${s._qbit_port}/" target="_blank">open qBittorrent ↗</a> · change with <code>nyabox qbit password</code></span></div>
+  </div></div>
+  <div class="row" style="margin-top:14px"><button class="primary" type="submit">Save settings</button><span class="spacer"></span>
+    <button type="button" id="lo">Log out</button></div>
+  </form>
+  <form id="qf" class="card" style="margin-top:14px"><h2>qBittorrent</h2><div id="qfb" class="muted">Loading…</div></form>`;
+  qbitSettings();
+  folderInput($("#sf [name=scratch_dir]")); folderInput($("#sf [name=default_save_root]"));
+  $("#sf").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target), body = {};
+    for (const k of Object.keys(s)) {
+      if (k.startsWith("_")) continue;
+      const el = e.target.elements[k];
+      if (!el) continue;
+      body[k] = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(f.get(k)) : f.get(k);
+    }
+    body.library_roots = String(body.library_roots).split("\n").map((x) => x.trim()).filter(Boolean);
+    await act(() => api("/api/settings", { method: "PUT", body }), "Saved");
+  };
+  $("#lo").onclick = () => api("/api/logout", { method: "POST" }).then(showLogin);
+};
+
+// ---------------------------------------------------------------- qBittorrent settings card
+async function qbitSettings() {
+  let p;
+  try { p = await api("/api/qbit/prefs"); } catch (e) { $("#qfb").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  const kib = (n) => Math.round((n || 0) / 1024);
+  const hm = (h, m) => `${String(h ?? 0).padStart(2, "0")}:${String(m ?? 0).padStart(2, "0")}`;
+  const chk = (k, label) => `<label><input type="checkbox" name="${k}" ${p[k] ? "checked" : ""}> ${label}</label>`;
+  const num = (k, label, v, help = "") => `<div><label>${label}</label><input type="number" min="0" step="any" name="${k}" value="${v}">${help ? `<div class="help">${help}</div>` : ""}</div>`;
+  const sel = (k, label, opts) => `<div><label>${label}</label><select name="${k}">${opts.map(([v, t]) => `<option value="${v}" ${p[k] == v ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
+  $("#qfb").outerHTML = `<div class="form">
+    <h3 class="full">Speed limits (KiB/s, 0 = unlimited)</h3>
+    ${num("dl_limit", "Download", kib(p.dl_limit))}${num("up_limit", "Upload", kib(p.up_limit))}
+    ${num("alt_dl_limit", "Slow mode download", kib(p.alt_dl_limit))}${num("alt_up_limit", "Slow mode upload", kib(p.alt_up_limit))}
+    <div class="full">${chk("scheduler_enabled", "Switch to slow mode automatically")}</div>
+    <div><label>From</label><input name="sched_from" value="${hm(p.schedule_from_hour, p.schedule_from_min)}"></div>
+    <div><label>To</label><input name="sched_to" value="${hm(p.schedule_to_hour, p.schedule_to_min)}"></div>
+    ${sel("scheduler_days", "Days", [[0, "Every day"], [1, "Weekdays"], [2, "Weekends"], [3, "Monday"], [4, "Tuesday"], [5, "Wednesday"], [6, "Thursday"], [7, "Friday"], [8, "Saturday"], [9, "Sunday"]])}
+    <h3 class="full">Queue</h3>
+    <div class="full">${chk("queueing_enabled", "Limit how many torrents run at once")}</div>
+    ${num("max_active_downloads", "Active downloads", p.max_active_downloads)}${num("max_active_uploads", "Active uploads", p.max_active_uploads)}
+    ${num("max_active_torrents", "Active torrents", p.max_active_torrents)}
+    <h3 class="full">Seeding</h3>
+    <div>${chk("max_ratio_enabled", "Stop at ratio")}<input type="number" min="0" step="0.1" name="max_ratio" value="${p.max_ratio < 0 ? 2 : p.max_ratio}"></div>
+    <div>${chk("max_seeding_time_enabled", "Stop after (minutes)")}<input type="number" min="0" name="max_seeding_time" value="${p.max_seeding_time < 0 ? 1440 : p.max_seeding_time}"></div>
+    ${sel("max_ratio_act", "Then", [[0, "Stop torrent"], [1, "Remove torrent (keep files)"], [3, "Remove torrent and files"], [2, "Super seeding"]])}
+    <h3 class="full">Network</h3>
+    <div><label>Listening port</label><input value="${p.listen_port}" disabled><div class="help">Change TORRENT_PORT in /etc/nyabox/nyabox.conf, then <code>nyabox apply</code> (keeps firewall + port mapping in sync).</div></div>
+    ${sel("encryption", "Encryption", [[0, "Prefer encryption"], [1, "Require encryption"], [2, "Disable encryption"]])}
+    ${num("max_connec", "Max connections", p.max_connec)}
+    <div class="full row">${chk("upnp", "UPnP / NAT-PMP (ask the router to open the port)")} ${chk("dht", "DHT")} ${chk("pex", "PeX")} ${chk("lsd", "Local peer discovery")}</div>
+    <div class="full"><button class="primary" type="submit">Save qBittorrent settings</button></div></div>`;
+  $("#qf").onsubmit = async (e) => {
+    e.preventDefault();
+    const el = e.target.elements, b = {};
+    for (const k of ["dl_limit", "up_limit", "alt_dl_limit", "alt_up_limit"]) b[k] = Math.round(Number(el[k].value) * 1024);
+    for (const k of ["max_active_downloads", "max_active_uploads", "max_active_torrents", "max_seeding_time", "max_connec", "scheduler_days", "max_ratio_act", "encryption"]) b[k] = Number(el[k].value);
+    b.max_ratio = Number(el.max_ratio.value);
+    for (const k of ["scheduler_enabled", "queueing_enabled", "max_ratio_enabled", "max_seeding_time_enabled", "upnp", "dht", "pex", "lsd"]) b[k] = el[k].checked;
+    const t = (v) => { const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim()); if (!m) throw new Error("time must look like 01:30"); return [Number(m[1]), Number(m[2])]; };
+    try { [b.schedule_from_hour, b.schedule_from_min] = t(el.sched_from.value); [b.schedule_to_hour, b.schedule_to_min] = t(el.sched_to.value); }
+    catch (err) { toast(err.message, true); return; }
+    await act(() => api("/api/qbit/prefs", { method: "PUT", body: b }), "qBittorrent settings saved");
+  };
+}
+
+route();

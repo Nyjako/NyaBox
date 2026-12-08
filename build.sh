@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the bootable ISO -> out/mediaserver-YYYY.MM.DD-x86_64.iso
+# Build the bootable ISO -> out/nyabox-YYYY.MM.DD-x86_64.iso
 #
 # Runs mkarchiso inside an official Arch Linux container, so it works the same on Manjaro,
 # Ubuntu or anything else with Docker.
@@ -8,8 +8,8 @@
 #   ./build.sh --dev-key [PUBKEY]    + your SSH key for root on the live system (VM testing, vm-sync)
 #   sudo ./build.sh --native         build directly on an Arch host with archiso installed
 #
-# Optional ./site/ directory (git-ignored) is copied to /etc/mediaserver on the ISO: put a
-# preconfigured mediaserver.conf and storage/*.conf (+ .cred) there - see site.example/.
+# Optional ./site/ directory (git-ignored) is copied to /etc/nyabox on the ISO: put a
+# preconfigured nyabox.conf and storage/*.conf (+ .cred) there - see site.example/.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
@@ -36,6 +36,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ $MODE != inside ]]; then
+    if [[ -t 1 ]]; then printf '\e[38;5;212m'; cat system/share/nyabox/banner.txt; printf '\e[0m\n'; else cat system/share/nyabox/banner-ascii.txt; fi
+fi
+
 if [[ $MODE == docker ]]; then
     command -v docker >/dev/null || { echo "Docker is required (or run: sudo ./build.sh --native on Arch)"; exit 1; }
     mkdir -p out
@@ -52,8 +56,8 @@ if [[ $MODE == inside ]]; then
 fi
 [[ $EUID -eq 0 ]] || { echo "mkarchiso needs root"; exit 1; }
 
-PROFILE=/tmp/mediaserver-profile
-WORK=/tmp/mediaserver-work
+PROFILE=/tmp/nyabox-profile
+WORK=/tmp/nyabox-work
 AIR=$PROFILE/airootfs
 rm -rf "$PROFILE" "$WORK"
 
@@ -66,10 +70,10 @@ cp -rT iso/airootfs "$AIR"
 
 # 3. Optional site config and dev SSH key.
 if [[ -d site ]]; then
-    echo "including ./site/ as /etc/mediaserver"
-    install -d -m 700 "$AIR/etc/mediaserver"
-    cp -rT site "$AIR/etc/mediaserver"
-    chmod -R go-rwx "$AIR/etc/mediaserver"
+    echo "including ./site/ as /etc/nyabox"
+    install -d -m 700 "$AIR/etc/nyabox"
+    cp -rT site "$AIR/etc/nyabox"
+    chmod -R go-rwx "$AIR/etc/nyabox"
 fi
 if [[ -n ${DEV_SSH_KEY:-} ]]; then
     install -d -m 700 "$AIR/root/.ssh"
@@ -80,7 +84,7 @@ fi
 # 4. Enable units (links created here so the repo has no symlinks that zip/Windows could break).
 sysd="$AIR/etc/systemd/system"
 mkdir -p "$sysd/multi-user.target.wants" "$sysd/local-fs.target.wants"
-for u in mediaserver.service mediaserver-firewall.service; do
+for u in nyabox.service nyabox-firewall.service; do
     ln -sf "/etc/systemd/system/$u" "$sysd/multi-user.target.wants/$u"
 done
 for u in docker.service sshd.service; do
@@ -94,18 +98,18 @@ sort -u -o "$PROFILE/packages.x86_64" "$PROFILE/packages.x86_64"
 
 # 6. ISO identity, file permissions, boot parameters.
 sed -i \
-    -e 's/^iso_name=.*/iso_name="mediaserver"/' \
-    -e 's/iso_label="ARCH_/iso_label="MEDIASRV_/' \
-    -e 's/^iso_publisher=.*/iso_publisher="mediaserver <local build>"/' \
+    -e 's/^iso_name=.*/iso_name="nyabox"/' \
+    -e 's/iso_label="ARCH_/iso_label="NYABOX_/' \
+    -e 's/^iso_publisher=.*/iso_publisher="nyabox <local build>"/' \
     -e 's/^iso_application=.*/iso_application="Jellyfin media server live\/install medium"/' \
     "$PROFILE/profiledef.sh"
 perms=(
-    '["/usr/local/bin/mediaserver"]="0:0:755"'
-    '["/usr/local/bin/mediaserver-install"]="0:0:755"'
-    '["/usr/local/lib/mediaserver/usb-automount"]="0:0:755"'
-    '["/opt/mediaserver/src/deploy.sh"]="0:0:755"'
-    '["/opt/mediaserver/src/build.sh"]="0:0:755"'
-    '["/etc/mediaserver"]="0:0:700"'
+    '["/usr/local/bin/nyabox"]="0:0:755"'
+    '["/usr/local/bin/nyabox-install"]="0:0:755"'
+    '["/usr/local/lib/nyabox/usb-automount"]="0:0:755"'
+    '["/opt/nyabox/src/deploy.sh"]="0:0:755"'
+    '["/opt/nyabox/src/build.sh"]="0:0:755"'
+    '["/etc/nyabox"]="0:0:700"'
 )
 [[ -n ${DEV_SSH_KEY:-} ]] && perms+=('["/root/.ssh"]="0:0:700"' '["/root/.ssh/authorized_keys"]="0:0:600"')
 for p in "${perms[@]}"; do
@@ -115,7 +119,7 @@ done
 grep -rlE 'archisobasedir=%INSTALL_DIR%' "$PROFILE"/{efiboot,grub,syslinux} 2>/dev/null \
     | xargs -r sed -i 's/archisobasedir=%INSTALL_DIR%/& cow_spacesize=3G/'
 grep -rl 'Arch Linux install medium' "$PROFILE"/{efiboot,grub,syslinux} 2>/dev/null \
-    | xargs -r sed -i 's/Arch Linux install medium/Mediaserver live (Arch Linux)/g'
+    | xargs -r sed -i 's/Arch Linux install medium/NyaBox live (Arch Linux)/g'
 
 [[ ${PROFILE_ONLY:-0} == 1 ]] && { echo "profile prepared in $PROFILE (PROFILE_ONLY=1, not building)"; exit 0; }
 

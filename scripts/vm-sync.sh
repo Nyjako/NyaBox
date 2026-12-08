@@ -3,9 +3,9 @@
 #
 #   scripts/vm-sync.sh                     live VM (root, ISO built with --dev-key)
 #   scripts/vm-sync.sh media@localhost     installed VM (your user, asks for the sudo password)
-#   SSH_PORT=22 scripts/vm-sync.sh media@mediaserver.local     the real server
+#   SSH_PORT=22 scripts/vm-sync.sh media@nyabox.local     the real server
 #
-# What happens: rsync repo -> /opt/mediaserver/src, then deploy.sh / + `mediaserver apply`
+# What happens: rsync repo -> /opt/nyabox/src, then deploy.sh / + `nyabox apply`
 # (which rebuilds the dashboard container if its code changed).
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
@@ -15,12 +15,12 @@ ssh_opts=(-p "$SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/
 SUDO=""; [[ ${TARGET%%@*} != root ]] && SUDO="sudo"
 
 command -v rsync >/dev/null || { echo "install rsync"; exit 1; }
-echo ">> syncing to $TARGET:/opt/mediaserver/src"
+echo ">> syncing to $TARGET:/opt/nyabox/src"
 # shellcheck disable=SC2029
-ssh "${ssh_opts[@]}" "$TARGET" "$SUDO mkdir -p /opt/mediaserver/src && $SUDO chown \$(id -u) /opt/mediaserver/src"
+ssh "${ssh_opts[@]}" "$TARGET" "$SUDO mkdir -p /opt/nyabox/src && $SUDO chown \$(id -u) /opt/nyabox/src"
 rsync -az --delete -e "ssh ${ssh_opts[*]}" \
     --exclude=.git --exclude=out --exclude=.vm --exclude=site --exclude=__pycache__ --exclude=.pytest_cache \
-    ./ "$TARGET:/opt/mediaserver/src/"
+    ./ "$TARGET:/opt/nyabox/src/"
 echo ">> deploying + applying"
 ssh -t "${ssh_opts[@]}" "$TARGET" \
-    "$SUDO /opt/mediaserver/src/deploy.sh / && $SUDO systemctl daemon-reload && $SUDO udevadm control --reload && $SUDO mediaserver apply"
+    "$SUDO /opt/nyabox/src/deploy.sh / && $SUDO systemctl daemon-reload && $SUDO udevadm control --reload && $SUDO nyabox apply"

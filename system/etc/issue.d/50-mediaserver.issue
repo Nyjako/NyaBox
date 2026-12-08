@@ -1,4 +1,0 @@
-
-  Mediaserver  ->  dashboard: http://\4/   Jellyfin: http://\4:8096/   qBittorrent: http://\4:8080/
-  Login as root and run `mediaserver creds` to see passwords, `mediaserver help` for everything else.
-

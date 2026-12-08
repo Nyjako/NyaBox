@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "system/opt/mediaserver/mediactl"))
+sys.path.insert(0, str(ROOT / "system/opt/nyabox/mediactl"))
 
 HAVE_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
 

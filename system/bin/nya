@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# nya - short alias for nyabox:  nya up, nya storage add, nya help ...
+exec "$(dirname "$(readlink -f "$0")")/nyabox" "$@"

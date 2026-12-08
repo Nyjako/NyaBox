@@ -97,7 +97,7 @@ jf = FastAPI()
 
 @jf.get("/System/Info/Public")
 def info():
-    return {"Version": "10.11.11", "ServerName": "mediaserver"}
+    return {"Version": "10.11.11", "ServerName": "nyabox"}
 
 
 @jf.get("/Sessions")

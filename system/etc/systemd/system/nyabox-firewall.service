@@ -1,0 +1,14 @@
+[Unit]
+Description=Media server firewall (nftables, from /etc/nyabox/nyabox.conf)
+Wants=network-online.target
+After=network-online.target
+Before=nyabox.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/nyabox firewall apply
+ExecStop=/usr/local/bin/nyabox firewall off
+
+[Install]
+WantedBy=multi-user.target

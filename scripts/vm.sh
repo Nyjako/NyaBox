@@ -3,7 +3,7 @@
 # Test the ISO in a QEMU/KVM virtual machine on your PC.
 #
 #   scripts/vm.sh            boot the newest ISO from out/ (live mode) with an empty virtual disk attached
-#   scripts/vm.sh disk       boot the virtual disk (after `mediaserver install` inside the VM)
+#   scripts/vm.sh disk       boot the virtual disk (after `nyabox install` inside the VM)
 #   scripts/vm.sh ssh [user] ssh into the VM (needs an ISO built with --dev-key, or a password set)
 #   scripts/vm.sh reset      delete the virtual disk + UEFI vars and start over
 #
@@ -13,7 +13,7 @@
 #
 # Options (environment variables):
 #   VM_RAM=8G VM_CPUS=4 VM_DISK_SIZE=40G   VM_ISO=path/to.iso
-#   VM_MEDIA=~/Videos     share a folder read-only into the VM (inside: mediaserver storage add 9p)
+#   VM_MEDIA=~/Videos     share a folder read-only into the VM (inside: nyabox storage add 9p)
 #   VM_USB=1              plug in a 2 GB virtual USB stick (ext4, label TESTUSB) to test auto-mount
 #   VM_DISPLAY=none       headless (use `scripts/vm.sh ssh`), default: a window
 #   PORT_DASH=8800 PORT_JF=18096 PORT_QB=18081 PORT_SSH=2222
@@ -75,7 +75,7 @@ if [[ ! -w /dev/kvm ]]; then
 fi
 
 args=(
-    "${accel[@]}" -smp "$VM_CPUS" -m "$VM_RAM" -name mediaserver-test
+    "${accel[@]}" -smp "$VM_CPUS" -m "$VM_RAM" -name nyabox-test
     -drive "if=pflash,format=raw,readonly=on,file=$CODE"
     -drive "if=pflash,format=raw,file=$VARS"
     -drive "file=$DISK,if=none,id=hd0,format=qcow2,discard=unmap" -device virtio-blk-pci,drive=hd0,bootindex=1
@@ -96,7 +96,7 @@ fi
 if [[ -n ${VM_MEDIA:-} ]]; then
     [[ -d $VM_MEDIA ]] || die "VM_MEDIA=$VM_MEDIA is not a folder"
     args+=(-virtfs "local,path=$VM_MEDIA,mount_tag=hostmedia,security_model=none,readonly=on")
-    echo "sharing $VM_MEDIA as 'hostmedia' (inside the VM: mediaserver storage add 9p)"
+    echo "sharing $VM_MEDIA as 'hostmedia' (inside the VM: nyabox storage add 9p)"
 fi
 
 if [[ ${VM_USB:-0} == 1 ]]; then
@@ -116,6 +116,7 @@ case ${VM_DISPLAY:-gtk} in
     *) args+=(-display "${VM_DISPLAY:-gtk}") ;;
 esac
 
+printf '\e[38;5;212m=^.^= NyaBox test VM\e[0m\n'
 cat <<EOF
   dashboard   http://localhost:$PORT_DASH
   Jellyfin    http://localhost:$PORT_JF

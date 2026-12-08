@@ -3,10 +3,10 @@
 #
 # Installs the files from system/ into ROOT. One script for every way the code gets onto a machine:
 #   build.sh            -> deploy.sh <iso airootfs> --with-src
-#   mediaserver-install -> deploy.sh /install-target --with-src
-#   mediaserver self-update / scripts/vm-sync.sh -> deploy.sh /
+#   nyabox-install -> deploy.sh /install-target --with-src
+#   nyabox self-update / scripts/vm-sync.sh -> deploy.sh /
 #
-# Never touches your configuration (/etc/mediaserver) or data (/srv).
+# Never touches your configuration (/etc/nyabox) or data (/srv).
 set -euo pipefail
 REPO=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 ROOT=${1:?usage: deploy.sh ROOT [--with-src]}
@@ -15,32 +15,48 @@ WITH_SRC=0; [[ ${2:-} == --with-src ]] && WITH_SRC=1
 S=$REPO/system
 
 # CLI + libraries
-install -d "$ROOT/usr/local/bin" "$ROOT/usr/local/lib" "$ROOT/usr/local/share/mediaserver"
+install -d "$ROOT/usr/local/bin" "$ROOT/usr/local/lib" "$ROOT/usr/local/share/nyabox"
 install -m 755 "$S"/bin/* "$ROOT/usr/local/bin/"
-rm -rf "$ROOT/usr/local/lib/mediaserver"
-cp -r "$S/lib/mediaserver" "$ROOT/usr/local/lib/mediaserver"
-find "$ROOT/usr/local/lib/mediaserver" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
-chmod 755 "$ROOT/usr/local/lib/mediaserver/usb-automount"
-install -m 644 "$S"/share/mediaserver/* "$ROOT/usr/local/share/mediaserver/"
+rm -rf "$ROOT/usr/local/lib/nyabox"
+cp -r "$S/lib/nyabox" "$ROOT/usr/local/lib/nyabox"
+find "$ROOT/usr/local/lib/nyabox" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
+chmod 755 "$ROOT/usr/local/lib/nyabox/usb-automount"
+install -m 644 "$S"/share/nyabox/* "$ROOT/usr/local/share/nyabox/"
 
 # /etc: systemd units, docker daemon config, udev rules, console banner
 (cd "$S/etc" && find . -type f) | while read -r f; do
     install -D -m 644 "$S/etc/$f" "$ROOT/etc/${f#./}"
 done
 
-# The container stack + dashboard source
-install -d "$ROOT/opt/mediaserver"
-install -m 644 "$S/opt/mediaserver/compose.yaml" "$ROOT/opt/mediaserver/compose.yaml"
-rm -rf "$ROOT/opt/mediaserver/mediactl"
-cp -r "$S/opt/mediaserver/mediactl" "$ROOT/opt/mediaserver/mediactl"
-find "$ROOT/opt/mediaserver/mediactl" -name __pycache__ -prune -exec rm -rf {} +
+# Console login screen, generated from the banner. agetty reads \-escapes: backslashes are doubled,
+# \e{color} sets colors, \4 is the machine's IPv4 address.
+install -d "$ROOT/etc/issue.d"
+{
+    colors=(lightmagenta lightmagenta lightmagenta lightmagenta magenta magenta lightblue lightblue lightcyan)
+    i=0
+    while IFS= read -r line; do
+        printf '\\e{%s}%s\n' "${colors[i]:-lightcyan}" "${line//\\/\\\\}"
+        i=$((i + 1))
+    done < "$S/share/nyabox/banner.txt"
+    printf '\\e{reset}\n'
+    printf '  Dashboard: http://\\4/    Jellyfin: http://\\4:8096/    qBittorrent: http://\\4:8080/\n'
+    printf '  Log in, then: nya help\n\n'
+} > "$ROOT/etc/issue.d/50-nyabox.issue"
+chmod 644 "$ROOT/etc/issue.d/50-nyabox.issue"
 
-# A copy of this repo (with git history) so the server can `mediaserver self-update`.
+# The container stack + dashboard source
+install -d "$ROOT/opt/nyabox"
+install -m 644 "$S/opt/nyabox/compose.yaml" "$ROOT/opt/nyabox/compose.yaml"
+rm -rf "$ROOT/opt/nyabox/mediactl"
+cp -r "$S/opt/nyabox/mediactl" "$ROOT/opt/nyabox/mediactl"
+find "$ROOT/opt/nyabox/mediactl" -name __pycache__ -prune -exec rm -rf {} +
+
+# A copy of this repo (with git history) so the server can `nyabox self-update`.
 if [[ $WITH_SRC == 1 ]]; then
-    rm -rf "$ROOT/opt/mediaserver/src"
-    install -d "$ROOT/opt/mediaserver/src"
+    rm -rf "$ROOT/opt/nyabox/src"
+    install -d "$ROOT/opt/nyabox/src"
     tar -C "$REPO" --exclude=./out --exclude=./.vm --exclude=./site --exclude='__pycache__' \
-        --exclude='.pytest_cache' -cf - . | tar -C "$ROOT/opt/mediaserver/src" -xf -
+        --exclude='.pytest_cache' -cf - . | tar -C "$ROOT/opt/nyabox/src" -xf -
 fi
 
 echo "deployed to ${ROOT:-/}"

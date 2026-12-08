@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Shell tests for the mediaserver CLI. Run: bash tests/test_cli.sh
+# Shell tests for the nyabox CLI. Run: bash tests/test_cli.sh
 # Everything runs against a temporary directory tree - nothing on the machine is touched.
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export MS_TEST=1 MS_NO_SYSTEMD=1
-export MS_LIB=$REPO/system/lib/mediaserver MS_SHARE=$REPO/system/share/mediaserver
+export MS_LIB=$REPO/system/lib/nyabox MS_SHARE=$REPO/system/share/nyabox
 export ETC_DIR=$T/etc UNIT_DIR=$T/units RUN_DIR=$T/run DATA_DIR=$T/data
 mkdir -p "$UNIT_DIR"
-MS="$REPO/system/bin/mediaserver"
+MS="$REPO/system/bin/nyabox"
 pass=0 fail=0
 ok()   { echo "  ok   $1"; pass=$((pass+1)); }
 bad()  { echo "  FAIL $1"; fail=$((fail+1)); }
@@ -19,18 +19,25 @@ out=$("$MS" help 2>&1)
 check "help lists storage"  grep -q "storage" <<<"$out"
 check "help lists firewall" grep -q "firewall" <<<"$out"
 check "help lists qbit"     grep -q "qbit" <<<"$out"
-check "unknown command falls back to help" grep -q "mediaserver" <<<"$("$MS" nope 2>&1)"
+check "unknown command falls back to help" grep -q "nyabox" <<<"$("$MS" nope 2>&1)"
 check "bad command name rejected" bash -c "! '$MS' '../x' >/dev/null 2>&1"
 mkdir -p "$ETC_DIR/commands"
 printf '# help: my own thing\nmain() { echo "hello $*"; }\n' > "$ETC_DIR/commands/hello.sh"
-check "local command in /etc/mediaserver/commands" grep -qx "hello world" <<<"$("$MS" hello world)"
+check "local command in /etc/nyabox/commands" grep -qx "hello world" <<<"$("$MS" hello world)"
 check "local command shown in help" grep -q "my own thing" <<<"$("$MS" help)"
+
+echo "== banner + nya alias"
+check "nya alias runs nyabox" grep -q "storage" <<<"$("$REPO/system/bin/nya" help 2>&1)"
+check "banner has the name" grep -q "███╗   ██╗" <<<"$(LANG=en_US.UTF-8 "$MS" banner --plain)"
+check "banner is signed" grep -q "by Nyjako" <<<"$(LANG=en_US.UTF-8 "$MS" banner --plain)"
+check "ASCII fallback without UTF-8" bash -c "LC_ALL=C '$MS' banner --plain | grep -q '|_|' && ! LC_ALL=C '$MS' banner --plain | grep -q '█'"
+check "banner lines fit 80 columns" python3 -c "import sys; sys.exit(any(len(l.rstrip(chr(10))) > 80 for f in sys.argv[1:] for l in open(f, encoding='utf-8')))" "$REPO/system/share/nyabox/banner.txt" "$REPO/system/share/nyabox/banner-ascii.txt"
 
 echo "== config"
 (source "$MS_LIB/common.sh"; ensure_conf; conf_set TORRENT_PORT 51413; conf_set NEW_KEY 'a "quoted" value')
-check "conf_set replaces"  grep -qx 'TORRENT_PORT="51413"' "$ETC_DIR/mediaserver.conf"
-check "conf_set appends"   grep -qx 'NEW_KEY="a \\"quoted\\" value"' "$ETC_DIR/mediaserver.conf"
-check "conf file is private" bash -c "[[ \$(stat -c %a '$ETC_DIR/mediaserver.conf') == 600 ]]"
+check "conf_set replaces"  grep -qx 'TORRENT_PORT="51413"' "$ETC_DIR/nyabox.conf"
+check "conf_set appends"   grep -qx 'NEW_KEY="a \\"quoted\\" value"' "$ETC_DIR/nyabox.conf"
+check "conf file is private" bash -c "[[ \$(stat -c %a '$ETC_DIR/nyabox.conf') == 600 ]]"
 v=$(source "$MS_LIB/common.sh"; load_conf; echo "$TORRENT_PORT|$JELLYFIN_PORT")
 check "load_conf: user value + default" test "$v" = "51413|8096"
 
@@ -73,11 +80,11 @@ elif command -v nft >/dev/null; then
 else echo "  skip nft check (nft not installed)"; fi
 (source "$MS_LIB/common.sh"; conf_set FIREWALL no)
 "$MS" firewall open 9000 any >/dev/null 2>&1
-check "firewall open adds port" grep -qx 'EXTRA_TCP_ANY="9000"' "$ETC_DIR/mediaserver.conf"
+check "firewall open adds port" grep -qx 'EXTRA_TCP_ANY="9000"' "$ETC_DIR/nyabox.conf"
 "$MS" firewall open 9000/udp lan >/dev/null 2>&1
-check "firewall open udp lan" grep -qx 'EXTRA_UDP_LAN="9000"' "$ETC_DIR/mediaserver.conf"
+check "firewall open udp lan" grep -qx 'EXTRA_UDP_LAN="9000"' "$ETC_DIR/nyabox.conf"
 "$MS" firewall close 9000 >/dev/null 2>&1
-check "firewall close removes port" grep -qx 'EXTRA_TCP_ANY=""' "$ETC_DIR/mediaserver.conf"
+check "firewall close removes port" grep -qx 'EXTRA_TCP_ANY=""' "$ETC_DIR/nyabox.conf"
 (source "$MS_LIB/common.sh"; conf_set JELLYFIN_FROM sometimes)
 check "invalid FROM value rejected" bash -c "! '$MS' firewall show >/dev/null 2>&1"
 (source "$MS_LIB/common.sh"; conf_set JELLYFIN_FROM lan; conf_set DASHBOARD_PORT 99999)
@@ -86,15 +93,20 @@ check "invalid port rejected" bash -c "! '$MS' firewall show >/dev/null 2>&1"
 
 echo "== deploy.sh"
 R=$T/root; "$REPO/deploy.sh" "$R" --with-src >/dev/null
-check "cli installed + executable" test -x "$R/usr/local/bin/mediaserver"
-check "commands installed" test -f "$R/usr/local/lib/mediaserver/commands/storage.sh"
-check "usb helper executable" test -x "$R/usr/local/lib/mediaserver/usb-automount"
-check "units installed" test -f "$R/etc/systemd/system/mediaserver-firewall.service"
-check "udev rules installed" test -f "$R/etc/udev/rules.d/70-mediaserver-usb-automount.rules"
-check "dashboard installed" test -f "$R/opt/mediaserver/mediactl/mediactl/web.py"
-check "repo copy for self-update" test -x "$R/opt/mediaserver/src/deploy.sh"
-check "no site/ or out/ in repo copy" bash -c "[[ ! -e '$R/opt/mediaserver/src/site' && ! -e '$R/opt/mediaserver/src/out' ]]"
-check "/etc/mediaserver untouched by deploy" test ! -e "$R/etc/mediaserver"
+check "cli installed + executable" test -x "$R/usr/local/bin/nyabox"
+check "commands installed" test -f "$R/usr/local/lib/nyabox/commands/storage.sh"
+check "usb helper executable" test -x "$R/usr/local/lib/nyabox/usb-automount"
+check "units installed" test -f "$R/etc/systemd/system/nyabox-firewall.service"
+check "udev rules installed" test -f "$R/etc/udev/rules.d/70-nyabox-usb-automount.rules"
+check "nya alias installed" test -x "$R/usr/local/bin/nya"
+check "login screen generated" grep -q 'by Nyjako' "$R/etc/issue.d/50-nyabox.issue"
+# shellcheck disable=SC1003  # literal doubled backslashes
+check "login screen escapes backslashes" grep -qF '/\\_/\\' "$R/etc/issue.d/50-nyabox.issue"
+check "ssh greeting installed" test -f "$R/etc/profile.d/nyabox-motd.sh"
+check "dashboard installed" test -f "$R/opt/nyabox/mediactl/mediactl/web.py"
+check "repo copy for self-update" test -x "$R/opt/nyabox/src/deploy.sh"
+check "no site/ or out/ in repo copy" bash -c "[[ ! -e '$R/opt/nyabox/src/site' && ! -e '$R/opt/nyabox/src/out' ]]"
+check "/etc/nyabox untouched by deploy" test ! -e "$R/etc/nyabox"
 
 echo
 echo "$pass passed, $fail failed"
