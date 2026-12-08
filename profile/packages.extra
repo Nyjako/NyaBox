@@ -1,0 +1,25 @@
+# Added on top of the official releng package list.
+# Containers
+docker
+docker-compose
+docker-buildx
+# Intel Quick Sync / VAAPI on the host (vainfo, intel_gpu_top)
+intel-media-driver
+libva-utils
+intel-gpu-tools
+# Storage, NAS, disks
+cifs-utils
+nfs-utils
+smartmontools
+hdparm
+ncdu
+# Monitoring & tools
+lm_sensors
+htop
+btop
+jq
+python
+# Network
+wireguard-tools
+openssh
+rsync

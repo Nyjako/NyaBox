@@ -1,0 +1,18 @@
+[Unit]
+Description=Media server stack (Jellyfin, qBittorrent, dashboard, encoder)
+Requires=docker.service
+After=docker.service network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Pulls images / builds the dashboard on first start, so allow plenty of time.
+TimeoutStartSec=30min
+ExecStart=/usr/local/bin/mediaserver up
+ExecStop=/usr/local/bin/mediaserver down
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=multi-user.target

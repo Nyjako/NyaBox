@@ -1,0 +1,169 @@
+"""SQLite storage shared by the web app and the worker (WAL mode, one connection per thread)."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+DATA_DIR = Path(os.environ.get("MEDIACTL_DATA", "/srv/mediaserver/mediactl"))
+DB_PATH = DATA_DIR / "mediactl.db"
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    # Library scanning
+    "library_roots": ["/srv/media"],
+    "video_exts": [".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".m2ts", ".wmv", ".webm", ".mpg", ".mpeg", ".flv"],
+    "scan_interval_hours": 6,
+    # What counts as an encode candidate
+    "skip_codecs": ["hevc", "av1"],
+    "min_size_mb": 200,
+    "auto_queue": False,
+    # Encoding
+    "encoder": "qsv",          # qsv (Intel Quick Sync) | x265 (CPU, slow, best quality per bit)
+    "quality": 23,             # qsv: global_quality (ICQ), x265: CRF. Lower = better/bigger.
+    "preset": "slow",          # veryfast .. veryslow
+    "ten_bit": "auto",         # auto (match source) | always | never
+    "min_saving_pct": 10,      # discard result if it saves less than this
+    "keep_originals_days": 7,  # originals go to <library>/.mediactl-trash; 0 = delete immediately
+    "scratch_dir": "/srv/scratch",
+    # When to encode
+    "schedule_mode": "always",  # always | window
+    "window_start": "01:00",
+    "window_end": "08:00",
+    "pause_while_streaming": True,
+    # Integrations
+    "jellyfin_api_key": "",
+    "default_save_root": "/srv/media",
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY, root TEXT, size INTEGER, mtime REAL,
+    codec TEXT, pix_fmt TEXT, bit_depth INTEGER, width INTEGER, height INTEGER,
+    duration REAL, bitrate INTEGER, audio TEXT, subs TEXT,
+    probed_at REAL, error TEXT, note TEXT
+);
+CREATE INDEX IF NOT EXISTS files_codec ON files(codec);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',   -- queued running paused canceling done failed canceled skipped
+    priority INTEGER NOT NULL DEFAULT 0, progress REAL DEFAULT 0, speed TEXT, eta REAL,
+    message TEXT, size_before INTEGER, size_after INTEGER, output_path TEXT,
+    created REAL, started REAL, finished REAL
+);
+CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
+CREATE TABLE IF NOT EXISTS trash (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, original_path TEXT, trash_path TEXT,
+    size INTEGER, created REAL
+);
+"""
+
+_local = threading.local()
+
+
+def conn() -> sqlite3.Connection:
+    c = getattr(_local, "conn", None)
+    if c is None:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA busy_timeout=30000")
+        c.executescript(SCHEMA)
+        _local.conn = c
+    return c
+
+
+def q(sql: str, args: tuple | list = ()) -> list[dict]:
+    return [dict(r) for r in conn().execute(sql, args).fetchall()]
+
+
+def q1(sql: str, args: tuple | list = ()) -> dict | None:
+    r = conn().execute(sql, args).fetchone()
+    return dict(r) if r else None
+
+
+def ex(sql: str, args: tuple | list = ()) -> int:
+    cur = conn().execute(sql, args)
+    return cur.lastrowid or cur.rowcount
+
+
+# ------------------------------------------------------------------ settings
+def get_settings() -> dict[str, Any]:
+    s = dict(DEFAULT_SETTINGS)
+    for row in q("SELECT key, value FROM settings"):
+        if row["key"] in DEFAULT_SETTINGS:
+            s[row["key"]] = json.loads(row["value"])
+    return s
+
+
+def get_setting(key: str) -> Any:
+    row = q1("SELECT value FROM settings WHERE key=?", (key,))
+    return json.loads(row["value"]) if row else DEFAULT_SETTINGS.get(key)
+
+
+def set_settings(values: dict[str, Any]) -> dict[str, Any]:
+    clean = validate_settings(values)
+    for k, v in clean.items():
+        ex("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+           (k, json.dumps(v)))
+    return get_settings()
+
+
+def validate_settings(values: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in values.items():
+        if k not in DEFAULT_SETTINGS:
+            continue
+        d = DEFAULT_SETTINGS[k]
+        if isinstance(d, bool):
+            v = bool(v)
+        elif isinstance(d, int):
+            v = int(v)
+            if v < 0:
+                raise ValueError(f"{k} must be >= 0")
+        elif isinstance(d, list):
+            if isinstance(v, str):
+                v = [x.strip() for x in v.replace("\n", ",").split(",") if x.strip()]
+            v = [str(x) for x in v]
+        else:
+            v = str(v).strip()
+        out[k] = v
+    enums = {"encoder": {"qsv", "x265"}, "ten_bit": {"auto", "always", "never"},
+             "schedule_mode": {"always", "window"},
+             "preset": {"veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"}}
+    for k, allowed in enums.items():
+        if k in out and out[k] not in allowed:
+            raise ValueError(f"{k} must be one of {sorted(allowed)}")
+    for k in ("window_start", "window_end"):
+        if k in out:
+            hh, _, mm = out[k].partition(":")
+            if not (hh.isdigit() and mm.isdigit() and int(hh) < 24 and int(mm) < 60):
+                raise ValueError(f"{k} must look like 01:30")
+    if "quality" in out and not 1 <= out["quality"] <= 51:
+        raise ValueError("quality must be 1-51")
+    for k in ("library_roots",):
+        if k in out:
+            for p in out[k]:
+                if not p.startswith(("/srv", "/mnt")):
+                    raise ValueError("library folders must be under /srv or /mnt")
+    return out
+
+
+# ------------------------------------------------------------------ small state values (not user settings)
+def get_state(key: str, default: Any = None) -> Any:
+    row = q1("SELECT value FROM settings WHERE key=?", ("_state:" + key,))
+    return json.loads(row["value"]) if row else default
+
+
+def set_state(key: str, value: Any) -> None:
+    ex("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+       ("_state:" + key, json.dumps(value)))
+
+
+def now() -> float:
+    return time.time()

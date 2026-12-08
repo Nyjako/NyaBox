@@ -1,0 +1,13 @@
+[Unit]
+Description=Docker storage in RAM (live USB only)
+ConditionKernelCommandLine=archisobasedir
+Before=docker.service
+
+[Mount]
+What=tmpfs
+Where=/var/lib/docker
+Type=tmpfs
+Options=size=6G,mode=0711
+
+[Install]
+WantedBy=local-fs.target

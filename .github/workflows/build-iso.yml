@@ -1,0 +1,22 @@
+name: Build ISO
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: ./build.sh --inside
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mediaserver-iso
+          path: out/*.iso
+          compression-level: 0

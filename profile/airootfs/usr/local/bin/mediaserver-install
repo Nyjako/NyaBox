@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# mediaserver-install - install the live system to an internal disk.
+#
+# Wipes the chosen disk, installs Arch Linux with the same media stack, copies over
+# everything configured on the live USB (passwords, NAS mounts, Jellyfin/qBittorrent
+# config, dashboard settings) and makes it boot with systemd-boot (UEFI).
+#
+# Options (all optional, otherwise asked interactively):
+#   --disk /dev/nvme0n1  --hostname mediaserver  --user media
+#   --timezone Europe/Warsaw  --keymap pl  --locale en_US.UTF-8  --yes
+set -euo pipefail
+
+DISK="" HOSTNAME_NEW="" USERNAME="" TIMEZONE="" KEYMAP="" LOCALE="" ASSUME_YES=0
+TARGET=/install-target
+
+die() { echo "error: $*" >&2; exit 1; }
+ask() { local v; read -rp "$1 [$2]: " v; echo "${v:-$2}"; }
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --disk) DISK=$2; shift 2 ;;
+        --hostname) HOSTNAME_NEW=$2; shift 2 ;;
+        --user) USERNAME=$2; shift 2 ;;
+        --timezone) TIMEZONE=$2; shift 2 ;;
+        --keymap) KEYMAP=$2; shift 2 ;;
+        --locale) LOCALE=$2; shift 2 ;;
+        --yes) ASSUME_YES=1; shift ;;
+        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        *) die "unknown option $1" ;;
+    esac
+done
+
+[[ $EUID -eq 0 ]] || die "run as root"
+[[ -d /run/archiso ]] || die "this only runs from the live USB"
+[[ -d /sys/firmware/efi ]] || die "boot the USB in UEFI mode (legacy BIOS boot is not supported)"
+
+# ------------------------------------------------------------------ choose disk
+live_dev=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
+live_disk=${live_dev:+$(lsblk -no PKNAME "$live_dev" 2>/dev/null || true)}
+
+echo "Disks:"
+lsblk -dpno NAME,SIZE,MODEL,TRAN | grep -vE '/dev/(loop|sr|zram)' | while read -r line; do
+    name=${line%% *}
+    [[ -n $live_disk && $name == "/dev/$live_disk" ]] && echo "  $line   <- this USB stick" || echo "  $line"
+done
+[[ -n $DISK ]] || DISK=$(ask "Install to disk" "$(lsblk -dpno NAME,TRAN | awk '$2!="usb"{print $1}' | grep -E 'nvme|sd' | head -1)")
+[[ -b $DISK ]] || die "$DISK is not a block device"
+[[ -n $live_disk && $DISK == "/dev/$live_disk" ]] && die "that is the USB stick you booted from"
+
+[[ -n $HOSTNAME_NEW ]] || HOSTNAME_NEW=$(ask "Hostname" mediaserver)
+[[ -n $USERNAME ]] || USERNAME=$(ask "Your login user" media)
+[[ -n $TIMEZONE ]] || TIMEZONE=$(ask "Timezone" Europe/Warsaw)
+[[ -n $KEYMAP ]] || KEYMAP=$(ask "Console keymap" pl)
+[[ -n $LOCALE ]] || LOCALE=$(ask "Locale" en_US.UTF-8)
+[[ $USERNAME =~ ^[a-z_][a-z0-9_-]*$ ]] || die "invalid user name"
+
+while :; do
+    read -rsp "Password for $USERNAME (also used for sudo): " PW1; echo
+    read -rsp "Repeat: " PW2; echo
+    [[ -n $PW1 && $PW1 == "$PW2" ]] && break
+    echo "Passwords empty or different, try again."
+done
+
+echo
+echo "!!! ALL DATA ON $DISK WILL BE ERASED !!!"
+lsblk "$DISK"
+if [[ $ASSUME_YES -ne 1 ]]; then
+    read -rp "Type YES to continue: " confirm
+    [[ $confirm == YES ]] || die "aborted"
+fi
+
+# ------------------------------------------------------------------ partition
+echo ">> Partitioning $DISK"
+umount -R "$TARGET" 2>/dev/null || true
+wipefs -af "$DISK"
+sgdisk --zap-all "$DISK"
+sgdisk -n1:0:+1G -t1:ef00 -c1:EFI -n2:0:0 -t2:8304 -c2:root "$DISK"
+partprobe "$DISK"; udevadm settle
+mapfile -t PARTS < <(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2=="part"{print $1}')
+EFI_PART=${PARTS[0]}; ROOT_PART=${PARTS[1]}
+
+mkfs.fat -F32 -n EFI "$EFI_PART"
+mkfs.ext4 -F -L mediaserver "$ROOT_PART"
+mkdir -p "$TARGET"
+mount "$ROOT_PART" "$TARGET"
+mount --mkdir -o fmask=0077,dmask=0077 "$EFI_PART" "$TARGET/boot"
+
+# ------------------------------------------------------------------ base system
+echo ">> Installing packages (needs internet)"
+mapfile -t PKGS < <(grep -vE '^\s*(#|$)' /etc/mediaserver/install-packages.txt)
+pacstrap -K "$TARGET" "${PKGS[@]}"
+genfstab -U "$TARGET" >> "$TARGET/etc/fstab"
+
+# ------------------------------------------------------------------ copy mediaserver bits from live
+echo ">> Copying media server setup and live configuration"
+cp -a /opt/mediaserver "$TARGET/opt/"
+install -m 755 /usr/local/bin/mediaserver "$TARGET/usr/local/bin/"
+cp -a /etc/mediaserver "$TARGET/etc/"
+rm -f "$TARGET/etc/mediaserver/install-packages.txt"
+install -Dm644 /etc/systemd/system/mediaserver.service "$TARGET/etc/systemd/system/mediaserver.service"
+install -Dm644 /etc/docker/daemon.json "$TARGET/etc/docker/daemon.json"
+install -Dm644 /etc/udev/rules.d/69-mediaserver-hdparm.rules "$TARGET/etc/udev/rules.d/69-mediaserver-hdparm.rules"
+install -Dm644 /etc/issue.d/50-mediaserver.issue "$TARGET/etc/issue.d/50-mediaserver.issue"
+cp -a /etc/systemd/network/. "$TARGET/etc/systemd/network/" 2>/dev/null || true
+NAS_UNITS=()
+for u in /etc/systemd/system/mnt-*.mount; do
+    [[ -f $u ]] || continue
+    cp -a "$u" "$TARGET/etc/systemd/system/"
+    NAS_UNITS+=("$(basename "$u")")
+    mkdir -p "$TARGET$(sed -n 's/^Where=//p' "$u")"
+done
+mkdir -p "$TARGET/srv"
+# App data (configs, Jellyfin metadata, dashboard DB). Skip downloads/scratch, they may be huge.
+if [[ -d /srv/mediaserver ]]; then
+    systemctl stop mediaserver.service 2>/dev/null || true
+    cp -a /srv/mediaserver "$TARGET/srv/"
+fi
+install -d -o 1000 -g 1000 -m 775 "$TARGET/srv/media" "$TARGET/srv/downloads" "$TARGET/srv/scratch"
+
+# ------------------------------------------------------------------ configure inside chroot
+echo ">> Configuring system"
+ROOT_UUID=$(blkid -s UUID -o value "$ROOT_PART")
+NAS_UNITS_STR="${NAS_UNITS[*]:-}"
+arch-chroot "$TARGET" /usr/bin/env \
+    HOSTNAME_NEW="$HOSTNAME_NEW" USERNAME="$USERNAME" TIMEZONE="$TIMEZONE" KEYMAP="$KEYMAP" \
+    LOCALE="$LOCALE" ROOT_UUID="$ROOT_UUID" NAS_UNITS_STR="$NAS_UNITS_STR" \
+    /bin/bash -euo pipefail <<'CHROOT'
+ln -sf "/usr/share/zoneinfo/$TIMEZONE" /etc/localtime
+hwclock --systohc || true
+sed -i "s/^#\(${LOCALE} \)/\1/" /etc/locale.gen
+grep -q "^${LOCALE} " /etc/locale.gen || echo "${LOCALE} UTF-8" >> /etc/locale.gen
+locale-gen
+echo "LANG=$LOCALE" > /etc/locale.conf
+echo "KEYMAP=$KEYMAP" > /etc/vconsole.conf
+echo "$HOSTNAME_NEW" > /etc/hostname
+printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 %s.localdomain %s\n' "$HOSTNAME_NEW" "$HOSTNAME_NEW" > /etc/hosts
+
+# User gets uid 1000 = the uid all containers run as, so files are shared cleanly.
+useradd -m -u 1000 -U -G wheel,docker,video,render -s /bin/bash "$USERNAME"
+echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/10-wheel
+chmod 440 /etc/sudoers.d/10-wheel
+passwd -l root
+
+# If the live USB had no wired network file (older archiso), add a DHCP one.
+if ! ls /etc/systemd/network/*.network >/dev/null 2>&1; then
+    printf '[Match]\nType=ether\nKind=!*\n\n[Network]\nDHCP=yes\nMulticastDNS=yes\n' > /etc/systemd/network/20-wired.network
+fi
+# mDNS (http://<hostname>.local) via systemd-resolved, same as on the live USB
+mkdir -p /etc/systemd/resolved.conf.d
+printf '[Resolve]\nMulticastDNS=yes\n' > /etc/systemd/resolved.conf.d/mdns.conf
+
+# Bootloader
+bootctl --esp-path=/boot install
+cat > /boot/loader/loader.conf <<EOF
+default mediaserver.conf
+timeout 2
+editor no
+EOF
+cat > /boot/loader/entries/mediaserver.conf <<EOF
+title   Mediaserver (Arch Linux)
+linux   /vmlinuz-linux
+initrd  /intel-ucode.img
+initrd  /initramfs-linux.img
+options root=UUID=$ROOT_UUID rw quiet
+EOF
+cat > /boot/loader/entries/mediaserver-fallback.conf <<EOF
+title   Mediaserver (fallback initramfs)
+linux   /vmlinuz-linux
+initrd  /intel-ucode.img
+initrd  /initramfs-linux-fallback.img
+options root=UUID=$ROOT_UUID rw
+EOF
+
+systemctl enable systemd-networkd systemd-resolved systemd-timesyncd sshd docker \
+    fstrim.timer systemd-boot-update.service mediaserver.service
+for u in $NAS_UNITS_STR; do systemctl enable "$u"; done
+CHROOT
+
+echo "$USERNAME:$PW1" | arch-chroot "$TARGET" chpasswd
+ln -sf ../run/systemd/resolve/stub-resolv.conf "$TARGET/etc/resolv.conf"
+
+sync
+umount -R "$TARGET"
+echo
+echo "Installed. Remove the USB stick and reboot:  reboot"
+echo "First boot downloads the containers again (a few minutes), then everything is at"
+echo "http://$HOSTNAME_NEW.local/  - same passwords as on the live USB (mediaserver creds)."
