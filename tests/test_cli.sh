@@ -138,10 +138,20 @@ echo "== firewall"
 "$MS" firewall show > "$T/fw.nft" 2>/dev/null
 check "rules render" grep -q "chain forward_guard" "$T/fw.nft"
 check "custom torrent port used" grep -q 'tcp dport 51413 accept comment "torrent"' "$T/fw.nft"
-if command -v nft >/dev/null && nft -c -f "$T/fw.nft" >/dev/null 2>&1; then ok "nft accepts the rules"
-elif command -v nft >/dev/null; then
-    if nft -c -f "$T/fw.nft" 2>&1 | grep -q "Operation not permitted"; then echo "  skip nft check (no permission)"; else bad "nft accepts the rules"; fi
-else echo "  skip nft check (nft not installed)"; fi
+# `nft -c` needs real netlink/kernel access just to initialize its cache, even for a trivially
+# valid ruleset - it's not a pure syntax checker. So a sandbox without that access (seen in CI,
+# with a message that doesn't always say the same thing) fails *any* ruleset the same way; check
+# a known-good trivial one first to tell "this sandbox can't check at all" from "our rules are bad".
+echo "table inet nyabox_probe {}" > "$T/trivial.nft"
+if ! command -v nft >/dev/null; then
+    echo "  skip nft check (nft not installed)"
+elif ! nft -c -f "$T/trivial.nft" >/dev/null 2>&1; then
+    echo "  skip nft check (no netlink access in this sandbox)"
+elif nft -c -f "$T/fw.nft" >/dev/null 2>&1; then
+    ok "nft accepts the rules"
+else
+    bad "nft accepts the rules"
+fi
 (source "$MS_LIB/common.sh"; conf_set FIREWALL no)
 "$MS" firewall open 9000 any >/dev/null 2>&1
 check "firewall open adds port" grep -qx 'EXTRA_TCP_ANY="9000"' "$ETC_DIR/nyabox.conf"
