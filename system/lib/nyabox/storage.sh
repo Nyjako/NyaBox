@@ -82,7 +82,9 @@ storage_render() {
 storage_apply() {
     local start=1 name unit changed=() removed=()
     [[ ${1:-} == --no-start ]] && start=0
-    install -d -m 700 "$STORAGE_DIR"
+    # Owned by $MEDIA_UID (not root): the dashboard writes new <name>.conf/.cred pairs here
+    # directly (as that uid, via a bind mount - see compose.yaml), same as it does for .env.
+    install -d -o "$MEDIA_UID" -g "$MEDIA_GID" -m 700 "$STORAGE_DIR"
     for name in $(storage_names); do
         valid_name "$name" || { warn "skipping $name.conf: bad name (use a-z 0-9 _)"; continue; }
         unit=$UNIT_DIR/$(unit_name "$name")
@@ -106,6 +108,9 @@ storage_apply() {
         if [[ $start == 1 ]]; then
             if [[ " ${changed[*]} " == *" $name "* ]]; then sysd restart "$unit" || true; fi
             sysd enable --now "$unit" >/dev/null 2>&1 || warn "could not mount /mnt/$name - see: journalctl -u $unit"
+            if [[ $MS_NO_SYSTEMD == 1 ]] || systemctl is-active -q "$unit" 2>/dev/null; then
+                storage_post_mount "$name"
+            fi
         else
             sysd enable "$unit" >/dev/null 2>&1 || true
         fi
@@ -113,6 +118,23 @@ storage_apply() {
     [[ ${#changed[@]} -gt 0 ]] && info "updated: ${changed[*]}"
     [[ ${#removed[@]} -gt 0 ]] && info "removed: ${removed[*]}"
     return 0
+}
+
+# storage_post_mount NAME  - housekeeping once a share's unit is confirmed active: chown it in
+# for the media server if the add flow asked for that, and register it as a Jellyfin/encode
+# library. Runs on every apply (not just the first) so a share dropped straight into
+# /etc/nyabox/storage - e.g. by the dashboard - gets the same treatment as `nyabox storage add`.
+# Safe to repeat: CHOWN=yes removes itself after the first run, and dashboard_add_library is a
+# no-op once the path is already in library_roots.
+storage_post_mount() {
+    local name=$1
+    storage_load "$name"
+    if grep -q '^CHOWN=yes' "$STORAGE_DIR/$name.conf" 2>/dev/null && [[ $MS_NO_SYSTEMD != 1 ]]; then
+        info "chown -R $MEDIA_UID:$MEDIA_GID /mnt/$name (can take a while)"
+        chown -R "$MEDIA_UID:$MEDIA_GID" "/mnt/$name"
+        sed -i '/^CHOWN=yes/d' "$STORAGE_DIR/$name.conf"
+    fi
+    [[ $LIBRARY == yes ]] && dashboard_add_library "/mnt/$name"
 }
 
 storage_list() {
@@ -140,13 +162,14 @@ storage_list() {
 
 storage_write_conf() {  # storage_write_conf name KEY=VALUE...
     local name=$1; shift
-    install -d -m 700 "$STORAGE_DIR"
+    install -d -o "$MEDIA_UID" -g "$MEDIA_GID" -m 700 "$STORAGE_DIR"
     {
         echo "# $name - created $(date +%F) by nyabox storage add. Edit, then: nyabox storage apply"
         local kv
         for kv in "$@"; do printf '%s="%s"\n' "${kv%%=*}" "${kv#*=}"; done
     } > "$STORAGE_DIR/$name.conf"
     chmod 600 "$STORAGE_DIR/$name.conf"
+    chown "$MEDIA_UID:$MEDIA_GID" "$STORAGE_DIR/$name.conf"
 }
 
 # ------------------------------------------------------------------ interactive add
@@ -171,9 +194,11 @@ storage_add_smb() {
     user=$(ask "Username (empty = guest)" "")
     pass=""; [[ -n $user ]] && pass=$(ask_secret "Password")
     vers=$(ask "SMB version (3.0; try 2.0 or 1.0 for a very old NAS)" "3.0")
+    install -d -o "$MEDIA_UID" -g "$MEDIA_GID" -m 700 "$STORAGE_DIR"
     ( umask 077
       if [[ -n $user ]]; then printf 'username=%s\npassword=%s\n' "$user" "$pass"; else printf 'username=guest\npassword=\n'; fi \
         > "$STORAGE_DIR/$name.cred" )
+    chown "$MEDIA_UID:$MEDIA_GID" "$STORAGE_DIR/$name.cred"
     storage_write_conf "$name" TYPE=smb SERVER="$server" SHARE="$share" SMB_VERSION="$vers" LIBRARY=yes
     echo "$name"
 }
@@ -234,12 +259,6 @@ storage_add() {
     storage_apply >/dev/null
     if [[ $MS_NO_SYSTEMD == 1 ]] || systemctl is-active -q "$(unit_name "$name")"; then
         info "mounted at /mnt/$name"
-        storage_load "$name"
-        if grep -q '^CHOWN=yes' "$STORAGE_DIR/$name.conf" && [[ $MS_NO_SYSTEMD != 1 ]]; then
-            info "chown -R $MEDIA_UID:$MEDIA_GID /mnt/$name (can take a while)"; chown -R "$MEDIA_UID:$MEDIA_GID" "/mnt/$name"
-            sed -i '/^CHOWN=yes/d' "$STORAGE_DIR/$name.conf"
-        fi
-        [[ $LIBRARY == yes ]] && dashboard_add_library "/mnt/$name"
         echo "Add /mnt/$name as a library in Jellyfin (Dashboard -> Libraries)."
     else
         warn "mount failed. Details: journalctl -u $(unit_name "$name") -n 20"

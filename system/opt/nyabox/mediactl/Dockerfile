@@ -11,7 +11,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MEDIACTL_DATA=/srv/nyabox/mediactl
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 python3-venv util-linux procps \
+ && apt-get install -y --no-install-recommends python3 python3-venv util-linux procps smbclient \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/venv
 

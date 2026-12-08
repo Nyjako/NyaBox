@@ -1,0 +1,6 @@
+[Unit]
+Description=Apply storage definitions (mount a share just added/removed/changed)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nyabox storage apply

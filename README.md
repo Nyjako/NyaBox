@@ -24,11 +24,11 @@
 - **Remote access** via `nyabox vpn`: dials out to a WireGuard relay (e.g. a cheap cloud VPS) so you can reach it from outside even without a static IP or port forwarding.
 
 ```
-┌──────────────── Arch Linux host (live USB or installed) ─────────────────────┐
-│ nyabox CLI · systemd · nftables firewall · /mnt/<storage> · /srv (data)   │
-│ ┌──────────────── Docker Compose (pinned versions) ─────────────────┐          │
-│ │ jellyfin :8096   qbittorrent :8080/:6881   web :80   worker       │ ← iGPU   │
-│ └────────────────────────────────────────────────────────────────────┘          │
+┌──────────────── Arch Linux host (live USB or installed) ───────────────────────┐
+│  nyabox CLI · systemd · nftables firewall · /mnt/<storage> · /srv (data)       │
+│  ┌───────────────── Docker Compose (pinned versions) ─────────────────┐        │
+│  │ jellyfin :8096   qbittorrent :8080/:6881   web :80   worker       │ ← iGPU  │
+│  └────────────────────────────────────────────────────────────────────┘        │
 └────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -153,6 +153,10 @@ nyabox storage list
 sudo nyabox storage edit nas     # change settings, re-mounts
 sudo nyabox storage remove nas   # unmounts; files on the share are untouched
 ```
+
+An SMB/CIFS share can also be added from the dashboard's Settings page: it tests the connection
+(wrong address/credentials/share are rejected before anything is written), then mounts it with
+the right permissions for the media server, same as the CLI does.
 
 Each storage is a small file, mounted at `/mnt/<name>` by a generated systemd unit:
 

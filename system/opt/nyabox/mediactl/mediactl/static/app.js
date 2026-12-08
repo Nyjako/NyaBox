@@ -411,12 +411,13 @@ views.settings = async () => {
   main.innerHTML = `<form id="sf">
   <div class="card"><h2>Library</h2><div class="form">
     <div class="full"><label>Library folders to scan (one per line)</label><textarea name="library_roots">${esc(s.library_roots.join("\n"))}</textarea>
-      <div class="help">Local: /srv/media. NAS shares appear under /mnt/&lt;name&gt; after <code>nyabox nas-add</code>.</div></div>
+      <div class="help">Local: /srv/media. Network drives appear under /mnt/&lt;name&gt; - add one below.</div></div>
     <div><label>Rescan every (hours)</label><input type="number" name="scan_interval_hours" min="1" value="${s.scan_interval_hours}"></div>
     <div><label>Ignore files smaller than (MB)</label><input type="number" name="min_size_mb" min="0" value="${s.min_size_mb}"></div>
     <div><label>Default download folder</label><input name="default_save_root" value="${esc(s.default_save_root)}"></div>
     <div class="full"><label><input type="checkbox" name="auto_queue" ${s.auto_queue ? "checked" : ""}> Automatically queue new non-HEVC files found by scans</label></div>
   </div></div>
+  <div class="card"><h2>Network drives</h2><div id="stb" class="muted">Loading…</div></div>
   <div class="card"><h2>Encoding</h2><div class="form">
     <div><label>Encoder</label><select name="encoder">${opt("encoder", [["qsv", "Intel Quick Sync (fast)"], ["x265", "x265 on CPU (slow, smallest)"]])}</select></div>
     <div><label>Quality (lower = better, bigger)</label><input type="number" name="quality" min="1" max="51" value="${s.quality}">
@@ -453,6 +454,7 @@ views.settings = async () => {
   </div></form>
   <form id="qf" class="card" style="margin-top:14px"><h2>qBittorrent</h2><div id="qfb" class="muted">Loading…</div></form>`;
   qbitSettings();
+  storageSettings();
   folderInput($("#sf [name=scratch_dir]")); folderInput($("#sf [name=default_save_root]"));
   $("#sf").onsubmit = async (e) => {
     e.preventDefault();
@@ -521,6 +523,49 @@ async function qbitSettings() {
     try { [b.schedule_from_hour, b.schedule_from_min] = t(el.sched_from.value); [b.schedule_to_hour, b.schedule_to_min] = t(el.sched_to.value); }
     catch (err) { toast(err.message, true); return; }
     await act(() => api("/api/qbit/prefs", { method: "PUT", body: b }), "qBittorrent settings saved");
+  };
+}
+
+// ---------------------------------------------------------------- network drives card
+async function storageSettings() {
+  let shares;
+  try { shares = await api("/api/storage"); } catch (e) { $("#stb").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  const rows = shares.length
+    ? shares.map((s) => `<div class="full kv small"><span class="k">${esc(s.name)}</span><span>
+        //${esc(s.server)}/${esc(s.share)} · ${s.mounted ? "mounted at /mnt/" + esc(s.name) : "mounting… (reopen this page to check again)"}
+        · <button type="button" class="link" data-rm="${esc(s.name)}">remove</button></span></div>`).join("")
+    : `<div class="full muted">No network drives added yet.</div>`;
+  $("#stb").outerHTML = `<div class="form" id="stb">
+    ${rows}
+    <h3 class="full">Add an SMB/CIFS network drive</h3>
+    <div><label>Name (mounted at /mnt/&lt;name&gt;)</label><input name="st_name" pattern="[a-z0-9][a-z0-9_]{0,30}" placeholder="nas" required></div>
+    <div><label>Server address</label><input name="st_server" placeholder="192.168.1.110" required></div>
+    <div><label>Share name</label><input name="st_share" placeholder="Videos" required></div>
+    <div><label>Username (empty = guest)</label><input name="st_user" autocomplete="off"></div>
+    <div><label>Password</label><input type="password" name="st_pass" autocomplete="new-password"></div>
+    <div><label>SMB version</label><select name="st_vers">
+      <option value="3.0" selected>3.0 (most NAS)</option><option value="2.1">2.1</option><option value="2.0">2.0 (older NAS)</option><option value="1.0">1.0 (very old NAS)</option>
+    </select></div>
+    <div class="full"><label><input type="checkbox" name="st_lib" checked> Add it as a library to scan for encoding</label></div>
+    <div class="full"><button class="primary" type="button" id="stadd">Test connection & add</button></div>
+  </div>`;
+  const box = $("#stb");
+  for (const btn of box.querySelectorAll("[data-rm]")) {
+    btn.onclick = async () => {
+      if (!confirm(`Remove ${btn.dataset.rm}? Files on the share itself are untouched.`)) return;
+      await act(() => api(`/api/storage/${btn.dataset.rm}`, { method: "DELETE" }), "Removed");
+      storageSettings();
+    };
+  }
+  box.querySelector("#stadd").onclick = async () => {
+    const v = (name) => box.querySelector(`[name=${name}]`).value;
+    const body = {
+      name: v("st_name").trim(), server: v("st_server").trim(), share: v("st_share").trim(),
+      username: v("st_user"), password: v("st_pass"), smb_version: v("st_vers"),
+      library: box.querySelector("[name=st_lib]").checked,
+    };
+    await act(() => api("/api/storage", { method: "POST", body }), "Added - mounting now");
+    storageSettings();
   };
 }
 

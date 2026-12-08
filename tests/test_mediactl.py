@@ -30,6 +30,8 @@ def web_client(tmp_path, monkeypatch):
     monkeypatch.setenv("JELLYFIN_PASSWORD", "changeme")
     monkeypatch.setenv("SESSION_SECRET", "testsecret")
     monkeypatch.setenv("NYABOX_ENV_FILE", str(env_file))
+    monkeypatch.setenv("NYABOX_STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("NYABOX_MOUNT_ROOT", str(tmp_path / "mnt"))
     for m in [m for m in sys.modules if m.startswith("mediactl")]:
         del sys.modules[m]
     from fastapi.testclient import TestClient
@@ -37,6 +39,7 @@ def web_client(tmp_path, monkeypatch):
     web.qbit.ensure_prefs = lambda: None  # no real qBittorrent to poll in the background
     web.qbit.set_preferences = lambda prefs: None  # no real qBittorrent to call either
     web.jellyfin.change_password = lambda user, cur, new: None  # no real Jellyfin to call
+    web.storage._test_smb = lambda *a: None  # no real NAS to connect to in tests
     # lifespan starts _init_jellyfin as a background thread - neuter it here so it can't race
     # with a test's own mocks; tests that exercise it directly call real_init_jellyfin() instead.
     real_init_jellyfin = web._init_jellyfin
@@ -321,3 +324,77 @@ def test_jellyfin_auto_setup_skips_if_already_done(web_client):
     web.jellyfin.public_info = lambda: {"StartupWizardCompleted": True}
     web.jellyfin.run_startup_wizard = lambda *a: (_ for _ in ()).throw(AssertionError("should not run"))
     real_init_jellyfin()  # must not raise
+
+
+def test_storage_add_list_remove(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+
+    assert client.get("/api/storage").json() == []
+
+    r = client.post("/api/storage", json={"name": "nas", "server": "192.168.1.110", "share": "Videos",
+                                           "username": "u", "password": "p"})
+    assert r.status_code == 200, r.text
+
+    listed = client.get("/api/storage").json()
+    assert listed == [{"name": "nas", "type": "smb", "server": "192.168.1.110", "share": "Videos",
+                        "smb_version": "3.0", "mounted": False}]
+
+    conf = (web.storage.STORAGE_DIR / "nas.conf").read_text()
+    assert 'SERVER="192.168.1.110"' in conf and 'SHARE="Videos"' in conf and 'LIBRARY="yes"' in conf
+    cred = (web.storage.STORAGE_DIR / "nas.cred").read_text()
+    assert cred == "username=u\npassword=p\n"
+
+    assert client.delete("/api/storage/nas").status_code == 200
+    assert client.get("/api/storage").json() == []
+    assert not (web.storage.STORAGE_DIR / "nas.conf").exists()
+    assert not (web.storage.STORAGE_DIR / "nas.cred").exists()
+
+
+def test_storage_add_shows_mounted_once_the_host_mounts_it(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    client.post("/api/storage", json={"name": "nas", "server": "192.168.1.110", "share": "Videos"})
+    assert client.get("/api/storage").json()[0]["mounted"] is False
+
+    # the actual mount only ever happens on the host; fake what the host mounting it would mean
+    # for this container's view of /mnt (can't make a real mountpoint in a test).
+    web.storage._is_mounted = lambda name: name == "nas"
+    assert client.get("/api/storage").json()[0]["mounted"] is True
+
+
+def test_storage_rejects_duplicate_name(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    body = {"name": "nas", "server": "192.168.1.110", "share": "Videos"}
+    assert client.post("/api/storage", json=body).status_code == 200
+    r = client.post("/api/storage", json=body)
+    assert r.status_code == 400 and "already exists" in r.json()["detail"]
+
+
+def test_storage_rejects_shell_metacharacters(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/storage", json={"name": "nas", "server": "192.168.1.110",
+                                           "share": 'Videos" ; rm -rf / #'})
+    assert r.status_code == 400
+
+
+def test_storage_rejects_bad_name(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/storage", json={"name": "Not Valid!", "server": "x", "share": "y"})
+    assert r.status_code == 400
+
+
+def test_storage_connection_test_failure_blocks_add(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+
+    def fails(*a):
+        raise web.storage.StorageError("couldn't connect: NT_STATUS_LOGON_FAILURE")
+    web.storage._test_smb = fails
+
+    r = client.post("/api/storage", json={"name": "nas", "server": "192.168.1.110", "share": "Videos"})
+    assert r.status_code == 400 and "LOGON_FAILURE" in r.json()["detail"]
+    assert client.get("/api/storage").json() == []  # nothing written on a failed test

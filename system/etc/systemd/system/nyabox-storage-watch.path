@@ -1,0 +1,14 @@
+[Unit]
+Description=Watch /etc/nyabox/storage for changes (e.g. a share added from the dashboard)
+# nyabox.service's ExecStartPre creates the directory (`storage apply`) - the watch target has
+# to exist before this unit starts, which is all that's needed; no dependency, just ordering.
+After=nyabox.service
+
+[Path]
+# Fires whenever a file is added/removed/renamed in the directory - covers the dashboard
+# dropping a new <name>.conf/.cred pair, and `nyabox storage remove` deleting one.
+PathChanged=/etc/nyabox/storage
+Unit=nyabox-storage-apply.service
+
+[Install]
+WantedBy=multi-user.target

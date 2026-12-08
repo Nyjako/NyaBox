@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, system
+from . import db, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .encoder import EncodeError, restore_from_trash
 from .scanner import is_candidate, queue_paths
@@ -581,6 +581,41 @@ def qbit_transfer():
 def qbit_altspeed():
     _svc(qbit.toggle_alt_speed)
     return _svc(qbit.transfer_info)
+
+
+# ------------------------------------------------------------------ network drives
+class StorageAdd(BaseModel):
+    name: str
+    server: str
+    share: str
+    username: str = ""
+    password: str = ""
+    smb_version: str = "3.0"
+    library: bool = True
+
+
+@app.get("/api/storage", dependencies=[Depends(auth)])
+def storage_list():
+    return storage.list_shares()
+
+
+@app.post("/api/storage", dependencies=[Depends(auth)])
+def storage_add(req: StorageAdd):
+    try:
+        storage.add_smb_share(req.name, req.server, req.share, req.username, req.password,
+                               req.smb_version, req.library)
+    except storage.StorageError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
+
+
+@app.delete("/api/storage/{name}", dependencies=[Depends(auth)])
+def storage_remove(name: str):
+    try:
+        storage.remove_share(name)
+    except storage.StorageError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
 
 
 # ------------------------------------------------------------------ folders + settings
