@@ -24,6 +24,8 @@ htop
 btop
 ncdu
 jq
+git
+nftables
 python
 wireguard-tools
 rsync

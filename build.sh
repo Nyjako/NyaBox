@@ -1,61 +1,98 @@
 #!/usr/bin/env bash
-# Build the mediaserver ISO.
+# Build the bootable ISO -> out/mediaserver-YYYY.MM.DD-x86_64.iso
 #
-# Runs mkarchiso inside an official Arch Linux container, so it works the same
-# on Manjaro, Ubuntu or anything else with Docker. Result: ./out/mediaserver-*.iso
+# Runs mkarchiso inside an official Arch Linux container, so it works the same on Manjaro,
+# Ubuntu or anything else with Docker.
 #
-#   ./build.sh            # build with Docker (recommended)
-#   sudo ./build.sh --native   # build directly on an Arch host with archiso installed
+#   ./build.sh                       normal build
+#   ./build.sh --dev-key [PUBKEY]    + your SSH key for root on the live system (VM testing, vm-sync)
+#   sudo ./build.sh --native         build directly on an Arch host with archiso installed
+#
+# Optional ./site/ directory (git-ignored) is copied to /etc/mediaserver on the ISO: put a
+# preconfigured mediaserver.conf and storage/*.conf (+ .cred) there - see site.example/.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
 # shellcheck disable=SC2016  # $repo/$arch are pacman variables
 ARCH_MIRROR=${ARCH_MIRROR:-'https://geo.mirror.pkgbuild.com/$repo/os/$arch'}
+MODE=docker
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --native) MODE=native; shift ;;
+        --inside) MODE=inside; shift ;;
+        --dev-key)
+            key=${2:-}
+            if [[ -z $key || $key == --* ]]; then
+                # shellcheck disable=SC2012
+                key=$(ls ~/.ssh/id_ed25519.pub ~/.ssh/id_ecdsa.pub ~/.ssh/id_rsa.pub 2>/dev/null | head -1 || true)
+                [[ -n $key ]] || { echo "no ~/.ssh/id_*.pub found - create one with ssh-keygen"; exit 1; }
+                shift
+            else
+                shift 2
+            fi
+            DEV_SSH_KEY=$(cat "$key"); export DEV_SSH_KEY
+            echo "dev build: root SSH login with $key" ;;
+        *) echo "unknown option $1"; exit 1 ;;
+    esac
+done
 
-if [[ ${1:-} != --inside && ${1:-} != --native ]]; then
+if [[ $MODE == docker ]]; then
     command -v docker >/dev/null || { echo "Docker is required (or run: sudo ./build.sh --native on Arch)"; exit 1; }
     mkdir -p out
     exec docker run --rm --privileged \
-        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e ARCH_MIRROR="$ARCH_MIRROR" \
+        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e ARCH_MIRROR="$ARCH_MIRROR" -e DEV_SSH_KEY="${DEV_SSH_KEY:-}" \
         -v "$PWD":/build -w /build \
         archlinux:latest /build/build.sh --inside
 fi
 
-if [[ ${1:-} == --inside ]]; then
-    # Use official Arch mirrors no matter what the host distro uses.
-    echo "Server = ${ARCH_MIRROR}" > /etc/pacman.d/mirrorlist
-    pacman -Syu --noconfirm --needed archiso
+if [[ $MODE == inside ]]; then
+    echo "Server = ${ARCH_MIRROR}" > /etc/pacman.d/mirrorlist   # official mirrors whatever the host uses
+    pacman -Syu --noconfirm --needed archiso git
+    git config --global --add safe.directory /build
 fi
-
 [[ $EUID -eq 0 ]] || { echo "mkarchiso needs root"; exit 1; }
 
 PROFILE=/tmp/mediaserver-profile
 WORK=/tmp/mediaserver-work
+AIR=$PROFILE/airootfs
 rm -rf "$PROFILE" "$WORK"
 
-# 1. Start from the official releng profile shipped with the installed archiso.
+# 1. Official releng profile from the installed archiso.
 cp -r /usr/share/archiso/configs/releng "$PROFILE"
 
-# 2. Overlay our files on top of the live root filesystem.
-cp -rT profile/airootfs "$PROFILE/airootfs"
-# The installer needs the mediactl sources inside the ISO too (already under /opt).
+# 2. Our system files (same deploy script the server uses for self-update) + live-only extras.
+./deploy.sh "$AIR" --with-src
+cp -rT iso/airootfs "$AIR"
 
-# Enable our units (created here rather than stored as symlinks, so the repo survives zip/Windows copies).
-sysd="$PROFILE/airootfs/etc/systemd/system"
+# 3. Optional site config and dev SSH key.
+if [[ -d site ]]; then
+    echo "including ./site/ as /etc/mediaserver"
+    install -d -m 700 "$AIR/etc/mediaserver"
+    cp -rT site "$AIR/etc/mediaserver"
+    chmod -R go-rwx "$AIR/etc/mediaserver"
+fi
+if [[ -n ${DEV_SSH_KEY:-} ]]; then
+    install -d -m 700 "$AIR/root/.ssh"
+    printf '%s\n' "$DEV_SSH_KEY" > "$AIR/root/.ssh/authorized_keys"
+    chmod 600 "$AIR/root/.ssh/authorized_keys"
+fi
+
+# 4. Enable units (links created here so the repo has no symlinks that zip/Windows could break).
+sysd="$AIR/etc/systemd/system"
 mkdir -p "$sysd/multi-user.target.wants" "$sysd/local-fs.target.wants"
-ln -sf /etc/systemd/system/mediaserver.service "$sysd/multi-user.target.wants/mediaserver.service"
-ln -sf /usr/lib/systemd/system/docker.service "$sysd/multi-user.target.wants/docker.service"
-ln -sf /usr/lib/systemd/system/sshd.service "$sysd/multi-user.target.wants/sshd.service"
+for u in mediaserver.service mediaserver-firewall.service; do
+    ln -sf "/etc/systemd/system/$u" "$sysd/multi-user.target.wants/$u"
+done
+for u in docker.service sshd.service; do
+    ln -sf "/usr/lib/systemd/system/$u" "$sysd/multi-user.target.wants/$u"
+done
 ln -sf /etc/systemd/system/var-lib-docker.mount "$sysd/local-fs.target.wants/var-lib-docker.mount"
 
-# 3. Extra packages.
-grep -vE '^\s*(#|$)' profile/packages.extra >> "$PROFILE/packages.x86_64"
+# 5. Packages.
+grep -vE '^\s*(#|$)' iso/packages.extra >> "$PROFILE/packages.x86_64"
 sort -u -o "$PROFILE/packages.x86_64" "$PROFILE/packages.x86_64"
 
-# 4. Use our mirror inside the build too (releng's pacman.conf includes the mirrorlist).
-echo "Server = ${ARCH_MIRROR}" > /etc/pacman.d/mirrorlist
-
-# 5. ISO identity + file permissions for our scripts.
+# 6. ISO identity, file permissions, boot parameters.
 sed -i \
     -e 's/^iso_name=.*/iso_name="mediaserver"/' \
     -e 's/iso_label="ARCH_/iso_label="MEDIASRV_/' \
@@ -65,24 +102,27 @@ sed -i \
 perms=(
     '["/usr/local/bin/mediaserver"]="0:0:755"'
     '["/usr/local/bin/mediaserver-install"]="0:0:755"'
+    '["/usr/local/lib/mediaserver/usb-automount"]="0:0:755"'
+    '["/opt/mediaserver/src/deploy.sh"]="0:0:755"'
+    '["/opt/mediaserver/src/build.sh"]="0:0:755"'
     '["/etc/mediaserver"]="0:0:700"'
 )
+[[ -n ${DEV_SSH_KEY:-} ]] && perms+=('["/root/.ssh"]="0:0:700"' '["/root/.ssh/authorized_keys"]="0:0:600"')
 for p in "${perms[@]}"; do
     sed -i "/^file_permissions=(/a \\  ${p}" "$PROFILE/profiledef.sh"
 done
-
-# 6. Kernel parameters: bigger copy-on-write space for the live system (configs, Jellyfin metadata).
+# More copy-on-write space for the live system (configs, Jellyfin metadata).
 grep -rlE 'archisobasedir=%INSTALL_DIR%' "$PROFILE"/{efiboot,grub,syslinux} 2>/dev/null \
     | xargs -r sed -i 's/archisobasedir=%INSTALL_DIR%/& cow_spacesize=3G/'
-# Rename the boot menu entries so it's obvious which stick this is.
 grep -rl 'Arch Linux install medium' "$PROFILE"/{efiboot,grub,syslinux} 2>/dev/null \
     | xargs -r sed -i 's/Arch Linux install medium/Mediaserver live (Arch Linux)/g'
+
+[[ ${PROFILE_ONLY:-0} == 1 ]] && { echo "profile prepared in $PROFILE (PROFILE_ONLY=1, not building)"; exit 0; }
 
 # 7. Build.
 mkdir -p out
 mkarchiso -v -w "$WORK" -o out "$PROFILE"
 rm -rf "$WORK"
-
 if [[ -n ${HOST_UID:-} ]]; then chown -R "$HOST_UID:${HOST_GID:-$HOST_UID}" out; fi
 echo
 echo "Done:"; ls -lh out/*.iso

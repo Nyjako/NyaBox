@@ -9,6 +9,8 @@ Type=oneshot
 RemainAfterExit=yes
 # Pulls images / builds the dashboard on first start, so allow plenty of time.
 TimeoutStartSec=30min
+# (re)generate + mount storage from /etc/mediaserver/storage (e.g. preconfigured via site/ on the ISO)
+ExecStartPre=-/usr/local/bin/mediaserver storage apply
 ExecStart=/usr/local/bin/mediaserver up
 ExecStop=/usr/local/bin/mediaserver down
 Restart=on-failure

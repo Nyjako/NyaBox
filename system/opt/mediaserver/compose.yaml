@@ -1,5 +1,5 @@
-# Managed by `mediaserver up`. Variables come from /etc/mediaserver/versions.env
-# and /run/mediaserver/runtime.env; GPU passthrough is added by /run/mediaserver/gpu.yaml.
+# Managed by `mediaserver up`. Variables come from /etc/mediaserver/versions.env and
+# /run/mediaserver/runtime.env (generated from /etc/mediaserver/mediaserver.conf); GPU passthrough is added by /run/mediaserver/gpu.yaml.
 name: mediaserver
 
 x-mediactl: &mediactl
@@ -18,7 +18,7 @@ services:
     user: "${PUID}:${PGID}"
     environment:
       TZ: ${TZ}
-      JELLYFIN_PublishedServerUrl: http://${HOST_IP}:8096
+      JELLYFIN_PublishedServerUrl: http://${HOST_IP}:${JELLYFIN_PORT}
     volumes:
       - /srv/mediaserver/jellyfin/config:/config
       - /srv/mediaserver/jellyfin/cache:/cache
@@ -29,7 +29,7 @@ services:
         bind:
           propagation: rslave
     ports:
-      - "8096:8096"
+      - "${JELLYFIN_PORT}:8096"
       - "7359:7359/udp"   # client auto-discovery
     restart: unless-stopped
 
@@ -40,7 +40,7 @@ services:
       PGID: ${PGID}
       TZ: ${TZ}
       WEBUI_PORT: 8080
-      TORRENTING_PORT: 6881
+      TORRENTING_PORT: ${TORRENT_PORT}
     volumes:
       - /srv/mediaserver/qbittorrent:/config
       - /srv:/srv
@@ -50,9 +50,9 @@ services:
         bind:
           propagation: rslave
     ports:
-      - "8080:8080"
-      - "6881:6881"
-      - "6881:6881/udp"
+      - "${QBIT_WEBUI_PORT}:8080"
+      - "${TORRENT_PORT}:${TORRENT_PORT}"
+      - "${TORRENT_PORT}:${TORRENT_PORT}/udp"
     stop_grace_period: 20s
     restart: unless-stopped
 
@@ -65,6 +65,9 @@ services:
       HOST_PROC: /host/proc
       HOST_NAME: ${HOST_NAME}
       LIVE: ${LIVE}
+      TORRENT_PORT: ${TORRENT_PORT}
+      JELLYFIN_PORT: ${JELLYFIN_PORT}
+      QBIT_WEBUI_PORT: ${QBIT_WEBUI_PORT}
     volumes:
       - /srv:/srv
       - type: bind
@@ -74,7 +77,7 @@ services:
           propagation: rslave
       - /proc:/host/proc:ro
     ports:
-      - "80:8000"
+      - "${DASHBOARD_PORT}:8000"
     depends_on: [jellyfin, qbittorrent]
 
   worker:
