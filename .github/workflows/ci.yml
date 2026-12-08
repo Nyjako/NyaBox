@@ -1,0 +1,20 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg shellcheck nftables
+          pip install fastapi uvicorn httpx psutil python-multipart pytest
+      - name: Shellcheck
+        run: make lint
+      - name: CLI tests
+        run: bash tests/test_cli.sh
+      - name: Dashboard + encoder tests
+        run: python3 -m pytest -q tests

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "profile/airootfs/opt/mediaserver/mediactl"))
+sys.path.insert(0, str(ROOT / "system/opt/mediaserver/mediactl"))
 
 HAVE_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
 
@@ -113,14 +113,30 @@ def test_verify_rejects_truncated_output(env, tmp_path):
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
-def test_failed_encode_keeps_original(env):
+def test_qsv_without_gpu_falls_back_to_cpu(env, monkeypatch):
     from mediactl import db, encoder, scanner
+    monkeypatch.setattr(encoder, "RENDER_DEVICE", "/nonexistent/renderD128")
+    src = env / "vm.mkv"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    scanner.scan()
+    scanner.queue_paths([str(src)])
+    job = db.q1("SELECT * FROM jobs WHERE status='queued'")
+    encoder.run_job(job, dict(db.get_settings(), encoder="qsv"), should_pause=lambda: False)
+    j = db.q1("SELECT * FROM jobs WHERE id=?", (job["id"],))
+    assert j["status"] == "done", j["message"]
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+def test_failed_encode_keeps_original(env, monkeypatch, tmp_path):
+    from mediactl import db, encoder, scanner
+    fake_gpu = tmp_path / "renderD128"
+    fake_gpu.write_text("")   # exists, but isn't a GPU -> ffmpeg QSV init fails
+    monkeypatch.setattr(encoder, "RENDER_DEVICE", str(fake_gpu))
     src = env / "x.mkv"
     _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
     scanner.scan()
     scanner.queue_paths([str(src)])
     job = db.q1("SELECT * FROM jobs WHERE status='queued'")
-    # QSV on a machine without an Intel GPU must fail cleanly
     encoder.run_job(job, dict(db.get_settings(), encoder="qsv"), should_pause=lambda: False)
     assert db.q1("SELECT status FROM jobs WHERE id=?", (job["id"],))["status"] == "failed"
     assert src.exists() and os.path.getsize(src) > 0

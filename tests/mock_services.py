@@ -7,7 +7,13 @@ import json
 from fastapi import FastAPI, Form, Request, Response
 
 qbit = FastAPI()
-STATE = {"feeds": {}, "rules": {}, "prefs": {}, "torrents": [
+STATE = {"feeds": {}, "rules": {}, "alt": False, "prefs": {
+    "dl_limit": 0, "up_limit": 1024000, "alt_dl_limit": 512000, "alt_up_limit": 51200, "scheduler_enabled": True,
+    "schedule_from_hour": 18, "schedule_from_min": 0, "schedule_to_hour": 23, "schedule_to_min": 30, "scheduler_days": 0,
+    "queueing_enabled": True, "max_active_downloads": 3, "max_active_uploads": 3, "max_active_torrents": 5,
+    "max_ratio_enabled": True, "max_ratio": 2.0, "max_seeding_time_enabled": False, "max_seeding_time": -1,
+    "max_ratio_act": 0, "upnp": True, "dht": True, "pex": True, "lsd": True, "encryption": 0, "max_connec": 500,
+    "max_uploads": 20, "listen_port": 6881, "save_path": "/srv/downloads"}, "torrents": [
     {"hash": "abc123", "name": "[Group] Show - 05 [1080p].mkv", "progress": 0.42, "dlspeed": 2_500_000, "upspeed": 80_000,
      "state": "downloading", "save_path": "/srv/media/anime/Show", "size": 1_400_000_000, "eta": 380, "ratio": 0.1,
      "added_on": 0, "num_seeds": 31, "num_leechs": 4},
@@ -38,6 +44,17 @@ async def anything(path: str, request: Request):
     form = dict(await request.form()) if request.method == "POST" else dict(request.query_params)
     if path == "app/version":
         return Response("v5.1.4")
+    if path == "app/preferences":
+        return STATE["prefs"]
+    if path == "transfer/info":
+        return {"dl_info_speed": 2_500_000, "up_info_speed": 200_000, "dl_rate_limit": STATE["prefs"]["alt_dl_limit"] if STATE["alt"] else 0,
+                "up_rate_limit": STATE["prefs"]["alt_up_limit"] if STATE["alt"] else STATE["prefs"]["up_limit"],
+                "connection_status": "connected"}
+    if path == "transfer/speedLimitsMode":
+        return Response("1" if STATE["alt"] else "0")
+    if path == "transfer/toggleSpeedLimitsMode":
+        STATE["alt"] = not STATE["alt"]
+        return Response("")
     if path == "app/setPreferences":
         STATE["prefs"].update(json.loads(form["json"]))
         return Response("")
