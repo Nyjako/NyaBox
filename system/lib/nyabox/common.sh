@@ -26,6 +26,11 @@ warn() { echo "${Y}warning:${N} $*" >&2; }
 info() { echo "${G}>>${N} $*"; }
 need_root() { [[ $EUID -eq 0 || ${MS_TEST:-0} == 1 ]] || die "run as root: sudo nyabox ${MS_CMD:-} $*"; }
 
+# media_chown PATH...  - chown to $MEDIA_UID:$MEDIA_GID. Skipped under MS_TEST: real deployments
+# always run this as root (chown to any uid always succeeds there), but a test sandbox usually
+# runs as an unprivileged, non-$MEDIA_UID user, where chowning to a *different* uid is EPERM.
+media_chown() { [[ ${MS_TEST:-0} == 1 ]] && return 0; chown "$MEDIA_UID:$MEDIA_GID" "$@"; }
+
 # ------------------------------------------------------------------ banner
 # banner [--plain]   the NyaBox logo. Gradient colors on a terminal, pure ASCII without UTF-8.
 banner() {

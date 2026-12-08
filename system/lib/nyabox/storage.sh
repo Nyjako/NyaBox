@@ -84,7 +84,8 @@ storage_apply() {
     [[ ${1:-} == --no-start ]] && start=0
     # Owned by $MEDIA_UID (not root): the dashboard writes new <name>.conf/.cred pairs here
     # directly (as that uid, via a bind mount - see compose.yaml), same as it does for .env.
-    install -d -o "$MEDIA_UID" -g "$MEDIA_GID" -m 700 "$STORAGE_DIR"
+    install -d -m 700 "$STORAGE_DIR"
+    media_chown "$STORAGE_DIR"
     for name in $(storage_names); do
         valid_name "$name" || { warn "skipping $name.conf: bad name (use a-z 0-9 _)"; continue; }
         unit=$UNIT_DIR/$(unit_name "$name")
@@ -162,14 +163,15 @@ storage_list() {
 
 storage_write_conf() {  # storage_write_conf name KEY=VALUE...
     local name=$1; shift
-    install -d -o "$MEDIA_UID" -g "$MEDIA_GID" -m 700 "$STORAGE_DIR"
+    install -d -m 700 "$STORAGE_DIR"
+    media_chown "$STORAGE_DIR"
     {
         echo "# $name - created $(date +%F) by nyabox storage add. Edit, then: nyabox storage apply"
         local kv
         for kv in "$@"; do printf '%s="%s"\n' "${kv%%=*}" "${kv#*=}"; done
     } > "$STORAGE_DIR/$name.conf"
     chmod 600 "$STORAGE_DIR/$name.conf"
-    chown "$MEDIA_UID:$MEDIA_GID" "$STORAGE_DIR/$name.conf"
+    media_chown "$STORAGE_DIR/$name.conf"
 }
 
 # ------------------------------------------------------------------ interactive add
@@ -194,11 +196,12 @@ storage_add_smb() {
     user=$(ask "Username (empty = guest)" "")
     pass=""; [[ -n $user ]] && pass=$(ask_secret "Password")
     vers=$(ask "SMB version (3.0; try 2.0 or 1.0 for a very old NAS)" "3.0")
-    install -d -o "$MEDIA_UID" -g "$MEDIA_GID" -m 700 "$STORAGE_DIR"
+    install -d -m 700 "$STORAGE_DIR"
+    media_chown "$STORAGE_DIR"
     ( umask 077
       if [[ -n $user ]]; then printf 'username=%s\npassword=%s\n' "$user" "$pass"; else printf 'username=guest\npassword=\n'; fi \
         > "$STORAGE_DIR/$name.cred" )
-    chown "$MEDIA_UID:$MEDIA_GID" "$STORAGE_DIR/$name.cred"
+    media_chown "$STORAGE_DIR/$name.cred"
     storage_write_conf "$name" TYPE=smb SERVER="$server" SHARE="$share" SMB_VERSION="$vers" LIBRARY=yes
     echo "$name"
 }
