@@ -7,7 +7,7 @@ import signal
 import sys
 import time
 
-from . import db
+from . import db, logsetup
 from .clients import Jellyfin
 from .encoder import clean_scratch, purge_trash, run_job
 from .scanner import scan
@@ -44,7 +44,7 @@ def blocked_reason(settings: dict) -> str | None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    logsetup.configure()
     signal.signal(signal.SIGTERM, _on_term)
 
     # Jobs left "running" by a crash/reboot go back to the queue.

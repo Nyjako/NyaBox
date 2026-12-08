@@ -18,7 +18,7 @@
 - **Jellyfin** with Intel Quick Sync hardware transcoding already switched on
 - **qBittorrent** with RSS auto-download (each feed saves to its own folder), managed from the dashboard
 - **Auto-encoder**: re-encodes H.264 and other old codecs to HEVC on the iGPU. It verifies every result, keeps originals for 7 days and pauses while someone watches.
-- **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings
+- **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings, disk health, live logs
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.
 - **Remote access** via `nyabox vpn`: dials out to a WireGuard relay (e.g. a cheap cloud VPS) so you can reach it from outside even without a static IP or port forwarding.

@@ -32,6 +32,8 @@ def web_client(tmp_path, monkeypatch):
     monkeypatch.setenv("NYABOX_ENV_FILE", str(env_file))
     monkeypatch.setenv("NYABOX_STORAGE_DIR", str(tmp_path / "storage"))
     monkeypatch.setenv("NYABOX_MOUNT_ROOT", str(tmp_path / "mnt"))
+    monkeypatch.setenv("NYABOX_JELLYFIN_LOG_DIR", str(tmp_path / "jellyfin_logs"))
+    monkeypatch.setenv("NYABOX_QBIT_LOG", str(tmp_path / "qbit" / "qbittorrent.log"))
     for m in [m for m in sys.modules if m.startswith("mediactl")]:
         del sys.modules[m]
     from fastapi.testclient import TestClient
@@ -413,3 +415,80 @@ def test_storage_connection_test_failure_blocks_add(web_client):
     r = client.post("/api/storage", json={"name": "nas", "server": "192.168.1.110", "share": "Videos"})
     assert r.status_code == 400 and "LOGON_FAILURE" in r.json()["detail"]
     assert client.get("/api/storage").json() == []  # nothing written on a failed test
+
+
+def test_logs_unknown_service_404s(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.get("/api/logs/nope").status_code == 404
+
+
+def test_logs_tail_reads_web_log(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.logs.MEDIACTL_DIR.mkdir(parents=True, exist_ok=True)
+    (web.logs.MEDIACTL_DIR / "web.log").write_text("line one\nline two\n")
+
+    r = client.get("/api/logs/web")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["text"] == "line one\nline two\n"
+    assert body["offset"] == body["size"] == len("line one\nline two\n")
+
+
+def test_logs_tail_only_returns_new_text_since_offset(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.logs.MEDIACTL_DIR.mkdir(parents=True, exist_ok=True)
+    path = web.logs.MEDIACTL_DIR / "web.log"
+    path.write_text("line one\n")
+    first = client.get("/api/logs/web").json()
+    assert first["text"] == "line one\n"
+
+    with open(path, "a") as f:
+        f.write("line two\n")
+    second = client.get(f"/api/logs/web?offset={first['offset']}").json()
+    assert second["text"] == "line two\n"
+
+
+def test_logs_tail_resets_on_stale_offset(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.logs.MEDIACTL_DIR.mkdir(parents=True, exist_ok=True)
+    path = web.logs.MEDIACTL_DIR / "web.log"
+    path.write_text("short\n")
+    # an offset far past the (rotated/truncated) file's current size must not 500 or hang
+    r = client.get("/api/logs/web?offset=999999")
+    assert r.status_code == 200 and r.json()["text"] == "short\n"
+
+
+def test_logs_missing_file_returns_empty(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.get("/api/logs/worker")
+    assert r.status_code == 200
+    assert r.json() == {"text": "", "offset": 0, "size": 0}
+
+
+def test_logs_jellyfin_picks_the_newest_log_file(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    d = web.logs.JELLYFIN_LOG_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "log_20261201.log").write_text("old day\n")
+    (d / "log_20261208.log").write_text("today\n")
+    os.utime(d / "log_20261201.log", (1000, 1000))
+    os.utime(d / "log_20261208.log", (2000, 2000))
+
+    r = client.get("/api/logs/jellyfin")
+    assert r.json()["text"] == "today\n"
+
+
+def test_logs_qbittorrent_reads_its_own_log_path(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.logs.QBIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    web.logs.QBIT_LOG.write_text("qbit started\n")
+
+    r = client.get("/api/logs/qbittorrent")
+    assert r.json()["text"] == "qbit started\n"

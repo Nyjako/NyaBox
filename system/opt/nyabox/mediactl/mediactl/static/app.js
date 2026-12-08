@@ -188,6 +188,50 @@ function smartRow(k) {
     <td class="num hide-sm">${k.power_on_hours != null ? Math.round(k.power_on_hours / 24) + "d" : "-"}</td></tr>`;
 }
 
+// ---------------------------------------------------------------- live logs
+let logState = { service: "web", offset: 0 };
+views.logs = () => {
+  logState.offset = 0;
+  main.innerHTML = `<div class="card">
+    <div class="row">
+      <select id="logsvc" style="width:auto">
+        <option value="web">Dashboard</option>
+        <option value="worker">Encoder</option>
+        <option value="jellyfin">Jellyfin</option>
+        <option value="qbittorrent">qBittorrent</option>
+      </select>
+      <span class="spacer"></span>
+    </div>
+    <pre id="logbox" class="logbox">Loading…</pre>
+  </div>`;
+  $("#logsvc").value = logState.service;
+  $("#logsvc").onchange = () => {
+    logState = { service: $("#logsvc").value, offset: 0 };
+    $("#logbox").textContent = "";
+    loadLogs();
+  };
+  every(2000, loadLogs);
+};
+
+async function loadLogs() {
+  if (view !== "logs") return;
+  const box = $("#logbox");
+  if (!box) return;
+  const wasEmpty = logState.offset === 0;
+  let d;
+  try { d = await api(`/api/logs/${logState.service}?offset=${logState.offset}`); }
+  catch (e) { box.textContent = "Error: " + e.message; return; }
+  if (wasEmpty) box.textContent = "";
+  if (d.text) {
+    const atBottom = wasEmpty || box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+    box.textContent += d.text;
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  } else if (wasEmpty) {
+    box.textContent = "(empty)";
+  }
+  logState.offset = d.offset;
+}
+
 // ---------------------------------------------------------------- library
 let libState = { filter: "candidates", search: "" };
 views.library = async () => {

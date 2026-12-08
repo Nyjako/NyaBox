@@ -16,11 +16,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, storage, system
+from . import db, logs, logsetup, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .encoder import EncodeError, restore_from_trash
 from .scanner import is_candidate, queue_paths
 
+logsetup.configure()
 log = logging.getLogger("mediactl.web")
 STATIC = Path(__file__).parent / "static"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
@@ -582,6 +583,14 @@ def qbit_transfer():
 def qbit_altspeed():
     _svc(qbit.toggle_alt_speed)
     return _svc(qbit.transfer_info)
+
+
+# ------------------------------------------------------------------ live logs
+@app.get("/api/logs/{service}", dependencies=[Depends(auth)])
+def logs_tail(service: str, offset: int = 0):
+    if service not in logs.SERVICES:
+        raise HTTPException(404, f"unknown log '{service}'")
+    return logs.tail(service, offset)
 
 
 # ------------------------------------------------------------------ network drives
