@@ -40,6 +40,14 @@ cp -r /usr/share/archiso/configs/releng "$PROFILE"
 cp -rT profile/airootfs "$PROFILE/airootfs"
 # The installer needs the mediactl sources inside the ISO too (already under /opt).
 
+# Enable our units (created here rather than stored as symlinks, so the repo survives zip/Windows copies).
+sysd="$PROFILE/airootfs/etc/systemd/system"
+mkdir -p "$sysd/multi-user.target.wants" "$sysd/local-fs.target.wants"
+ln -sf /etc/systemd/system/mediaserver.service "$sysd/multi-user.target.wants/mediaserver.service"
+ln -sf /usr/lib/systemd/system/docker.service "$sysd/multi-user.target.wants/docker.service"
+ln -sf /usr/lib/systemd/system/sshd.service "$sysd/multi-user.target.wants/sshd.service"
+ln -sf /etc/systemd/system/var-lib-docker.mount "$sysd/local-fs.target.wants/var-lib-docker.mount"
+
 # 3. Extra packages.
 grep -vE '^\s*(#|$)' profile/packages.extra >> "$PROFILE/packages.x86_64"
 sort -u -o "$PROFILE/packages.x86_64" "$PROFILE/packages.x86_64"
