@@ -28,6 +28,8 @@ SECRET = (os.environ.get("SESSION_SECRET") or ADMIN_PASSWORD or "dev").encode()
 COOKIE = "mediactl_session"
 SESSION_DAYS = 30
 BROWSE_ROOTS = ("/srv", "/mnt")
+ENV_FILE = Path(os.environ.get("NYABOX_ENV_FILE", "/etc/nyabox/.env"))
+DEFAULT_PASSWORD = "changeme"  # nyabox stack.sh's first-boot default - must match
 
 qbit = QBit()
 jellyfin = Jellyfin()
@@ -77,6 +79,27 @@ def auth(request: Request) -> None:
         raise HTTPException(401, "login required")
 
 
+def must_change_password() -> bool:
+    return ADMIN_PASSWORD == DEFAULT_PASSWORD or qbit.password == DEFAULT_PASSWORD
+
+
+def _env_write(**kv: str) -> None:
+    """Persist key=value pairs into /etc/nyabox/.env, so a credential change survives a restart."""
+    if not ENV_FILE.exists():
+        log.warning("%s not found - credential change won't survive a restart", ENV_FILE)
+        return
+    out, seen = [], set()
+    for line in ENV_FILE.read_text().splitlines(keepends=True):
+        key = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else None
+        if key in kv:
+            out.append(f"{key}={kv[key]}\n")
+            seen.add(key)
+        else:
+            out.append(line)
+    out += [f"{k}={v}\n" for k, v in kv.items() if k not in seen]
+    ENV_FILE.write_text("".join(out))
+
+
 class Login(BaseModel):
     password: str
 
@@ -85,7 +108,7 @@ class Login(BaseModel):
 def login(body: Login, response: Response):
     if not ADMIN_PASSWORD or hmac.compare_digest(body.password, ADMIN_PASSWORD):
         response.set_cookie(COOKIE, make_token(), max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax")
-        return {"ok": True}
+        return {"ok": True, "must_change_password": must_change_password()}
     time.sleep(1.5)
     raise HTTPException(401, "wrong password")
 
@@ -94,6 +117,48 @@ def login(body: Login, response: Response):
 def logout(response: Response):
     response.delete_cookie(COOKIE)
     return {"ok": True}
+
+
+@app.get("/api/account", dependencies=[Depends(auth)])
+def account_status():
+    return {"must_change_password": must_change_password(), "qbit_username": qbit.user}
+
+
+class ChangeCredentials(BaseModel):
+    admin_password: str | None = None
+    qbit_username: str | None = None
+    qbit_password: str | None = None
+
+
+@app.post("/api/account/credentials", dependencies=[Depends(auth)])
+def change_credentials(body: ChangeCredentials):
+    global ADMIN_PASSWORD
+    changed: dict[str, str] = {}
+
+    if body.admin_password:
+        if len(body.admin_password) < 8:
+            raise HTTPException(400, "dashboard password needs at least 8 characters")
+        ADMIN_PASSWORD = body.admin_password
+        changed["ADMIN_PASSWORD"] = ADMIN_PASSWORD
+
+    new_user = body.qbit_username.strip() if body.qbit_username else qbit.user
+    if body.qbit_password or new_user != qbit.user:
+        new_pw = body.qbit_password or qbit.password
+        if len(new_pw) < 6:
+            raise HTTPException(400, "qBittorrent needs at least 6 characters")
+        if not new_user:
+            raise HTTPException(400, "qBittorrent username can't be empty")
+        try:
+            qbit.set_preferences({"web_ui_username": new_user, "web_ui_password": new_pw})
+        except ServiceError as e:
+            raise HTTPException(502, str(e)) from e
+        qbit.user, qbit.password = new_user, new_pw
+        changed["QBIT_USERNAME"] = new_user
+        changed["QBIT_PASSWORD"] = new_pw
+
+    if changed:
+        _env_write(**changed)
+    return {"ok": True, "must_change_password": must_change_password()}
 
 
 @app.get("/api/health")
@@ -471,10 +536,10 @@ def dirs(path: str = "/srv/media"):
 @app.get("/api/settings", dependencies=[Depends(auth)])
 def get_settings():
     s = db.get_settings()
-    s["_qbit_user"] = os.environ.get("QBIT_USERNAME", "admin")
+    s["_qbit_user"] = qbit.user
     s["_qbit_port"] = os.environ.get("QBIT_WEBUI_PORT", "8080")
     s["_jellyfin_port"] = os.environ.get("JELLYFIN_PORT", "8096")
-    s["_qbit_password"] = os.environ.get("QBIT_PASSWORD", "")
+    s["_qbit_password"] = qbit.password
     return s
 
 

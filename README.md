@@ -78,7 +78,7 @@ From your PC the VM is reachable at:
 | qBittorrent | http://localhost:18081 |
 | ssh | `make vm-ssh` |
 
-These ports are chosen so they don't clash with the Jellyfin already on your PC. Inside the VM, run `nyabox creds` for the passwords.
+These ports are chosen so they don't clash with the Jellyfin already on your PC. The dashboard and qBittorrent start with a default password (`changeme`) - the dashboard will force you to change it before letting you do anything else; `nyabox creds show` displays the current ones, `nyabox creds set` (or the dashboard's Settings page) changes them.
 
 When you're happy: `dd` the ISO to a USB stick, boot the mini PC from it (HP: F9), test, then run `nyabox install`.
 
@@ -223,7 +223,7 @@ Everything set up on the live USB is carried over: passwords, storage, firewall,
 - **Dashboard → Downloads:** live speeds, connection status (shows *firewalled* if the port isn't reachable), the 🐢 *slow mode* toggle, adding magnets with a target folder, pausing and removing.
 - **Dashboard → Settings → qBittorrent:** speed limits, slow-mode schedule (e.g. 18:00–23:30 while people stream), queue size, seeding limits (stop or remove at a ratio or time), encryption, UPnP/DHT/PeX.
 - **Dashboard → RSS:** feeds with a target folder and filters.
-- **qBittorrent's own web UI** at `:8080` for everything else. Change its password with `sudo nyabox qbit password`, which keeps the dashboard in sync.
+- **qBittorrent's own web UI** at `:8080` for everything else. Change its username/password from the dashboard's Settings page, `sudo nyabox creds set`, or just the password with `sudo nyabox qbit password` - all three keep the dashboard in sync.
 
 ## Updating the server
 
@@ -239,7 +239,8 @@ sudo nyabox update          # newer container images (Jellyfin is pinned in /etc
 ## Commands
 
 ```
-nyabox up | down | restart | status | logs [svc] | creds | apply
+nyabox up | down | restart | status | logs [svc] | apply
+nyabox creds show|set
 nyabox storage add|list|edit|remove|apply
 nyabox firewall status|apply|off|open|close|show
 nyabox vpn setup|status|up|down|apply|edit
@@ -263,7 +264,7 @@ nyabox update | self-update | test-hw | install | compose <args>
 |---|---|
 | `/etc/nyabox/nyabox.conf` | ports, firewall, USB auto-mount |
 | `/etc/nyabox/storage/` | one `.conf` (+ `.cred`) per share/disk |
-| `/etc/nyabox/secrets.env` | dashboard + qBittorrent passwords (`nyabox creds`) |
+| `/etc/nyabox/.env` | dashboard + qBittorrent credentials (`nyabox creds show\|set`) |
 | `/etc/nyabox/versions.env` | container versions |
 | `/srv/nyabox/` | Jellyfin, qBittorrent and dashboard data |
 | `/srv/media`, `/srv/downloads`, `/srv/scratch` | local library, downloads, encoder temp |

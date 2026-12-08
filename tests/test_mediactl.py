@@ -16,6 +16,26 @@ HAVE_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
 
 
 @pytest.fixture()
+def web_client(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("ADMIN_PASSWORD=changeme\nQBIT_USERNAME=admin\nQBIT_PASSWORD=changeme\nSESSION_SECRET=testsecret\n")
+    monkeypatch.setenv("MEDIACTL_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("ADMIN_PASSWORD", "changeme")
+    monkeypatch.setenv("QBIT_USERNAME", "admin")
+    monkeypatch.setenv("QBIT_PASSWORD", "changeme")
+    monkeypatch.setenv("SESSION_SECRET", "testsecret")
+    monkeypatch.setenv("NYABOX_ENV_FILE", str(env_file))
+    for m in [m for m in sys.modules if m.startswith("mediactl")]:
+        del sys.modules[m]
+    from fastapi.testclient import TestClient
+    from mediactl import web
+    web.qbit.ensure_prefs = lambda: None  # no real qBittorrent to poll in the background
+    web.qbit.set_preferences = lambda prefs: None  # no real qBittorrent to call either
+    with TestClient(web.app) as client:
+        yield client, web, env_file
+
+
+@pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("MEDIACTL_DATA", str(tmp_path / "data"))
     for m in [m for m in sys.modules if m.startswith("mediactl")]:
@@ -141,3 +161,55 @@ def test_failed_encode_keeps_original(env, monkeypatch, tmp_path):
     assert db.q1("SELECT status FROM jobs WHERE id=?", (job["id"],))["status"] == "failed"
     assert src.exists() and os.path.getsize(src) > 0
     assert not list(Path(db.get_settings()["scratch_dir"]).glob("*.mkv"))
+
+
+# ------------------------------------------------------------------ dashboard auth / credentials
+def test_login_with_default_password_flags_must_change(web_client):
+    client, _web, _env_file = web_client
+    r = client.post("/api/login", json={"password": "changeme"})
+    assert r.status_code == 200 and r.json()["must_change_password"] is True
+
+
+def test_login_wrong_password_rejected(web_client):
+    client, _web, _env_file = web_client
+    assert client.post("/api/login", json={"password": "nope"}).status_code == 401
+
+
+def test_account_status_reflects_defaults(web_client):
+    client, _web, _env_file = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.get("/api/account")
+    assert r.status_code == 200
+    assert r.json() == {"must_change_password": True, "qbit_username": "admin"}
+
+
+def test_change_credentials_persists_and_clears_must_change(web_client):
+    client, web, env_file = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/account/credentials", json={
+        "admin_password": "NewPass1234", "qbit_username": "bob", "qbit_password": "newqbitpw",
+    })
+    assert r.status_code == 200 and r.json()["must_change_password"] is False
+    assert web.ADMIN_PASSWORD == "NewPass1234"
+    assert web.qbit.user == "bob" and web.qbit.password == "newqbitpw"
+    saved = env_file.read_text()
+    assert "ADMIN_PASSWORD=NewPass1234" in saved
+    assert "QBIT_USERNAME=bob" in saved and "QBIT_PASSWORD=newqbitpw" in saved
+    # the old password no longer works, the new one does
+    assert client.post("/api/login", json={"password": "changeme"}).status_code == 401
+    assert client.post("/api/login", json={"password": "NewPass1234"}).status_code == 200
+
+
+def test_change_credentials_rejects_short_passwords(web_client):
+    client, _web, _env_file = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.post("/api/account/credentials", json={"admin_password": "short"}).status_code == 400
+    assert client.post("/api/account/credentials", json={"qbit_password": "ab"}).status_code == 400
+
+
+def test_change_credentials_only_updates_given_fields(web_client):
+    client, web, env_file = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    client.post("/api/account/credentials", json={"qbit_username": "bob", "qbit_password": "newqbitpw"})
+    assert web.ADMIN_PASSWORD == "changeme"  # untouched
+    assert "ADMIN_PASSWORD=changeme" in env_file.read_text()

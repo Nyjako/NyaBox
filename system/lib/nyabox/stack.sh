@@ -1,6 +1,9 @@
 # shellcheck shell=bash
 # Preparing the container stack: secrets, runtime env, GPU passthrough, first-start config seeds.
 
+ENV_FILE=$ETC_DIR/.env
+DEFAULT_PASSWORD=changeme
+
 ensure_runtime() {
     ensure_conf
     load_conf
@@ -15,19 +18,20 @@ ensure_runtime() {
         "$DATA_DIR/qbittorrent" "$DATA_DIR/qbittorrent/qBittorrent" "$DATA_DIR/mediactl" \
         /srv/media /srv/downloads /srv/scratch
 
-    if [[ ! -f $ETC_DIR/secrets.env ]]; then
+    if [[ ! -f $ENV_FILE ]]; then
         ( umask 077
-          cat > "$ETC_DIR/secrets.env" <<EOS
-# Generated on first start. Shown by \`nyabox creds\`. Change qBittorrent's with \`nyabox qbit password\`.
-ADMIN_PASSWORD=$(randpw 14)
+          cat > "$ENV_FILE" <<EOS
+# Generated on first start. CHANGE THESE before trusting this box with anything - either
+# \`nyabox creds set\` or the dashboard's Settings page. Shown by \`nyabox creds\`.
+ADMIN_PASSWORD=$DEFAULT_PASSWORD
 QBIT_USERNAME=admin
-QBIT_PASSWORD=$(randpw 16)
+QBIT_PASSWORD=$DEFAULT_PASSWORD
 SESSION_SECRET=$(randpw 48)
 EOS
         )
     fi
     # shellcheck disable=SC1091
-    source "$ETC_DIR/secrets.env"
+    source "$ENV_FILE"
 
     local tz render_gid
     tz=$(timedatectl show -p Timezone --value 2>/dev/null || true)
@@ -106,6 +110,32 @@ EOS
     chown -R "$MEDIA_UID:$MEDIA_GID" "$DATA_DIR/qbittorrent"
 }
 
+# qbit_set_login USER PASS  - change qBittorrent's own WebUI login + keep /etc/nyabox/.env in sync.
+# Used by both `nyabox qbit password` and `nyabox creds set`.
+qbit_set_login() {
+    local user=$1 pass=$2
+    local conf=$DATA_DIR/qbittorrent/qBittorrent/qBittorrent.conf hash
+    [[ -f $conf ]] || die "qBittorrent not set up yet - run: nyabox up"
+    hash=$(qbit_hash "$pass")
+    compose stop qbittorrent
+    CONF_FILE=$conf QB_USER=$user HASH=$hash python3 - <<'EOP'
+import os, re
+p = os.environ["CONF_FILE"]; s = open(p).read()
+uline = 'WebUI\\Username=' + os.environ["QB_USER"]
+pline = 'WebUI\\Password_PBKDF2="' + os.environ["HASH"] + '"'
+for pat, line in ((r'^WebUI\\Username=.*$', uline), (r'^WebUI\\Password_PBKDF2=.*$', pline)):
+    if re.search(pat, s, flags=re.M):
+        s = re.sub(pat, lambda m, line=line: line, s, count=1, flags=re.M)
+    else:
+        s = s.replace("[Preferences]\n", "[Preferences]\n" + line + "\n", 1)
+open(p, "w").write(s)
+EOP
+    env_set QBIT_USERNAME "$user"
+    env_set QBIT_PASSWORD "$pass"
+    ensure_runtime >/dev/null
+    compose up -d --force-recreate qbittorrent web worker
+}
+
 seed_jellyfin() {
     local enc=$DATA_DIR/jellyfin/config/config/encoding.xml
     [[ -f $enc || ! -e /dev/dri/renderD128 ]] && return 0
@@ -141,14 +171,47 @@ apply_pending_library() {
     rm -f "$f"
 }
 
-print_creds() {
-    [[ -f $ETC_DIR/secrets.env ]] || return 1
+# load_env  - source /etc/nyabox/.env (ADMIN_PASSWORD, QBIT_USERNAME, QBIT_PASSWORD, SESSION_SECRET)
+load_env() {
     # shellcheck disable=SC1091
-    source "$ETC_DIR/secrets.env"
+    [[ -f $ENV_FILE ]] && source "$ENV_FILE"
+    return 0
+}
+
+# env_set KEY VALUE  - replace or append KEY=VALUE in /etc/nyabox/.env (unquoted: it's a Docker env_file)
+env_set() {
+    local key=$1 val=$2
+    [[ $key =~ ^[A-Z_][A-Z0-9_]*$ ]] || die "bad env key $key"
+    [[ -f $ENV_FILE ]] || die "not started yet - run: nyabox up"
+    if grep -qE "^${key}=" "$ENV_FILE"; then
+        KEY=$key VAL=$val python3 - "$ENV_FILE" <<'EOF'
+import os, re, sys
+p = sys.argv[1]; k = os.environ["KEY"]; v = os.environ["VAL"]
+s = open(p).read()
+s = re.sub(rf'^{k}=.*$', lambda m: f'{k}={v}', s, count=1, flags=re.M)
+open(p, "w").write(s)
+EOF
+    else
+        printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
+    fi
+}
+
+creds_are_default() {
+    [[ -f $ENV_FILE ]] || return 1
+    local ADMIN_PASSWORD QBIT_PASSWORD
+    load_env
+    [[ $ADMIN_PASSWORD == "$DEFAULT_PASSWORD" || $QBIT_PASSWORD == "$DEFAULT_PASSWORD" ]]
+}
+
+print_creds() {
+    [[ -f $ENV_FILE ]] || return 1
+    load_env
     load_conf
     echo "  Dashboard:   password: $ADMIN_PASSWORD"
     echo "  qBittorrent: user: $QBIT_USERNAME   password: $QBIT_PASSWORD"
     echo "  Jellyfin:    create your admin account in the setup wizard (http://$(host_ip):$JELLYFIN_PORT)"
+    creds_are_default && warn "still the default password(s) - change them: nyabox creds set (or the dashboard's Settings page)"
+    return 0
 }
 
 print_urls() {

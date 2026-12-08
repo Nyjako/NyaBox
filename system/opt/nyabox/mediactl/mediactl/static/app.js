@@ -46,57 +46,40 @@ async function act(fn, okMsg) {
 
 // ---------------------------------------------------------------- login
 function showLogin() { $("#login").classList.remove("hidden"); $("#loginPw").focus(); clearInterval(timer); }
+function showForcePw() { $("#forcepw").classList.remove("hidden"); clearInterval(timer); }
+
+// After a successful login (or on page load, if the session cookie is still valid): block on a
+// forced password change if the dashboard/qBittorrent are still on their default password.
+async function afterAuth() {
+  let st;
+  try { st = await api("/api/account"); } catch { return; } // 401 already called showLogin()
+  $("#login").classList.add("hidden");
+  if (st.must_change_password) { $("#fpQbitUser").value = st.qbit_username; showForcePw(); return; }
+  $("#forcepw").classList.add("hidden");
+  route();
+}
+
 $("#loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
     await api("/api/login", { method: "POST", body: { password: $("#loginPw").value } });
-    $("#login").classList.add("hidden"); $("#loginErr").textContent = ""; // ---------------------------------------------------------------- qBittorrent settings card
-async function qbitSettings() {
-  let p;
-  try { p = await api("/api/qbit/prefs"); } catch (e) { $("#qfb").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
-  const kib = (n) => Math.round((n || 0) / 1024);
-  const hm = (h, m) => `${String(h ?? 0).padStart(2, "0")}:${String(m ?? 0).padStart(2, "0")}`;
-  const chk = (k, label) => `<label><input type="checkbox" name="${k}" ${p[k] ? "checked" : ""}> ${label}</label>`;
-  const num = (k, label, v, help = "") => `<div><label>${label}</label><input type="number" min="0" step="any" name="${k}" value="${v}">${help ? `<div class="help">${help}</div>` : ""}</div>`;
-  const sel = (k, label, opts) => `<div><label>${label}</label><select name="${k}">${opts.map(([v, t]) => `<option value="${v}" ${p[k] == v ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
-  $("#qfb").outerHTML = `<div class="form">
-    <h3 class="full">Speed limits (KiB/s, 0 = unlimited)</h3>
-    ${num("dl_limit", "Download", kib(p.dl_limit))}${num("up_limit", "Upload", kib(p.up_limit))}
-    ${num("alt_dl_limit", "Slow mode download", kib(p.alt_dl_limit))}${num("alt_up_limit", "Slow mode upload", kib(p.alt_up_limit))}
-    <div class="full">${chk("scheduler_enabled", "Switch to slow mode automatically")}</div>
-    <div><label>From</label><input name="sched_from" value="${hm(p.schedule_from_hour, p.schedule_from_min)}"></div>
-    <div><label>To</label><input name="sched_to" value="${hm(p.schedule_to_hour, p.schedule_to_min)}"></div>
-    ${sel("scheduler_days", "Days", [[0, "Every day"], [1, "Weekdays"], [2, "Weekends"], [3, "Monday"], [4, "Tuesday"], [5, "Wednesday"], [6, "Thursday"], [7, "Friday"], [8, "Saturday"], [9, "Sunday"]])}
-    <h3 class="full">Queue</h3>
-    <div class="full">${chk("queueing_enabled", "Limit how many torrents run at once")}</div>
-    ${num("max_active_downloads", "Active downloads", p.max_active_downloads)}${num("max_active_uploads", "Active uploads", p.max_active_uploads)}
-    ${num("max_active_torrents", "Active torrents", p.max_active_torrents)}
-    <h3 class="full">Seeding</h3>
-    <div>${chk("max_ratio_enabled", "Stop at ratio")}<input type="number" min="0" step="0.1" name="max_ratio" value="${p.max_ratio < 0 ? 2 : p.max_ratio}"></div>
-    <div>${chk("max_seeding_time_enabled", "Stop after (minutes)")}<input type="number" min="0" name="max_seeding_time" value="${p.max_seeding_time < 0 ? 1440 : p.max_seeding_time}"></div>
-    ${sel("max_ratio_act", "Then", [[0, "Stop torrent"], [1, "Remove torrent (keep files)"], [3, "Remove torrent and files"], [2, "Super seeding"]])}
-    <h3 class="full">Network</h3>
-    <div><label>Listening port</label><input value="${p.listen_port}" disabled><div class="help">Change TORRENT_PORT in /etc/nyabox/nyabox.conf, then <code>nyabox apply</code> (keeps firewall + port mapping in sync).</div></div>
-    ${sel("encryption", "Encryption", [[0, "Prefer encryption"], [1, "Require encryption"], [2, "Disable encryption"]])}
-    ${num("max_connec", "Max connections", p.max_connec)}
-    <div class="full row">${chk("upnp", "UPnP / NAT-PMP (ask the router to open the port)")} ${chk("dht", "DHT")} ${chk("pex", "PeX")} ${chk("lsd", "Local peer discovery")}</div>
-    <div class="full"><button class="primary" type="submit">Save qBittorrent settings</button></div></div>`;
-  $("#qf").onsubmit = async (e) => {
-    e.preventDefault();
-    const el = e.target.elements, b = {};
-    for (const k of ["dl_limit", "up_limit", "alt_dl_limit", "alt_up_limit"]) b[k] = Math.round(Number(el[k].value) * 1024);
-    for (const k of ["max_active_downloads", "max_active_uploads", "max_active_torrents", "max_seeding_time", "max_connec", "scheduler_days", "max_ratio_act", "encryption"]) b[k] = Number(el[k].value);
-    b.max_ratio = Number(el.max_ratio.value);
-    for (const k of ["scheduler_enabled", "queueing_enabled", "max_ratio_enabled", "max_seeding_time_enabled", "upnp", "dht", "pex", "lsd"]) b[k] = el[k].checked;
-    const t = (v) => { const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim()); if (!m) throw new Error("time must look like 01:30"); return [Number(m[1]), Number(m[2])]; };
-    try { [b.schedule_from_hour, b.schedule_from_min] = t(el.sched_from.value); [b.schedule_to_hour, b.schedule_to_min] = t(el.sched_to.value); }
-    catch (err) { toast(err.message, true); return; }
-    await act(() => api("/api/qbit/prefs", { method: "PUT", body: b }), "qBittorrent settings saved");
-  };
-}
-
-route();
+    $("#loginErr").textContent = "";
+    await afterAuth();
   } catch (err) { $("#loginErr").textContent = err.message; }
+});
+
+$("#forcePwForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/account/credentials", { method: "POST", body: {
+      admin_password: $("#fpAdminPw").value,
+      qbit_username: $("#fpQbitUser").value,
+      qbit_password: $("#fpQbitPw").value,
+    } });
+    $("#forcePwErr").textContent = "";
+    $("#forcepw").classList.add("hidden");
+    route();
+  } catch (err) { $("#forcePwErr").textContent = err.message; }
 });
 
 // ---------------------------------------------------------------- router
@@ -450,11 +433,17 @@ views.settings = async () => {
     <div class="full"><label>Jellyfin API key</label><input name="jellyfin_api_key" value="${esc(s.jellyfin_api_key)}" placeholder="Jellyfin → Dashboard → API Keys → +">
       <div class="help">Used to see who's watching, pause encoding during playback and refresh the library after encodes.</div></div>
     <div class="full kv small"><span class="k">qBittorrent login</span><span><code>${esc(s._qbit_user)}</code> / <code>${esc(s._qbit_password)}</code>
-      · <a href="http://${location.hostname}:${s._qbit_port}/" target="_blank">open qBittorrent ↗</a> · change with <code>nyabox qbit password</code></span></div>
+      · <a href="http://${location.hostname}:${s._qbit_port}/" target="_blank">open qBittorrent ↗</a> · change below</span></div>
   </div></div>
   <div class="row" style="margin-top:14px"><button class="primary" type="submit">Save settings</button><span class="spacer"></span>
     <button type="button" id="lo">Log out</button></div>
   </form>
+  <form id="af" class="card" style="margin-top:14px"><h2>Account</h2><div class="form">
+    <div><label>New dashboard password</label><input type="password" name="admin_password" autocomplete="new-password" placeholder="leave empty to keep it"></div>
+    <div><label>qBittorrent username</label><input name="qbit_username" value="${esc(s._qbit_user)}" autocomplete="username"></div>
+    <div><label>New qBittorrent password</label><input type="password" name="qbit_password" autocomplete="new-password" placeholder="leave empty to keep it"></div>
+    <div class="full"><button class="primary" type="submit">Update credentials</button></div>
+  </div></form>
   <form id="qf" class="card" style="margin-top:14px"><h2>qBittorrent</h2><div id="qfb" class="muted">Loading…</div></form>`;
   qbitSettings();
   folderInput($("#sf [name=scratch_dir]")); folderInput($("#sf [name=default_save_root]"));
@@ -469,6 +458,15 @@ views.settings = async () => {
     }
     body.library_roots = String(body.library_roots).split("\n").map((x) => x.trim()).filter(Boolean);
     await act(() => api("/api/settings", { method: "PUT", body }), "Saved");
+  };
+  $("#af").onsubmit = async (e) => {
+    e.preventDefault();
+    const el = e.target.elements;
+    await act(() => api("/api/account/credentials", { method: "POST", body: {
+      admin_password: el.admin_password.value, qbit_username: el.qbit_username.value, qbit_password: el.qbit_password.value,
+    } }), "Credentials updated");
+    el.admin_password.value = ""; el.qbit_password.value = "";
+    views.settings();
   };
   $("#lo").onclick = () => api("/api/logout", { method: "POST" }).then(showLogin);
 };
@@ -518,4 +516,4 @@ async function qbitSettings() {
   };
 }
 
-route();
+afterAuth();

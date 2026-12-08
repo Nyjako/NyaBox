@@ -9,7 +9,7 @@ x-mediactl: &mediactl
       JELLYFIN_TAG: ${JELLYFIN_TAG}
   image: nyabox/mediactl:local
   user: "${PUID}:${PGID}"
-  env_file: [/etc/nyabox/secrets.env]
+  env_file: [/etc/nyabox/.env]
   restart: unless-stopped
 
 services:
@@ -76,6 +76,7 @@ services:
         bind:
           propagation: rslave
       - /proc:/host/proc:ro
+      - /etc/nyabox/.env:/etc/nyabox/.env   # the dashboard's "change password" writes here directly
     ports:
       - "${DASHBOARD_PORT}:8000"
     depends_on: [jellyfin, qbittorrent]

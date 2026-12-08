@@ -28,7 +28,7 @@ class QBit:
     def _login(self) -> None:
         r = self._client.post("/auth/login", data={"username": self.user, "password": self.password})
         if r.status_code != 200 or r.text.strip() != "Ok.":
-            raise ServiceError("qBittorrent login failed (wrong password in /etc/nyabox/secrets.env?)")
+            raise ServiceError("qBittorrent login failed (wrong password in /etc/nyabox/.env?)")
         self._logged_in = True
 
     def _req(self, method: str, path: str, **kw) -> httpx.Response:

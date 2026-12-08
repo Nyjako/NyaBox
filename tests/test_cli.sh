@@ -95,6 +95,23 @@ check "invalid FROM value rejected" bash -c "! '$MS' firewall show >/dev/null 2>
 check "invalid port rejected" bash -c "! '$MS' firewall show >/dev/null 2>&1"
 (source "$MS_LIB/common.sh"; conf_set DASHBOARD_PORT 80)
 
+echo "== credentials"
+check "creds show before setup fails" bash -c "! '$MS' creds show >/dev/null 2>&1"
+printf 'ADMIN_PASSWORD=changeme\nQBIT_USERNAME=admin\nQBIT_PASSWORD=changeme\nSESSION_SECRET=testsecret\n' > "$ETC_DIR/.env"
+out=$("$MS" creds show 2>&1)
+check "creds show displays password" grep -q "password: changeme" <<<"$out"
+check "creds show warns about default" grep -qi "default password" <<<"$out"
+(source "$MS_LIB/common.sh"; source "$MS_LIB/stack.sh"; env_set ADMIN_PASSWORD NewPass1234)
+check "env_set replaces"   grep -qx 'ADMIN_PASSWORD=NewPass1234' "$ETC_DIR/.env"
+(source "$MS_LIB/common.sh"; source "$MS_LIB/stack.sh"; env_set NEW_ENV_KEY somevalue)
+check "env_set appends"    grep -qx 'NEW_ENV_KEY=somevalue' "$ETC_DIR/.env"
+check ".env stays unquoted (it's a Docker env_file)" bash -c "! grep -q '\"' '$ETC_DIR/.env'"
+out=$("$MS" creds show 2>&1)
+check "still warns while qbit password is untouched" grep -qi "default password" <<<"$out"
+(source "$MS_LIB/common.sh"; source "$MS_LIB/stack.sh"; env_set QBIT_PASSWORD NewQbitPw1)
+out=$("$MS" creds show 2>&1)
+check "no warning once both are changed" bash -c '! grep -qi "default password" <<<"$1"' _ "$out"
+
 echo "== vpn"
 check "status before setup" "$MS" vpn status
 printf 'PRIVATE_KEY="cHJpdmF0ZWtleQ=="\nADDRESS="10.66.0.2/32"\nPEER_PUBLIC_KEY="cHVibGlja2V5"\nENDPOINT="203.0.113.5:51820"\nALLOWED_IPS="10.66.0.0/24"\nPERSISTENT_KEEPALIVE="25"\n' > "$ETC_DIR/vpn.conf"

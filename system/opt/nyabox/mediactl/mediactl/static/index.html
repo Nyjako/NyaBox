@@ -34,10 +34,25 @@
 <span class="g4">██║ ╚████║   ██║   ██║  ██║██████╔╝╚██████╔╝██╔╝ ██╗</span>
 <span class="g5">╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═════╝  ╚═════╝ ╚═╝  ╚═╝</span>
  home media server                         <span class="sig">by Nyjako</span></pre>
-    <p class="muted">Password: run <code>nya creds</code> on the server.</p>
+    <p class="muted">Default password: <code>changeme</code>. Already changed it? Run <code>nya creds show</code> on the server.</p>
     <input type="password" id="loginPw" placeholder="Admin password" autocomplete="current-password" required>
     <button class="primary" type="submit">Log in</button>
     <p id="loginErr" class="err"></p>
+  </form>
+</div>
+
+<div id="forcepw" class="modal hidden">
+  <form class="card login" id="forcePwForm">
+    <h2>Set your own credentials</h2>
+    <p class="muted">The dashboard and/or qBittorrent are still using the default password. Set your own to continue.</p>
+    <label>New dashboard password</label>
+    <input type="password" id="fpAdminPw" autocomplete="new-password" required minlength="8">
+    <label>qBittorrent username</label>
+    <input id="fpQbitUser" autocomplete="username" required>
+    <label>qBittorrent password</label>
+    <input type="password" id="fpQbitPw" autocomplete="new-password" required minlength="6">
+    <button class="primary" type="submit">Set credentials</button>
+    <p id="forcePwErr" class="err"></p>
   </form>
 </div>
 <footer class="foot">=^.^= NyaBox · home media server · by <b>Nyjako</b></footer>
