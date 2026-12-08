@@ -78,7 +78,7 @@ From your PC the VM is reachable at:
 | qBittorrent | http://localhost:18081 |
 | ssh | `make vm-ssh` |
 
-These ports are chosen so they don't clash with the Jellyfin already on your PC. The dashboard and qBittorrent start with a default password (`changeme`) - the dashboard will force you to change it before letting you do anything else; `nyabox creds show` displays the current ones, `nyabox creds set` (or the dashboard's Settings page) changes them.
+These ports are chosen so they don't clash with the Jellyfin already on your PC. The dashboard, qBittorrent and Jellyfin (username `nyabox`) all start with a default password (`changeme`) - no setup wizard to click through, but the dashboard will force you to change it before letting you do anything else. `nyabox creds show` displays the current ones, `nyabox creds set` (or the dashboard's Settings page) changes them. Jellyfin's API key (for the "Now Playing" card and pausing encodes during playback) is created automatically too.
 
 When you're happy: `dd` the ISO to a USB stick, boot the mini PC from it (HP: F9), test, then run `nyabox install`.
 

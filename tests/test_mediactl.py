@@ -18,11 +18,16 @@ HAVE_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
 @pytest.fixture()
 def web_client(tmp_path, monkeypatch):
     env_file = tmp_path / ".env"
-    env_file.write_text("ADMIN_PASSWORD=changeme\nQBIT_USERNAME=admin\nQBIT_PASSWORD=changeme\nSESSION_SECRET=testsecret\n")
+    env_file.write_text(
+        "ADMIN_PASSWORD=changeme\nQBIT_USERNAME=admin\nQBIT_PASSWORD=changeme\n"
+        "JELLYFIN_USERNAME=nyabox\nJELLYFIN_PASSWORD=changeme\nSESSION_SECRET=testsecret\n"
+    )
     monkeypatch.setenv("MEDIACTL_DATA", str(tmp_path / "data"))
     monkeypatch.setenv("ADMIN_PASSWORD", "changeme")
     monkeypatch.setenv("QBIT_USERNAME", "admin")
     monkeypatch.setenv("QBIT_PASSWORD", "changeme")
+    monkeypatch.setenv("JELLYFIN_USERNAME", "nyabox")
+    monkeypatch.setenv("JELLYFIN_PASSWORD", "changeme")
     monkeypatch.setenv("SESSION_SECRET", "testsecret")
     monkeypatch.setenv("NYABOX_ENV_FILE", str(env_file))
     for m in [m for m in sys.modules if m.startswith("mediactl")]:
@@ -31,8 +36,13 @@ def web_client(tmp_path, monkeypatch):
     from mediactl import web
     web.qbit.ensure_prefs = lambda: None  # no real qBittorrent to poll in the background
     web.qbit.set_preferences = lambda prefs: None  # no real qBittorrent to call either
+    web.jellyfin.change_password = lambda user, cur, new: None  # no real Jellyfin to call
+    # lifespan starts _init_jellyfin as a background thread - neuter it here so it can't race
+    # with a test's own mocks; tests that exercise it directly call real_init_jellyfin() instead.
+    real_init_jellyfin = web._init_jellyfin
+    web._init_jellyfin = lambda: None
     with TestClient(web.app) as client:
-        yield client, web, env_file
+        yield client, web, env_file, real_init_jellyfin
 
 
 @pytest.fixture()
@@ -165,50 +175,59 @@ def test_failed_encode_keeps_original(env, monkeypatch, tmp_path):
 
 # ------------------------------------------------------------------ dashboard auth / credentials
 def test_login_with_default_password_flags_must_change(web_client):
-    client, _web, _env_file = web_client
+    client, _web, _env_file, _rij = web_client
     r = client.post("/api/login", json={"password": "changeme"})
     assert r.status_code == 200 and r.json()["must_change_password"] is True
 
 
 def test_login_wrong_password_rejected(web_client):
-    client, _web, _env_file = web_client
+    client, _web, _env_file, _rij = web_client
     assert client.post("/api/login", json={"password": "nope"}).status_code == 401
 
 
 def test_account_status_reflects_defaults(web_client):
-    client, _web, _env_file = web_client
+    client, _web, _env_file, _rij = web_client
     client.post("/api/login", json={"password": "changeme"})
     r = client.get("/api/account")
     assert r.status_code == 200
-    assert r.json() == {"must_change_password": True, "qbit_username": "admin"}
+    assert r.json() == {"must_change_password": True, "qbit_username": "admin", "jellyfin_username": "nyabox"}
 
 
 def test_change_credentials_persists_and_clears_must_change(web_client):
-    client, web, env_file = web_client
+    client, web, env_file, _rij = web_client
     client.post("/api/login", json={"password": "changeme"})
     r = client.post("/api/account/credentials", json={
         "admin_password": "NewPass1234", "qbit_username": "bob", "qbit_password": "newqbitpw",
+        "jellyfin_password": "newjfpw1",
     })
     assert r.status_code == 200 and r.json()["must_change_password"] is False
     assert web.ADMIN_PASSWORD == "NewPass1234"
     assert web.qbit.user == "bob" and web.qbit.password == "newqbitpw"
+    assert web.jellyfin.password == "newjfpw1"
     saved = env_file.read_text()
     assert "ADMIN_PASSWORD=NewPass1234" in saved
     assert "QBIT_USERNAME=bob" in saved and "QBIT_PASSWORD=newqbitpw" in saved
+    assert "JELLYFIN_PASSWORD=newjfpw1" in saved
     # the old password no longer works, the new one does
     assert client.post("/api/login", json={"password": "changeme"}).status_code == 401
     assert client.post("/api/login", json={"password": "NewPass1234"}).status_code == 200
 
 
+def test_change_credentials_rejects_short_jellyfin_password(web_client):
+    client, _web, _env_file, _rij = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.post("/api/account/credentials", json={"jellyfin_password": "short"}).status_code == 400
+
+
 def test_change_credentials_rejects_short_passwords(web_client):
-    client, _web, _env_file = web_client
+    client, _web, _env_file, _rij = web_client
     client.post("/api/login", json={"password": "changeme"})
     assert client.post("/api/account/credentials", json={"admin_password": "short"}).status_code == 400
     assert client.post("/api/account/credentials", json={"qbit_password": "ab"}).status_code == 400
 
 
 def test_change_credentials_only_updates_given_fields(web_client):
-    client, web, env_file = web_client
+    client, web, env_file, _rij = web_client
     client.post("/api/login", json={"password": "changeme"})
     client.post("/api/account/credentials", json={"qbit_username": "bob", "qbit_password": "newqbitpw"})
     assert web.ADMIN_PASSWORD == "changeme"  # untouched
@@ -238,3 +257,67 @@ def test_qbit_login_rejects_both_api_failure_shapes(monkeypatch):
         monkeypatch.setattr(qbit._client, "post", lambda *a, s=status, b=body, **kw: httpx.Response(s, text=b))
         with pytest.raises(ServiceError):
             qbit._login()
+
+
+# ------------------------------------------------------------------ Jellyfin auto-setup
+def test_jellyfin_auto_setup_creates_user_and_api_key(web_client):
+    client, web, _env_file, real_init_jellyfin = web_client
+    calls = []
+    web.jellyfin.public_info = lambda: {"StartupWizardCompleted": False}
+    web.jellyfin.run_startup_wizard = lambda user, pw: calls.append(("wizard", user, pw))
+    web.jellyfin.create_api_key = lambda user, pw: calls.append(("key", user, pw)) or "jf-api-key-123"
+    real_init_jellyfin()
+    assert calls == [("wizard", "nyabox", "changeme"), ("key", "nyabox", "changeme")]
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.get("/api/settings").json()["jellyfin_api_key"] == "jf-api-key-123"
+
+
+def test_jellyfin_auto_setup_retries_a_few_times_then_succeeds(web_client):
+    from mediactl.clients import ServiceError
+
+    _client, web, _env_file, real_init_jellyfin = web_client
+    attempts = []
+
+    def flaky_wizard(user, pw):
+        attempts.append(1)
+        if len(attempts) < 2:
+            raise ServiceError("transient 404, routes not ready yet")
+
+    web.jellyfin.public_info = lambda: {"StartupWizardCompleted": False}
+    web.jellyfin.run_startup_wizard = flaky_wizard
+    web.jellyfin.create_api_key = lambda user, pw: "jf-api-key-123"
+    monkeypatch_time_sleep = web.time.sleep
+    web.time.sleep = lambda *_: None  # don't actually wait between retries in the test
+    try:
+        real_init_jellyfin()
+    finally:
+        web.time.sleep = monkeypatch_time_sleep
+    assert attempts == [1, 1]  # failed once, then succeeded on retry - not hammered endlessly
+
+
+def test_jellyfin_auto_setup_gives_up_after_a_few_failures(web_client):
+    from mediactl.clients import ServiceError
+
+    _client, web, _env_file, real_init_jellyfin = web_client
+    attempts = []
+
+    def always_fails(user, pw):
+        attempts.append(1)
+        raise ServiceError("still 404")
+
+    web.jellyfin.public_info = lambda: {"StartupWizardCompleted": False}
+    web.jellyfin.run_startup_wizard = always_fails
+    monkeypatch_time_sleep = web.time.sleep
+    web.time.sleep = lambda *_: None
+    try:
+        real_init_jellyfin()  # must not raise, and must not retry forever
+    finally:
+        web.time.sleep = monkeypatch_time_sleep
+    assert len(attempts) == 3  # one immediate try + the (5, 30) backoff retries, then it gave up
+
+
+def test_jellyfin_auto_setup_skips_if_already_done(web_client):
+    _client, web, _env_file, real_init_jellyfin = web_client
+    web.jellyfin.public_info = lambda: {"StartupWizardCompleted": True}
+    web.jellyfin.run_startup_wizard = lambda *a: (_ for _ in ()).throw(AssertionError("should not run"))
+    real_init_jellyfin()  # must not raise

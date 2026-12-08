@@ -44,13 +44,15 @@
 <div id="forcepw" class="modal hidden">
   <form class="card login" id="forcePwForm">
     <h2>Set your own credentials</h2>
-    <p class="muted">The dashboard and/or qBittorrent are still using the default password. Set your own to continue.</p>
+    <p class="muted">The dashboard, qBittorrent and/or Jellyfin are still using the default password. Set your own to continue.</p>
     <label>New dashboard password</label>
     <input type="password" id="fpAdminPw" autocomplete="new-password" required minlength="8">
     <label>qBittorrent username</label>
     <input id="fpQbitUser" autocomplete="username" required>
     <label>qBittorrent password</label>
     <input type="password" id="fpQbitPw" autocomplete="new-password" required minlength="6">
+    <label>New Jellyfin password (username: <code id="fpJellyfinUser"></code>)</label>
+    <input type="password" id="fpJellyfinPw" autocomplete="new-password" required minlength="8">
     <button class="primary" type="submit">Set credentials</button>
     <p id="forcePwErr" class="err"></p>
   </form>

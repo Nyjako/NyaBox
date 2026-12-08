@@ -2,7 +2,7 @@
 # Anything left out is asked interactively.
 DISK="/dev/nvme0n1"
 HOSTNAME_NEW="nyabox"
-USERNAME="media"
+USERNAME="nyabox"
 # USER_PASSWORD="..."        # leave commented to be asked (keeps it out of files)
 TIMEZONE="Europe/Warsaw"
 KEYMAP="pl"

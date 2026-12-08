@@ -54,7 +54,10 @@ async function afterAuth() {
   let st;
   try { st = await api("/api/account"); } catch { return; } // 401 already called showLogin()
   $("#login").classList.add("hidden");
-  if (st.must_change_password) { $("#fpQbitUser").value = st.qbit_username; showForcePw(); return; }
+  if (st.must_change_password) {
+    $("#fpQbitUser").value = st.qbit_username; $("#fpJellyfinUser").textContent = st.jellyfin_username;
+    showForcePw(); return;
+  }
   $("#forcepw").classList.add("hidden");
   route();
 }
@@ -75,6 +78,7 @@ $("#forcePwForm").addEventListener("submit", async (e) => {
       admin_password: $("#fpAdminPw").value,
       qbit_username: $("#fpQbitUser").value,
       qbit_password: $("#fpQbitPw").value,
+      jellyfin_password: $("#fpJellyfinPw").value,
     } });
     $("#forcePwErr").textContent = "";
     $("#forcepw").classList.add("hidden");
@@ -431,9 +435,11 @@ views.settings = async () => {
   </div></div>
   <div class="card"><h2>Jellyfin & qBittorrent</h2><div class="form">
     <div class="full"><label>Jellyfin API key</label><input name="jellyfin_api_key" value="${esc(s.jellyfin_api_key)}" placeholder="Jellyfin → Dashboard → API Keys → +">
-      <div class="help">Used to see who's watching, pause encoding during playback and refresh the library after encodes.</div></div>
+      <div class="help">Created automatically on first start. Used to see who's watching, pause encoding during playback and refresh the library after encodes.</div></div>
     <div class="full kv small"><span class="k">qBittorrent login</span><span><code>${esc(s._qbit_user)}</code> / <code>${esc(s._qbit_password)}</code>
       · <a href="http://${location.hostname}:${s._qbit_port}/" target="_blank">open qBittorrent ↗</a> · change below</span></div>
+    <div class="full kv small"><span class="k">Jellyfin login</span><span><code>${esc(s._jellyfin_user)}</code>
+      · <a href="http://${location.hostname}:${s._jellyfin_port}/" target="_blank">open Jellyfin ↗</a> · change below</span></div>
   </div></div>
   <div class="row" style="margin-top:14px"><button class="primary" type="submit">Save settings</button><span class="spacer"></span>
     <button type="button" id="lo">Log out</button></div>
@@ -442,6 +448,7 @@ views.settings = async () => {
     <div><label>New dashboard password</label><input type="password" name="admin_password" autocomplete="new-password" placeholder="leave empty to keep it"></div>
     <div><label>qBittorrent username</label><input name="qbit_username" value="${esc(s._qbit_user)}" autocomplete="username"></div>
     <div><label>New qBittorrent password</label><input type="password" name="qbit_password" autocomplete="new-password" placeholder="leave empty to keep it"></div>
+    <div><label>New Jellyfin password (username: ${esc(s._jellyfin_user)})</label><input type="password" name="jellyfin_password" autocomplete="new-password" placeholder="leave empty to keep it"></div>
     <div class="full"><button class="primary" type="submit">Update credentials</button></div>
   </div></form>
   <form id="qf" class="card" style="margin-top:14px"><h2>qBittorrent</h2><div id="qfb" class="muted">Loading…</div></form>`;
@@ -464,8 +471,9 @@ views.settings = async () => {
     const el = e.target.elements;
     await act(() => api("/api/account/credentials", { method: "POST", body: {
       admin_password: el.admin_password.value, qbit_username: el.qbit_username.value, qbit_password: el.qbit_password.value,
+      jellyfin_password: el.jellyfin_password.value,
     } }), "Credentials updated");
-    el.admin_password.value = ""; el.qbit_password.value = "";
+    el.admin_password.value = ""; el.qbit_password.value = ""; el.jellyfin_password.value = "";
     views.settings();
   };
   $("#lo").onclick = () => api("/api/logout", { method: "POST" }).then(showLogin);

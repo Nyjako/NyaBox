@@ -45,10 +45,62 @@ def _init_qbit():
             time.sleep(10)
 
 
+def _retry(fn, delays, what):
+    """Try fn() once, then again after each delay in `delays` if it keeps raising ServiceError.
+    Returns True on success. Just a safety net for transient errors - run_startup_wizard already
+    works around the one known cause of a slow/flaky first attempt (see its docstring)."""
+    attempts = (0, *delays)
+    for i, delay in enumerate(attempts):
+        if delay:
+            time.sleep(delay)
+        try:
+            fn()
+            return True
+        except ServiceError as e:
+            more = i < len(attempts) - 1
+            log.info("%s failed, %s: %s", what, "retrying" if more else "giving up", e)
+    return False
+
+
+def _init_jellyfin():
+    """On a fresh Jellyfin (setup wizard not yet completed): create the admin account from
+    JELLYFIN_USERNAME/JELLYFIN_PASSWORD and mint an API key, so nobody has to click through the
+    wizard or paste a key in by hand. Already-set-up servers (StartupWizardCompleted) are left
+    alone, as is an API key someone already set manually."""
+    for _ in range(30):  # waiting for Jellyfin to be reachable at all - cheap, read-only, safe to poll
+        try:
+            info = jellyfin.public_info()
+            break
+        except ServiceError:
+            time.sleep(10)
+    else:
+        return
+    if info.get("StartupWizardCompleted"):
+        return
+
+    ok = _retry(lambda: jellyfin.run_startup_wizard(jellyfin.user, jellyfin.password),
+                (5, 30), "Jellyfin startup wizard")
+    if not ok:
+        log.warning("Jellyfin auto-setup failed - set it up by hand instead")
+        return
+
+    if db.get_settings().get("jellyfin_api_key"):
+        return
+    key_holder: dict[str, str] = {}
+    ok = _retry(lambda: key_holder.update(key=jellyfin.create_api_key(jellyfin.user, jellyfin.password)),
+                (5,), "Jellyfin API key creation")
+    if ok:
+        db.set_settings({"jellyfin_api_key": key_holder["key"]})
+        log.info("Jellyfin admin account + API key created automatically")
+    else:
+        log.warning("Jellyfin API key creation failed - add one by hand in the dashboard's Settings instead")
+
+
 @asynccontextmanager
 async def lifespan(_app):
     db.conn()
     threading.Thread(target=_init_qbit, daemon=True).start()
+    threading.Thread(target=_init_jellyfin, daemon=True).start()
     yield
 
 
@@ -80,7 +132,7 @@ def auth(request: Request) -> None:
 
 
 def must_change_password() -> bool:
-    return ADMIN_PASSWORD == DEFAULT_PASSWORD or qbit.password == DEFAULT_PASSWORD
+    return DEFAULT_PASSWORD in (ADMIN_PASSWORD, qbit.password, jellyfin.password)
 
 
 def _env_write(**kv: str) -> None:
@@ -121,13 +173,14 @@ def logout(response: Response):
 
 @app.get("/api/account", dependencies=[Depends(auth)])
 def account_status():
-    return {"must_change_password": must_change_password(), "qbit_username": qbit.user}
+    return {"must_change_password": must_change_password(), "qbit_username": qbit.user, "jellyfin_username": jellyfin.user}
 
 
 class ChangeCredentials(BaseModel):
     admin_password: str | None = None
     qbit_username: str | None = None
     qbit_password: str | None = None
+    jellyfin_password: str | None = None
 
 
 @app.post("/api/account/credentials", dependencies=[Depends(auth)])
@@ -155,6 +208,16 @@ def change_credentials(body: ChangeCredentials):
         qbit.user, qbit.password = new_user, new_pw
         changed["QBIT_USERNAME"] = new_user
         changed["QBIT_PASSWORD"] = new_pw
+
+    if body.jellyfin_password:
+        if len(body.jellyfin_password) < 8:
+            raise HTTPException(400, "Jellyfin needs at least 8 characters")
+        try:
+            jellyfin.change_password(jellyfin.user, jellyfin.password, body.jellyfin_password)
+        except ServiceError as e:
+            raise HTTPException(502, str(e)) from e
+        jellyfin.password = body.jellyfin_password
+        changed["JELLYFIN_PASSWORD"] = jellyfin.password
 
     if changed:
         _env_write(**changed)
@@ -540,6 +603,7 @@ def get_settings():
     s["_qbit_port"] = os.environ.get("QBIT_WEBUI_PORT", "8080")
     s["_jellyfin_port"] = os.environ.get("JELLYFIN_PORT", "8096")
     s["_qbit_password"] = qbit.password
+    s["_jellyfin_user"] = jellyfin.user
     return s
 
 

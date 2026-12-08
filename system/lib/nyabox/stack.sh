@@ -26,6 +26,8 @@ ensure_runtime() {
 ADMIN_PASSWORD=$DEFAULT_PASSWORD
 QBIT_USERNAME=admin
 QBIT_PASSWORD=$DEFAULT_PASSWORD
+JELLYFIN_USERNAME=nyabox
+JELLYFIN_PASSWORD=$DEFAULT_PASSWORD
 SESSION_SECRET=$(randpw 48)
 EOS
         )
@@ -198,9 +200,10 @@ EOF
 
 creds_are_default() {
     [[ -f $ENV_FILE ]] || return 1
-    local ADMIN_PASSWORD QBIT_PASSWORD
+    local ADMIN_PASSWORD QBIT_PASSWORD JELLYFIN_PASSWORD
     load_env
-    [[ $ADMIN_PASSWORD == "$DEFAULT_PASSWORD" || $QBIT_PASSWORD == "$DEFAULT_PASSWORD" ]]
+    [[ $ADMIN_PASSWORD == "$DEFAULT_PASSWORD" || $QBIT_PASSWORD == "$DEFAULT_PASSWORD" \
+        || $JELLYFIN_PASSWORD == "$DEFAULT_PASSWORD" ]]
 }
 
 print_creds() {
@@ -209,7 +212,7 @@ print_creds() {
     load_conf
     echo "  Dashboard:   password: $ADMIN_PASSWORD"
     echo "  qBittorrent: user: $QBIT_USERNAME   password: $QBIT_PASSWORD"
-    echo "  Jellyfin:    create your admin account in the setup wizard (http://$(host_ip):$JELLYFIN_PORT)"
+    echo "  Jellyfin:    user: ${JELLYFIN_USERNAME:-nyabox}   password: ${JELLYFIN_PASSWORD:-?}   (http://$(host_ip):$JELLYFIN_PORT)"
     creds_are_default && warn "still the default password(s) - change them: nyabox creds set (or the dashboard's Settings page)"
     return 0
 }

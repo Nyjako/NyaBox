@@ -144,8 +144,10 @@ class QBit:
 
 
 class Jellyfin:
-    def __init__(self, url: str | None = None):
+    def __init__(self, url: str | None = None, user: str | None = None, password: str | None = None):
         self.url = (url or os.environ.get("JELLYFIN_URL", "http://jellyfin:8096")).rstrip("/")
+        self.user = user or os.environ.get("JELLYFIN_USERNAME", "nyabox")
+        self.password = password or os.environ.get("JELLYFIN_PASSWORD", "")
         self._client = httpx.Client(base_url=self.url, timeout=8)
         self._cache: tuple[float, int | None] = (0.0, None)
 
@@ -208,3 +210,54 @@ class Jellyfin:
         except httpx.HTTPError as e:
             log.warning("Jellyfin refresh failed: %s", e)
             return False
+
+    _APP_AUTH = 'MediaBrowser Client="NyaBox", Device="nyabox", DeviceId="nyabox-mediactl", Version="1.0.0"'
+
+    def run_startup_wizard(self, username: str, password: str) -> None:
+        """Create the first admin account and finish Jellyfin's setup wizard, so nobody has to
+        click through it by hand. Only valid while StartupWizardCompleted is still false.
+
+        GET /Startup/User lazily initializes Jellyfin's user manager as a side effect; POST
+        /Startup/User doesn't, and 404s if nothing else has triggered that init yet (observed:
+        can otherwise stay 404 for a long and unpredictable time after the server comes up).
+        So fetch it once first, purely to force that initialization before creating the user."""
+        try:
+            self._client.get("/Startup/User").raise_for_status()
+            self._client.post("/Startup/User", json={"Name": username, "Password": password}).raise_for_status()
+            self._client.post("/Startup/RemoteAccess",
+                               json={"EnableRemoteAccess": True, "EnableAutomaticPortMapping": False}).raise_for_status()
+            self._client.post("/Startup/Complete").raise_for_status()
+        except httpx.HTTPError as e:
+            raise ServiceError(f"Jellyfin startup wizard failed: {e}") from e
+
+    def authenticate(self, username: str, password: str) -> str:
+        """Log in as a user and return a session AccessToken (tied to that user, unlike an API key)."""
+        try:
+            r = self._client.post("/Users/AuthenticateByName", json={"Username": username, "Pw": password},
+                                   headers={"X-Emby-Authorization": self._APP_AUTH})
+            r.raise_for_status()
+            return r.json()["AccessToken"]
+        except (httpx.HTTPError, KeyError, ValueError) as e:
+            raise ServiceError(f"Jellyfin login failed (wrong password in /etc/nyabox/.env?): {e}") from e
+
+    def create_api_key(self, username: str, password: str, app: str = "NyaBox") -> str:
+        """Log in and mint a permanent API key for `app`, returning its token."""
+        token = self.authenticate(username, password)
+        headers = self._headers(token)
+        try:
+            self._client.post("/Auth/Keys", params={"app": app}, headers=headers).raise_for_status()
+            keys = self._client.get("/Auth/Keys", headers=headers).json().get("Items", [])
+        except (httpx.HTTPError, ValueError) as e:
+            raise ServiceError(f"Jellyfin API key creation failed: {e}") from e
+        for k in keys:
+            if k.get("AppName") == app:
+                return k["AccessToken"]
+        raise ServiceError("Jellyfin API key creation didn't return a key")
+
+    def change_password(self, username: str, current_password: str, new_password: str) -> None:
+        token = self.authenticate(username, current_password)
+        try:
+            self._client.post("/Users/Password", json={"CurrentPw": current_password, "NewPw": new_password},
+                               headers=self._headers(token)).raise_for_status()
+        except httpx.HTTPError as e:
+            raise ServiceError(f"Jellyfin password change failed: {e}") from e
