@@ -50,7 +50,52 @@ $("#loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
     await api("/api/login", { method: "POST", body: { password: $("#loginPw").value } });
-    $("#login").classList.add("hidden"); $("#loginErr").textContent = ""; route();
+    $("#login").classList.add("hidden"); $("#loginErr").textContent = ""; // ---------------------------------------------------------------- qBittorrent settings card
+async function qbitSettings() {
+  let p;
+  try { p = await api("/api/qbit/prefs"); } catch (e) { $("#qfb").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  const kib = (n) => Math.round((n || 0) / 1024);
+  const hm = (h, m) => `${String(h ?? 0).padStart(2, "0")}:${String(m ?? 0).padStart(2, "0")}`;
+  const chk = (k, label) => `<label><input type="checkbox" name="${k}" ${p[k] ? "checked" : ""}> ${label}</label>`;
+  const num = (k, label, v, help = "") => `<div><label>${label}</label><input type="number" min="0" step="any" name="${k}" value="${v}">${help ? `<div class="help">${help}</div>` : ""}</div>`;
+  const sel = (k, label, opts) => `<div><label>${label}</label><select name="${k}">${opts.map(([v, t]) => `<option value="${v}" ${p[k] == v ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
+  $("#qfb").outerHTML = `<div class="form">
+    <h3 class="full">Speed limits (KiB/s, 0 = unlimited)</h3>
+    ${num("dl_limit", "Download", kib(p.dl_limit))}${num("up_limit", "Upload", kib(p.up_limit))}
+    ${num("alt_dl_limit", "Slow mode download", kib(p.alt_dl_limit))}${num("alt_up_limit", "Slow mode upload", kib(p.alt_up_limit))}
+    <div class="full">${chk("scheduler_enabled", "Switch to slow mode automatically")}</div>
+    <div><label>From</label><input name="sched_from" value="${hm(p.schedule_from_hour, p.schedule_from_min)}"></div>
+    <div><label>To</label><input name="sched_to" value="${hm(p.schedule_to_hour, p.schedule_to_min)}"></div>
+    ${sel("scheduler_days", "Days", [[0, "Every day"], [1, "Weekdays"], [2, "Weekends"], [3, "Monday"], [4, "Tuesday"], [5, "Wednesday"], [6, "Thursday"], [7, "Friday"], [8, "Saturday"], [9, "Sunday"]])}
+    <h3 class="full">Queue</h3>
+    <div class="full">${chk("queueing_enabled", "Limit how many torrents run at once")}</div>
+    ${num("max_active_downloads", "Active downloads", p.max_active_downloads)}${num("max_active_uploads", "Active uploads", p.max_active_uploads)}
+    ${num("max_active_torrents", "Active torrents", p.max_active_torrents)}
+    <h3 class="full">Seeding</h3>
+    <div>${chk("max_ratio_enabled", "Stop at ratio")}<input type="number" min="0" step="0.1" name="max_ratio" value="${p.max_ratio < 0 ? 2 : p.max_ratio}"></div>
+    <div>${chk("max_seeding_time_enabled", "Stop after (minutes)")}<input type="number" min="0" name="max_seeding_time" value="${p.max_seeding_time < 0 ? 1440 : p.max_seeding_time}"></div>
+    ${sel("max_ratio_act", "Then", [[0, "Stop torrent"], [1, "Remove torrent (keep files)"], [3, "Remove torrent and files"], [2, "Super seeding"]])}
+    <h3 class="full">Network</h3>
+    <div><label>Listening port</label><input value="${p.listen_port}" disabled><div class="help">Change TORRENT_PORT in /etc/mediaserver/mediaserver.conf, then <code>mediaserver apply</code> (keeps firewall + port mapping in sync).</div></div>
+    ${sel("encryption", "Encryption", [[0, "Prefer encryption"], [1, "Require encryption"], [2, "Disable encryption"]])}
+    ${num("max_connec", "Max connections", p.max_connec)}
+    <div class="full row">${chk("upnp", "UPnP / NAT-PMP (ask the router to open the port)")} ${chk("dht", "DHT")} ${chk("pex", "PeX")} ${chk("lsd", "Local peer discovery")}</div>
+    <div class="full"><button class="primary" type="submit">Save qBittorrent settings</button></div></div>`;
+  $("#qf").onsubmit = async (e) => {
+    e.preventDefault();
+    const el = e.target.elements, b = {};
+    for (const k of ["dl_limit", "up_limit", "alt_dl_limit", "alt_up_limit"]) b[k] = Math.round(Number(el[k].value) * 1024);
+    for (const k of ["max_active_downloads", "max_active_uploads", "max_active_torrents", "max_seeding_time", "max_connec", "scheduler_days", "max_ratio_act", "encryption"]) b[k] = Number(el[k].value);
+    b.max_ratio = Number(el.max_ratio.value);
+    for (const k of ["scheduler_enabled", "queueing_enabled", "max_ratio_enabled", "max_seeding_time_enabled", "upnp", "dht", "pex", "lsd"]) b[k] = el[k].checked;
+    const t = (v) => { const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim()); if (!m) throw new Error("time must look like 01:30"); return [Number(m[1]), Number(m[2])]; };
+    try { [b.schedule_from_hour, b.schedule_from_min] = t(el.sched_from.value); [b.schedule_to_hour, b.schedule_to_min] = t(el.sched_to.value); }
+    catch (err) { toast(err.message, true); return; }
+    await act(() => api("/api/qbit/prefs", { method: "PUT", body: b }), "qBittorrent settings saved");
+  };
+}
+
+route();
   } catch (err) { $("#loginErr").textContent = err.message; }
 });
 
@@ -88,8 +133,8 @@ views.overview = () => every(3000, async () => {
   main.innerHTML = `
   <div class="grid">
     <div class="card"><h3>Services</h3><div style="display:grid;gap:9px">
-      ${svc("jellyfin", "Jellyfin", `http://${host}:8096/`)}
-      ${svc("qbittorrent", "qBittorrent", `http://${host}:8080/`)}
+      ${svc("jellyfin", "Jellyfin", `http://${host}:${d.ports.jellyfin}/`)}
+      ${svc("qbittorrent", "qBittorrent", `http://${host}:${d.ports.qbittorrent}/`)}
       ${svc("worker", "Encoder")}
     </div></div>
     <div class="card"><h3>CPU</h3>
@@ -322,14 +367,32 @@ views.downloads = async () => {
     <div class="full"><input name="magnet" required placeholder="magnet:?xt=urn:btih:…"></div>
     <div class="full"><label>Save to</label><input name="save_path" value="${esc(s.default_save_root)}/"></div>
     <div><button class="primary" type="submit">Add</button></div></form></div>
+  <div class="card"><div class="row" id="xfer"><span class="muted">…</span></div></div>
   <div class="card"><div class="table-wrap" id="tl"></div></div>`;
   folderInput($("#tf [name=save_path]"));
+  const host = location.hostname;
+  async function xfer() {
+    let x; try { x = await api("/api/qbit/transfer"); } catch (e) { $("#xfer").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+    if (view !== "downloads") return;
+    const lim = (n) => n ? rate(n) : "∞";
+    $("#xfer").innerHTML = `<b>↓ ${rate(x.dl_info_speed)}</b><span class="muted small">limit ${lim(x.dl_rate_limit)}</span>
+      <b>↑ ${rate(x.up_info_speed)}</b><span class="muted small">limit ${lim(x.up_rate_limit)}</span>
+      <span class="pill ${x.connection_status === "connected" ? "ok" : "warn"}" title="firewalled = incoming connections don't reach the torrent port; forward it on your router">${esc(x.connection_status)}</span>
+      <span class="spacer"></span>
+      <button id="alt" class="${x.alt_speed ? "primary" : ""}" title="qBittorrent's alternative speed limits">🐢 Slow mode ${x.alt_speed ? "on" : "off"}</button>
+      <a href="#settings" class="small">limits & seeding…</a>
+      <a href="http://${host}:${(await api("/api/settings"))._qbit_port}/" target="_blank" class="small">qBittorrent UI ↗</a>`;
+    $("#alt").onclick = () => act(() => api("/api/qbit/altspeed", { method: "POST" })).then(xfer);
+  }
+  xfer();
   $("#tf").onsubmit = async (e) => {
     e.preventDefault();
     if (await act(() => api("/api/torrents", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }), "Added")) e.target.magnet.value = "";
   };
   const stopped = (st) => /paused|stopped/i.test(st);
+  let tick = 0;
   every(3000, async () => {
+    if (++tick % 2 === 0) xfer();
     let t;
     try { t = await api("/api/torrents"); } catch (e) { $("#tl").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
     if (view !== "downloads") return;
@@ -386,11 +449,14 @@ views.settings = async () => {
   <div class="card"><h2>Jellyfin & qBittorrent</h2><div class="form">
     <div class="full"><label>Jellyfin API key</label><input name="jellyfin_api_key" value="${esc(s.jellyfin_api_key)}" placeholder="Jellyfin → Dashboard → API Keys → +">
       <div class="help">Used to see who's watching, pause encoding during playback and refresh the library after encodes.</div></div>
-    <div class="full kv small"><span class="k">qBittorrent login</span><span><code>${esc(s._qbit_user)}</code> / <code>${esc(s._qbit_password)}</code></span></div>
+    <div class="full kv small"><span class="k">qBittorrent login</span><span><code>${esc(s._qbit_user)}</code> / <code>${esc(s._qbit_password)}</code>
+      · <a href="http://${location.hostname}:${s._qbit_port}/" target="_blank">open qBittorrent ↗</a> · change with <code>mediaserver qbit password</code></span></div>
   </div></div>
   <div class="row" style="margin-top:14px"><button class="primary" type="submit">Save settings</button><span class="spacer"></span>
     <button type="button" id="lo">Log out</button></div>
-  </form>`;
+  </form>
+  <form id="qf" class="card" style="margin-top:14px"><h2>qBittorrent</h2><div id="qfb" class="muted">Loading…</div></form>`;
+  qbitSettings();
   folderInput($("#sf [name=scratch_dir]")); folderInput($("#sf [name=default_save_root]"));
   $("#sf").onsubmit = async (e) => {
     e.preventDefault();
@@ -406,5 +472,50 @@ views.settings = async () => {
   };
   $("#lo").onclick = () => api("/api/logout", { method: "POST" }).then(showLogin);
 };
+
+// ---------------------------------------------------------------- qBittorrent settings card
+async function qbitSettings() {
+  let p;
+  try { p = await api("/api/qbit/prefs"); } catch (e) { $("#qfb").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  const kib = (n) => Math.round((n || 0) / 1024);
+  const hm = (h, m) => `${String(h ?? 0).padStart(2, "0")}:${String(m ?? 0).padStart(2, "0")}`;
+  const chk = (k, label) => `<label><input type="checkbox" name="${k}" ${p[k] ? "checked" : ""}> ${label}</label>`;
+  const num = (k, label, v, help = "") => `<div><label>${label}</label><input type="number" min="0" step="any" name="${k}" value="${v}">${help ? `<div class="help">${help}</div>` : ""}</div>`;
+  const sel = (k, label, opts) => `<div><label>${label}</label><select name="${k}">${opts.map(([v, t]) => `<option value="${v}" ${p[k] == v ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
+  $("#qfb").outerHTML = `<div class="form">
+    <h3 class="full">Speed limits (KiB/s, 0 = unlimited)</h3>
+    ${num("dl_limit", "Download", kib(p.dl_limit))}${num("up_limit", "Upload", kib(p.up_limit))}
+    ${num("alt_dl_limit", "Slow mode download", kib(p.alt_dl_limit))}${num("alt_up_limit", "Slow mode upload", kib(p.alt_up_limit))}
+    <div class="full">${chk("scheduler_enabled", "Switch to slow mode automatically")}</div>
+    <div><label>From</label><input name="sched_from" value="${hm(p.schedule_from_hour, p.schedule_from_min)}"></div>
+    <div><label>To</label><input name="sched_to" value="${hm(p.schedule_to_hour, p.schedule_to_min)}"></div>
+    ${sel("scheduler_days", "Days", [[0, "Every day"], [1, "Weekdays"], [2, "Weekends"], [3, "Monday"], [4, "Tuesday"], [5, "Wednesday"], [6, "Thursday"], [7, "Friday"], [8, "Saturday"], [9, "Sunday"]])}
+    <h3 class="full">Queue</h3>
+    <div class="full">${chk("queueing_enabled", "Limit how many torrents run at once")}</div>
+    ${num("max_active_downloads", "Active downloads", p.max_active_downloads)}${num("max_active_uploads", "Active uploads", p.max_active_uploads)}
+    ${num("max_active_torrents", "Active torrents", p.max_active_torrents)}
+    <h3 class="full">Seeding</h3>
+    <div>${chk("max_ratio_enabled", "Stop at ratio")}<input type="number" min="0" step="0.1" name="max_ratio" value="${p.max_ratio < 0 ? 2 : p.max_ratio}"></div>
+    <div>${chk("max_seeding_time_enabled", "Stop after (minutes)")}<input type="number" min="0" name="max_seeding_time" value="${p.max_seeding_time < 0 ? 1440 : p.max_seeding_time}"></div>
+    ${sel("max_ratio_act", "Then", [[0, "Stop torrent"], [1, "Remove torrent (keep files)"], [3, "Remove torrent and files"], [2, "Super seeding"]])}
+    <h3 class="full">Network</h3>
+    <div><label>Listening port</label><input value="${p.listen_port}" disabled><div class="help">Change TORRENT_PORT in /etc/mediaserver/mediaserver.conf, then <code>mediaserver apply</code> (keeps firewall + port mapping in sync).</div></div>
+    ${sel("encryption", "Encryption", [[0, "Prefer encryption"], [1, "Require encryption"], [2, "Disable encryption"]])}
+    ${num("max_connec", "Max connections", p.max_connec)}
+    <div class="full row">${chk("upnp", "UPnP / NAT-PMP (ask the router to open the port)")} ${chk("dht", "DHT")} ${chk("pex", "PeX")} ${chk("lsd", "Local peer discovery")}</div>
+    <div class="full"><button class="primary" type="submit">Save qBittorrent settings</button></div></div>`;
+  $("#qf").onsubmit = async (e) => {
+    e.preventDefault();
+    const el = e.target.elements, b = {};
+    for (const k of ["dl_limit", "up_limit", "alt_dl_limit", "alt_up_limit"]) b[k] = Math.round(Number(el[k].value) * 1024);
+    for (const k of ["max_active_downloads", "max_active_uploads", "max_active_torrents", "max_seeding_time", "max_connec", "scheduler_days", "max_ratio_act", "encryption"]) b[k] = Number(el[k].value);
+    b.max_ratio = Number(el.max_ratio.value);
+    for (const k of ["scheduler_enabled", "queueing_enabled", "max_ratio_enabled", "max_seeding_time_enabled", "upnp", "dht", "pex", "lsd"]) b[k] = el[k].checked;
+    const t = (v) => { const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim()); if (!m) throw new Error("time must look like 01:30"); return [Number(m[1]), Number(m[2])]; };
+    try { [b.schedule_from_hour, b.schedule_from_min] = t(el.sched_from.value); [b.schedule_to_hour, b.schedule_to_min] = t(el.sched_to.value); }
+    catch (err) { toast(err.message, true); return; }
+    await act(() => api("/api/qbit/prefs", { method: "PUT", body: b }), "qBittorrent settings saved");
+  };
+}
 
 route();

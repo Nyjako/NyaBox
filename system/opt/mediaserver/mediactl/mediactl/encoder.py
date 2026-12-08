@@ -206,6 +206,10 @@ def run_job(job: dict, settings: dict, should_pause: Callable[[], bool]) -> None
         if shutil.disk_usage(scratch).free < size_before * 1.1:
             raise EncodeError(f"not enough free space in {scratch}")
         tmp = str(scratch / f"job{jid}.mkv")
+        if settings["encoder"] == "qsv" and not os.path.exists(RENDER_DEVICE):
+            settings = dict(settings, encoder="x265")
+            log.warning("no %s (no Intel GPU / VM): encoding job %s with x265 on the CPU", RENDER_DEVICE, jid)
+            db.ex("UPDATE jobs SET message='no Intel GPU found - using x265 on the CPU (slow)' WHERE id=?", (jid,))
         cmd = build_command(src, tmp, info, settings)
         log.info("job %s: %s", jid, " ".join(cmd))
         db.ex("UPDATE jobs SET size_before=? WHERE id=?", (size_before, jid))

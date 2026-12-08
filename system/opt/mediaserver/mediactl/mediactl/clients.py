@@ -52,9 +52,27 @@ class QBit:
         return self._req("GET", "/app/version").text
 
     def ensure_prefs(self) -> None:
-        prefs = {"rss_processing_enabled": True, "rss_auto_downloading_enabled": True,
-                 "rss_refresh_interval": 15, "save_path": "/srv/downloads"}
+        """Settings the rest of the system relies on (port must match the firewall/compose mapping)."""
+        prefs = {"rss_processing_enabled": True, "rss_auto_downloading_enabled": True, "upnp": True}
+        port = os.environ.get("TORRENT_PORT", "")
+        if port.isdigit():
+            prefs["listen_port"] = int(port)
+            prefs["random_port"] = False
         self._req("POST", "/app/setPreferences", data={"json": json.dumps(prefs)})
+
+    def preferences(self) -> dict:
+        return self._req("GET", "/app/preferences").json()
+
+    def set_preferences(self, prefs: dict) -> None:
+        self._req("POST", "/app/setPreferences", data={"json": json.dumps(prefs)})
+
+    def transfer_info(self) -> dict:
+        info = self._req("GET", "/transfer/info").json()
+        info["alt_speed"] = self._req("GET", "/transfer/speedLimitsMode").text.strip() == "1"
+        return info
+
+    def toggle_alt_speed(self) -> None:
+        self._req("POST", "/transfer/toggleSpeedLimitsMode")
 
     # ---- torrents
     def torrents(self) -> list[dict]:

@@ -145,6 +145,8 @@ def overview():
         "scan": db.get_state("scan", {}), "last_scan": db.get_state("last_scan", 0),
         "encoding_paused": db.get_state("encoding_paused", False),
         "live": os.path.isdir("/run/archiso") or os.environ.get("LIVE") == "1",
+        "ports": {"jellyfin": os.environ.get("JELLYFIN_PORT", "8096"),
+                  "qbittorrent": os.environ.get("QBIT_WEBUI_PORT", "8080")},
     }
 
 
@@ -405,6 +407,54 @@ def torrent_action(h: str, action: str):
     return {"ok": True}
 
 
+# ------------------------------------------------------------------ qBittorrent settings
+# Preferences the dashboard may change (qBittorrent WebUI API names). The listening port is owned by
+# /etc/mediaserver/mediaserver.conf (firewall + port mapping), so it is shown but not editable here.
+QBIT_PREFS = {
+    "dl_limit": int, "up_limit": int, "alt_dl_limit": int, "alt_up_limit": int,
+    "scheduler_enabled": bool, "schedule_from_hour": int, "schedule_from_min": int,
+    "schedule_to_hour": int, "schedule_to_min": int, "scheduler_days": int,
+    "queueing_enabled": bool, "max_active_downloads": int, "max_active_uploads": int, "max_active_torrents": int,
+    "max_ratio_enabled": bool, "max_ratio": float, "max_seeding_time_enabled": bool, "max_seeding_time": int,
+    "max_ratio_act": int, "upnp": bool, "dht": bool, "pex": bool, "lsd": bool, "encryption": int,
+    "max_connec": int, "max_uploads": int,
+}
+QBIT_READONLY = ("listen_port", "save_path")
+
+
+@app.get("/api/qbit/prefs", dependencies=[Depends(auth)])
+def qbit_prefs():
+    p = _svc(qbit.preferences)
+    return {k: p.get(k) for k in (*QBIT_PREFS, *QBIT_READONLY)}
+
+
+@app.put("/api/qbit/prefs", dependencies=[Depends(auth)])
+def qbit_set_prefs(values: dict[str, Any]):
+    clean = {}
+    for k, v in values.items():
+        if k not in QBIT_PREFS:
+            continue
+        try:
+            clean[k] = QBIT_PREFS[k](v)
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, f"{k}: {e}") from e
+        if QBIT_PREFS[k] in (int, float) and clean[k] < -1:
+            raise HTTPException(400, f"{k} must be >= -1")
+    _svc(lambda: qbit.set_preferences(clean))
+    return qbit_prefs()
+
+
+@app.get("/api/qbit/transfer", dependencies=[Depends(auth)])
+def qbit_transfer():
+    return _svc(qbit.transfer_info)
+
+
+@app.post("/api/qbit/altspeed", dependencies=[Depends(auth)])
+def qbit_altspeed():
+    _svc(qbit.toggle_alt_speed)
+    return _svc(qbit.transfer_info)
+
+
 # ------------------------------------------------------------------ folders + settings
 @app.get("/api/dirs", dependencies=[Depends(auth)])
 def dirs(path: str = "/srv/media"):
@@ -422,6 +472,8 @@ def dirs(path: str = "/srv/media"):
 def get_settings():
     s = db.get_settings()
     s["_qbit_user"] = os.environ.get("QBIT_USERNAME", "admin")
+    s["_qbit_port"] = os.environ.get("QBIT_WEBUI_PORT", "8080")
+    s["_jellyfin_port"] = os.environ.get("JELLYFIN_PORT", "8096")
     s["_qbit_password"] = os.environ.get("QBIT_PASSWORD", "")
     return s
 
