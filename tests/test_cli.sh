@@ -170,6 +170,7 @@ out=$("$MS" creds show 2>&1)
 check "still warns while qbit password is untouched" grep -qi "default password" <<<"$out"
 (source "$MS_LIB/common.sh"; source "$MS_LIB/stack.sh"; env_set QBIT_PASSWORD NewQbitPw1)
 out=$("$MS" creds show 2>&1)
+# shellcheck disable=SC2016  # single-quoted on purpose: $1 is the nested bash -c's own arg
 check "no warning once both are changed" bash -c '! grep -qi "default password" <<<"$1"' _ "$out"
 
 echo "== vpn"

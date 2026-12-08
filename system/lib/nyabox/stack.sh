@@ -38,7 +38,7 @@ EOS
     # root:root .env from before this fix gets picked up on the next `nyabox up`/apply too.
     chown "$MEDIA_UID:$MEDIA_GID" "$ENV_FILE"
     chmod 600 "$ENV_FILE"
-    # shellcheck disable=SC1091
+    # shellcheck disable=SC1090,SC1091
     source "$ENV_FILE"
 
     local tz render_gid
@@ -210,7 +210,7 @@ apply_pending_library() {
 
 # load_env  - source /etc/nyabox/.env (ADMIN_PASSWORD, QBIT_USERNAME, QBIT_PASSWORD, SESSION_SECRET)
 load_env() {
-    # shellcheck disable=SC1091
+    # shellcheck disable=SC1090,SC1091
     [[ -f $ENV_FILE ]] && source "$ENV_FILE"
     return 0
 }
