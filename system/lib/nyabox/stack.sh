@@ -5,9 +5,14 @@ ensure_runtime() {
     ensure_conf
     load_conf
     install -d -m 755 "$RUN_DIR"
+    # Each path is listed explicitly (not just the deepest one): `install -d` only applies
+    # -o/-g/-m to the directories it's actually given, not to intermediate ones it has to
+    # create along the way - e.g. without listing jellyfin/config too, that bind-mount point
+    # (see compose.yaml) would stay root-owned and Jellyfin (running as $MEDIA_UID) couldn't
+    # write to it, even though the jellyfin/config/config seed path further down got it right.
     install -d -o "$MEDIA_UID" -g "$MEDIA_GID" -m 775 \
-        "$DATA_DIR" "$DATA_DIR/jellyfin/config/config" "$DATA_DIR/jellyfin/cache" \
-        "$DATA_DIR/qbittorrent/qBittorrent" "$DATA_DIR/mediactl" \
+        "$DATA_DIR" "$DATA_DIR/jellyfin/config" "$DATA_DIR/jellyfin/config/config" "$DATA_DIR/jellyfin/cache" \
+        "$DATA_DIR/qbittorrent" "$DATA_DIR/qbittorrent/qBittorrent" "$DATA_DIR/mediactl" \
         /srv/media /srv/downloads /srv/scratch
 
     if [[ ! -f $ETC_DIR/secrets.env ]]; then

@@ -107,9 +107,19 @@ check "tunnel subnet added to LAN_SUBNETS" grep -qx 'LAN_SUBNETS="auto 10.66.0.0
 check "re-apply doesn't duplicate the subnet" grep -qx 'LAN_SUBNETS="auto 10.66.0.0/24"' "$ETC_DIR/nyabox.conf"
 check "status after setup" bash -c "'$MS' vpn status 2>&1 | grep -q '203.0.113.5:51820'"
 
+echo "== build.sh"
+for f in "$REPO"/system/bin/*; do
+    b=$(basename "$f")
+    check "build.sh keeps /usr/local/bin/$b executable on the ISO (mkarchiso resets unlisted perms)" \
+        grep -q "/usr/local/bin/$b\"\]=\"0:0:755\"" "$REPO/build.sh"
+done
+
 echo "== deploy.sh"
 R=$T/root; "$REPO/deploy.sh" "$R" --with-src >/dev/null
 check "cli installed + executable" test -x "$R/usr/local/bin/nyabox"
+check "docker daemon.json installed"            test -f "$R/etc/docker/daemon.json"
+check "containerd image store stays off (its overlayfs snapshotter fails to extract some images)" \
+    grep -q '"containerd-snapshotter": false' "$R/etc/docker/daemon.json"
 check "commands installed" test -f "$R/usr/local/lib/nyabox/commands/storage.sh"
 check "usb helper executable" test -x "$R/usr/local/lib/nyabox/usb-automount"
 check "units installed" test -f "$R/etc/systemd/system/nyabox-firewall.service"

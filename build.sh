@@ -105,6 +105,7 @@ sed -i \
     "$PROFILE/profiledef.sh"
 perms=(
     '["/usr/local/bin/nyabox"]="0:0:755"'
+    '["/usr/local/bin/nya"]="0:0:755"'
     '["/usr/local/bin/nyabox-install"]="0:0:755"'
     '["/usr/local/lib/nyabox/usb-automount"]="0:0:755"'
     '["/opt/nyabox/src/deploy.sh"]="0:0:755"'
