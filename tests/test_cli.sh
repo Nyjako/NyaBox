@@ -6,13 +6,17 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export MS_TEST=1 MS_NO_SYSTEMD=1
 export MS_LIB=$REPO/system/lib/nyabox MS_SHARE=$REPO/system/share/nyabox
-export ETC_DIR=$T/etc UNIT_DIR=$T/units RUN_DIR=$T/run DATA_DIR=$T/data
+export ETC_DIR=$T/etc UNIT_DIR=$T/units RUN_DIR=$T/run DATA_DIR=$T/data WG_DIR=$T/wireguard
 mkdir -p "$UNIT_DIR"
 MS="$REPO/system/bin/nyabox"
 pass=0 fail=0
 ok()   { echo "  ok   $1"; pass=$((pass+1)); }
 bad()  { echo "  FAIL $1"; fail=$((fail+1)); }
 check() { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name"; fi; }
+
+echo "== before first run (no /etc/nyabox yet, as on a fresh boot)"
+check "firewall show works before nyabox.conf exists" "$MS" firewall show
+check "/etc/nyabox not created just by reading config" test ! -e "$ETC_DIR/nyabox.conf"
 
 echo "== dispatcher"
 out=$("$MS" help 2>&1)
@@ -90,6 +94,18 @@ check "invalid FROM value rejected" bash -c "! '$MS' firewall show >/dev/null 2>
 (source "$MS_LIB/common.sh"; conf_set JELLYFIN_FROM lan; conf_set DASHBOARD_PORT 99999)
 check "invalid port rejected" bash -c "! '$MS' firewall show >/dev/null 2>&1"
 (source "$MS_LIB/common.sh"; conf_set DASHBOARD_PORT 80)
+
+echo "== vpn"
+check "status before setup" "$MS" vpn status
+printf 'PRIVATE_KEY="cHJpdmF0ZWtleQ=="\nADDRESS="10.66.0.2/32"\nPEER_PUBLIC_KEY="cHVibGlja2V5"\nENDPOINT="203.0.113.5:51820"\nALLOWED_IPS="10.66.0.0/24"\nPERSISTENT_KEEPALIVE="25"\n' > "$ETC_DIR/vpn.conf"
+"$MS" vpn apply >/dev/null 2>&1
+check "wg0.conf rendered"      grep -qx 'PrivateKey = cHJpdmF0ZWtleQ==' "$WG_DIR/wg0.conf"
+check "wg0.conf has the peer"  grep -qx 'Endpoint = 203.0.113.5:51820' "$WG_DIR/wg0.conf"
+check "wg0.conf is private"    bash -c "[[ \$(stat -c %a '$WG_DIR/wg0.conf') == 600 ]]"
+check "tunnel subnet added to LAN_SUBNETS" grep -qx 'LAN_SUBNETS="auto 10.66.0.0/24"' "$ETC_DIR/nyabox.conf"
+"$MS" vpn apply >/dev/null 2>&1
+check "re-apply doesn't duplicate the subnet" grep -qx 'LAN_SUBNETS="auto 10.66.0.0/24"' "$ETC_DIR/nyabox.conf"
+check "status after setup" bash -c "'$MS' vpn status 2>&1 | grep -q '203.0.113.5:51820'"
 
 echo "== deploy.sh"
 R=$T/root; "$REPO/deploy.sh" "$R" --with-src >/dev/null

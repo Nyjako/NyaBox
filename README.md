@@ -21,6 +21,7 @@
 - **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.
+- **Remote access** via `nyabox vpn`: dials out to a WireGuard relay (e.g. a cheap cloud VPS) so you can reach it from outside even without a static IP or port forwarding.
 
 ```
 ┌──────────────── Arch Linux host (live USB or installed) ─────────────────────┐
@@ -98,6 +99,8 @@ make dashboard    # dashboard on http://localhost:8000 against fake qBittorrent/
 make test         # shellcheck + CLI tests + dashboard/encoder tests (needs ffmpeg)
 ```
 
+Both create a local `.venv` (git-ignored) with the dashboard's Python deps on first run - no system-wide pip install needed.
+
 VM options: `VM_MEDIA=~/Videos make vm` shares a folder read-only (inside the VM: `nyabox storage add 9p`). `VM_USB=1 make vm` plugs in a virtual USB stick to test auto-mounting. `scripts/vm.sh disk` boots the VM's disk after installing. `make vm-reset` starts over.
 
 The VM has no Intel GPU, so Jellyfin transcodes on the CPU and the encoder automatically uses x265. Everything else behaves like the real thing, and the VM can reach your NAS on the LAN.
@@ -140,7 +143,7 @@ sudo nyabox firewall open 9000 lan
 sudo nyabox firewall close 9000
 ```
 
-The installer asks the main questions: firewall on/off, SSH, Jellyfin from the internet, torrent port, USB auto-mount. **Router side:** qBittorrent asks your router to open the torrent port via UPnP/NAT-PMP. If your router doesn't support that, forward it manually (TCP+UDP). Jellyfin from the internet is off by default; WireGuard or Tailscale is the safer way to watch away from home.
+The installer asks the main questions: firewall on/off, SSH, Jellyfin from the internet, torrent port, USB auto-mount. **Router side:** qBittorrent asks your router to open the torrent port via UPnP/NAT-PMP. If your router doesn't support that, forward it manually (TCP+UDP). Jellyfin from the internet is off by default; `nyabox vpn` (below) is the safer way to watch away from home.
 
 ### Storage: `/etc/nyabox/storage/<name>.conf`
 
@@ -162,6 +165,38 @@ TYPE="smb"  SERVER="192.168.1.110"  SHARE="Konrad"  SMB_VERSION="3.0"  LIBRARY="
 `LIBRARY="yes"` adds it to the encoder's scan folders. Also add it in Jellyfin → Dashboard → Libraries.
 
 USB drives you plug in get mounted at `/mnt/usb/<label>` automatically. NTFS and exFAT are writable by the media server. A disk you want permanently is better added with `storage add disk`: it gets a fixed name and doesn't block boot when unplugged.
+
+### Remote access without a static IP: `nyabox vpn`
+
+If your home connection has no static IP / port forwarding, a small relay VPS (e.g. Oracle Cloud's free tier) with a public IP solves it: NyaBox dials *out* to the relay over WireGuard (no inbound port needed at home), and your phone/laptop also connects to the relay, which forwards between the two. NyaBox is just one peer here - it never runs a WireGuard server itself.
+
+```bash
+sudo nyabox vpn setup   # asks for the relay's public key, endpoint and the tunnel subnet; prints this box's public key
+sudo nyabox vpn status  # wg show + whether the tunnel is up
+sudo nyabox vpn edit    # edit /etc/nyabox/vpn.conf by hand, then re-applies
+```
+
+`vpn setup` writes `/etc/wireguard/wg0.conf`, starts `wg-quick@wg0`, and adds the tunnel subnet to `LAN_SUBNETS` in `nyabox.conf` so the dashboard/Jellyfin/qBittorrent firewall rules (which default to `lan`) treat anyone tunneled in through the relay as LAN. Run `nyabox apply` afterwards to pick that up.
+
+On the relay VPS itself (not managed by NyaBox - it's a separate machine), run WireGuard as the hub:
+
+```ini
+# /etc/wireguard/wg0.conf on the relay
+[Interface]
+PrivateKey = <relay's private key>
+Address = 10.66.0.1/24
+ListenPort = 51820
+
+[Peer]   # NyaBox - PublicKey printed by `nyabox vpn setup`
+PublicKey = <nyabox's public key>
+AllowedIPs = 10.66.0.2/32
+
+[Peer]   # your phone/laptop - one block per device
+PublicKey = <phone's public key>
+AllowedIPs = 10.66.0.3/32
+```
+
+Then on the relay: `sysctl -w net.ipv4.ip_forward=1` (persist it in `/etc/sysctl.d/`) and allow forwarding + the WireGuard port in its firewall (e.g. `ufw allow 51820/udp` and `ufw route allow in on wg0 out on wg0`). Each phone/laptop's own WireGuard client config points its `Endpoint` at the relay, with `AllowedIPs = 10.66.0.0/24` so it can reach NyaBox through it.
 
 ### Preconfiguring the ISO: `site/`
 
@@ -207,6 +242,7 @@ sudo nyabox update          # newer container images (Jellyfin is pinned in /etc
 nyabox up | down | restart | status | logs [svc] | creds | apply
 nyabox storage add|list|edit|remove|apply
 nyabox firewall status|apply|off|open|close|show
+nyabox vpn setup|status|up|down|apply|edit
 nyabox qbit password|url|logs
 nyabox update | self-update | test-hw | install | compose <args>
 ```

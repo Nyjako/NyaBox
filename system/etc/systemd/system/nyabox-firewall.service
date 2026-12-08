@@ -7,6 +7,10 @@ Before=nyabox.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# Occasionally races the NIC getting its address this early in boot; retry rather than
+# leave the box with no firewall until someone notices and runs `nyabox firewall apply`.
+Restart=on-failure
+RestartSec=3s
 ExecStart=/usr/local/bin/nyabox firewall apply
 ExecStop=/usr/local/bin/nyabox firewall off
 

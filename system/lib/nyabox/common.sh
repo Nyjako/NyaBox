@@ -11,6 +11,7 @@
 : "${RUN_DIR:=/run/nyabox}"
 : "${UNIT_DIR:=/etc/systemd/system}"
 : "${UDEV_DIR:=/etc/udev/rules.d}"
+: "${WG_DIR:=/etc/wireguard}"
 : "${MS_NO_SYSTEMD:=0}"   # 1 = don't call systemctl/udevadm (tests, chroot)
 
 MEDIA_UID=1000
@@ -85,6 +86,7 @@ load_conf() {
     source "$MS_SHARE/nyabox.conf.default"
     # shellcheck disable=SC1090
     [[ -f $CONF ]] && source "$CONF"
+    return 0   # own exit status must not depend on whether $CONF exists yet (callers run under set -e)
 }
 
 # conf_set KEY VALUE  - replace or append KEY="VALUE" in nyabox.conf
