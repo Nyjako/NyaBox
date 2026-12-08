@@ -32,6 +32,12 @@ SESSION_SECRET=$(randpw 48)
 EOS
         )
     fi
+    # Owned by $MEDIA_UID (not root) and kept at 600: the `web` container runs as that uid (see
+    # compose.yaml) and writes this file directly when the dashboard changes a credential, same
+    # as the CLI does as root. Re-chowned every run (not just on first create) so an existing
+    # root:root .env from before this fix gets picked up on the next `nyabox up`/apply too.
+    chown "$MEDIA_UID:$MEDIA_GID" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
     # shellcheck disable=SC1091
     source "$ENV_FILE"
 
@@ -136,6 +142,35 @@ EOP
     env_set QBIT_PASSWORD "$pass"
     ensure_runtime >/dev/null
     compose up -d --force-recreate qbittorrent web worker
+}
+
+# jellyfin_set_password PASS  - change Jellyfin's own admin password (username stays
+# JELLYFIN_USERNAME) via its REST API + keep /etc/nyabox/.env in sync. Used by `nyabox creds set`.
+jellyfin_set_password() {
+    local pass=$1
+    load_env
+    JF_URL="http://localhost:${JELLYFIN_PORT}" JF_USER="$JELLYFIN_USERNAME" \
+        JF_CUR="$JELLYFIN_PASSWORD" JF_NEW="$pass" python3 <<'EOP' || die "Jellyfin password change failed"
+import json, os, urllib.error, urllib.request
+
+url = os.environ["JF_URL"]
+auth = 'MediaBrowser Client="NyaBox", Device="nyabox", DeviceId="nyabox-cli", Version="1.0.0"'
+
+
+def post(path, body, headers):
+    req = urllib.request.Request(url + path, data=json.dumps(body).encode(), method="POST",
+                                  headers={"Content-Type": "application/json", **headers})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return r.read()
+
+
+token = json.loads(post("/Users/AuthenticateByName",
+                         {"Username": os.environ["JF_USER"], "Pw": os.environ["JF_CUR"]},
+                         {"X-Emby-Authorization": auth}))["AccessToken"]
+post("/Users/Password", {"CurrentPw": os.environ["JF_CUR"], "NewPw": os.environ["JF_NEW"]},
+     {"Authorization": f'MediaBrowser Token="{token}"'})
+EOP
+    env_set JELLYFIN_PASSWORD "$pass"
 }
 
 seed_jellyfin() {
