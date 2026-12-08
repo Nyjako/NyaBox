@@ -32,10 +32,12 @@ done
 # \e{color} sets colors, \4 is the machine's IPv4 address.
 install -d "$ROOT/etc/issue.d"
 {
-    colors=(lightmagenta lightmagenta lightmagenta lightmagenta magenta magenta lightblue lightblue lightcyan)
+    # The console only understands agetty's 16 named colors (see issue(5)), not the 256-color
+    # gradient `nya banner`/the dashboard use over SSH - this is the closest approximation.
+    colors=(lightmagenta lightmagenta magenta magenta magenta blue blue lightblue lightblue)
     i=0
     while IFS= read -r line; do
-        printf '\\e{%s}%s\n' "${colors[i]:-lightcyan}" "${line//\\/\\\\}"
+        printf '\\e{%s}%s\n' "${colors[i]:-lightblue}" "${line//\\/\\\\}"
         i=$((i + 1))
     done < "$S/share/nyabox/banner.txt"
     printf '\\e{reset}\n'
