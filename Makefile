@@ -1,0 +1,41 @@
+# Common tasks. Run `make help`.
+SHELL := /bin/bash
+.PHONY: help iso dev-iso vm vm-disk vm-ssh vm-reset sync test lint dashboard
+
+help:            ## this list
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-10s %s\n", $$1, $$2}'
+
+iso:             ## build the ISO (Docker) -> out/
+	./build.sh
+
+dev-iso:         ## build the ISO with your SSH key for root (needed for `make sync` / `make vm-ssh`)
+	./build.sh --dev-key
+
+vm:              ## boot the newest ISO in QEMU (live mode, empty 40 GB virtual disk attached)
+	scripts/vm.sh live
+
+vm-disk:         ## boot the VM's disk (after `mediaserver install` inside the VM)
+	scripts/vm.sh disk
+
+vm-ssh:          ## ssh into the live VM as root
+	scripts/vm.sh ssh
+
+vm-reset:        ## throw away the VM disk and start fresh
+	scripts/vm.sh reset
+
+sync:            ## push this working copy into the running live VM and apply it (no rebuild)
+	scripts/vm-sync.sh
+
+test:            ## python tests (needs ffmpeg) + shellcheck
+	python3 -m pytest -q tests
+	$(MAKE) lint
+
+lint:            ## shellcheck all shell scripts
+	shellcheck -x build.sh deploy.sh scripts/*.sh system/bin/* system/lib/mediaserver/*.sh \
+	    system/lib/mediaserver/commands/*.sh system/lib/mediaserver/usb-automount tests/*.sh
+
+dashboard:       ## run the dashboard locally against fake qBittorrent/Jellyfin (http://localhost:8000, password: dev)
+	@trap 'kill 0' EXIT; \
+	uvicorn tests.mock_services:qbit --port 18080 & uvicorn tests.mock_services:jf --port 18096 & \
+	cd system/opt/mediaserver/mediactl && MEDIACTL_DATA=/tmp/mediactl-dev ADMIN_PASSWORD=dev QBIT_PASSWORD=qbitpw \
+	  QBIT_URL=http://127.0.0.1:18080 JELLYFIN_URL=http://127.0.0.1:18096 uvicorn mediactl.web:app --reload --port 8000
