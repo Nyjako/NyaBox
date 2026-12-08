@@ -272,6 +272,7 @@ def overview():
         "queue": counts, "running": running, "saved": saved, "torrents": tstats,
         "scan": db.get_state("scan", {}), "last_scan": db.get_state("last_scan", 0),
         "encoding_paused": db.get_state("encoding_paused", False),
+        "smart": db.get_state("smart", []),
         "live": os.path.isdir("/run/archiso") or os.environ.get("LIVE") == "1",
         "ports": {"jellyfin": os.environ.get("JELLYFIN_PORT", "8096"),
                   "qbittorrent": os.environ.get("QBIT_WEBUI_PORT", "8080")},

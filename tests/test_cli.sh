@@ -74,6 +74,66 @@ before=$(stat -c %Y "$UNIT_DIR/mnt-nas.mount"); sleep 1; "$MS" storage apply >/d
 check "unchanged units not rewritten" test "$(stat -c %Y "$UNIT_DIR/mnt-nas.mount")" = "$before"
 check "storage remove" bash -c "'$MS' storage remove hostmedia >/dev/null 2>&1 && [[ ! -e '$UNIT_DIR/mnt-hostmedia.mount' && ! -e '$S/hostmedia.conf' ]]"
 
+echo "== disks (SMART)"
+# Real lsblk/smartctl need actual hardware (and usually root) - fake them so the parsing and
+# sqlite write can be checked deterministically.
+FAKEBIN=$T/fakebin; mkdir -p "$FAKEBIN"
+cat > "$FAKEBIN/lsblk" <<'EOF'
+#!/usr/bin/env bash
+echo '{"blockdevices": [{"name":"sda","type":"disk"},{"name":"sda1","type":"part"},
+                        {"name":"nvme0n1","type":"disk"},{"name":"vbad","type":"disk"}]}'
+EOF
+cat > "$FAKEBIN/smartctl" <<'EOF'
+#!/usr/bin/env bash
+dev=${*: -1}
+case $dev in
+  /dev/sda) cat <<'JSON'
+{"device":{"type":"ata"},"model_name":"Fake HDD","serial_number":"ATA123",
+ "smart_status":{"passed":true},"temperature":{"current":35},"power_on_time":{"hours":1234},
+ "ata_smart_attributes":{"table":[{"id":5,"raw":{"value":0}},{"id":197,"raw":{"value":2}}]}}
+JSON
+    ;;
+  /dev/nvme0n1) cat <<'JSON'
+{"device":{"type":"nvme"},"model_name":"Fake NVMe","serial_number":"NVME456",
+ "smart_status":{"passed":true},
+ "nvme_smart_health_information_log":{"percentage_used":5,"media_errors":0,"temperature":40,"power_on_hours":500}}
+JSON
+    ;;
+  /dev/vbad) echo '{"smartctl":{"messages":[{"string":"Unable to detect device type","severity":"error"}]}}'; exit 1 ;;
+esac
+EOF
+chmod +x "$FAKEBIN/lsblk" "$FAKEBIN/smartctl"
+mkdir -p "$DATA_DIR/mediactl"
+python3 -c "import sqlite3; c=sqlite3.connect('$DATA_DIR/mediactl/mediactl.db'); c.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'); c.commit()"
+out=$(PATH="$FAKEBIN:$PATH" "$MS" disks 2>&1)
+check "disks prints ATA health" grep -q "FAKE HDD" <<<"${out^^}"
+check "disks prints NVMe health" grep -q "FAKE NVME" <<<"${out^^}"
+check "disks flags unsupported device" grep -q "n/a" <<<"$out"
+smart=$(python3 -c "
+import json, sqlite3
+c = sqlite3.connect('$DATA_DIR/mediactl/mediactl.db')
+print(c.execute(\"SELECT value FROM settings WHERE key='_state:smart'\").fetchone()[0])
+")
+check "db: ata passed + attrs"  python3 -c "
+import json, sys
+rows = {d['device']: d for d in json.loads('''$smart''')}
+a = rows['/dev/sda']
+assert a['passed'] is True and a['reallocated_sectors'] == 0 and a['pending_sectors'] == 2, a
+"
+check "db: nvme percentage_used + media_errors" python3 -c "
+import json
+rows = {d['device']: d for d in json.loads('''$smart''')}
+n = rows['/dev/nvme0n1']
+assert n['percentage_used'] == 5 and n['media_errors'] == 0 and n['temperature_c'] == 40, n
+"
+check "db: unsupported device marked + error kept" python3 -c "
+import json
+rows = {d['device']: d for d in json.loads('''$smart''')}
+v = rows['/dev/vbad']
+assert v['supported'] is False and 'Unable to detect' in v['error'], v
+"
+check "partitions skipped (sda1 not probed)" bash -c "! grep -q sda1 <<<'$smart'"
+
 echo "== firewall"
 "$MS" firewall show > "$T/fw.nft" 2>/dev/null
 check "rules render" grep -q "chain forward_guard" "$T/fw.nft"

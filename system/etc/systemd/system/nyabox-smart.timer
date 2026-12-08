@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh disk SMART health periodically
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=multi-user.target

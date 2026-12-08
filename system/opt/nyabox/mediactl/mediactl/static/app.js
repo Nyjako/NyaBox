@@ -161,8 +161,32 @@ views.overview = () => every(3000, async () => {
     <tr><th>Mount</th><th class="hide-sm">Device</th><th style="width:35%">Used</th><th class="num">Free</th><th class="num hide-sm">Size</th></tr>
     ${s.disks.map((k) => `<tr><td>${esc(k.path)}</td><td class="muted hide-sm small">${esc(k.device)} (${esc(k.fs)})</td>
       <td>${pctBar(k.pct)}</td><td class="num">${bytes(k.free)}</td><td class="num hide-sm">${bytes(k.total)}</td></tr>`).join("")}
-  </table></div></div>`;
+  </table></div></div>
+  ${d.smart.length ? `<div class="card"><h3>Disk health <span class="muted small">(SMART)</span></h3><div class="table-wrap"><table>
+    <tr><th>Device</th><th class="hide-sm">Model</th><th>Health</th><th class="num">Temp</th><th class="num hide-sm">Power-on</th></tr>
+    ${d.smart.map(smartRow).join("")}
+  </table></div></div>` : ""}`;
 });
+
+function smartRow(k) {
+  let cls = "muted", label = "n/a";
+  if (k.supported) {
+    if (k.passed === true) { cls = "ok"; label = "OK"; }
+    else if (k.passed === false) { cls = "bad"; label = "FAILING"; }
+    else { cls = "warn"; label = "unknown"; }
+  }
+  const warn = [];
+  if (k.reallocated_sectors) warn.push(`${k.reallocated_sectors} reallocated sectors`);
+  if (k.pending_sectors) warn.push(`${k.pending_sectors} pending sectors`);
+  if (k.offline_uncorrectable) warn.push(`${k.offline_uncorrectable} uncorrectable`);
+  if (k.percentage_used != null && k.percentage_used >= 90) warn.push(`${k.percentage_used}% worn`);
+  if (k.media_errors) warn.push(`${k.media_errors} media errors`);
+  if (warn.length) cls = "bad";
+  return `<tr><td>${esc(k.device)}</td><td class="muted hide-sm small">${esc(k.model || "?")}</td>
+    <td><span class="dot ${cls}"></span>${esc(label)}${warn.length ? ` <span class="err small">${esc(warn.join(", "))}</span>` : ""}</td>
+    <td class="num">${k.temperature_c != null ? k.temperature_c.toFixed(0) + "°C" : "-"}</td>
+    <td class="num hide-sm">${k.power_on_hours != null ? Math.round(k.power_on_hours / 24) + "d" : "-"}</td></tr>`;
+}
 
 // ---------------------------------------------------------------- library
 let libState = { filter: "candidates", search: "" };

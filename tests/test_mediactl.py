@@ -326,6 +326,21 @@ def test_jellyfin_auto_setup_skips_if_already_done(web_client):
     real_init_jellyfin()  # must not raise
 
 
+def test_overview_includes_smart_state(web_client):
+    client, web, *_ = web_client
+    web.db.set_state("smart", [{"device": "/dev/sda", "passed": True, "model": "Fake HDD"}])
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.get("/api/overview")
+    assert r.status_code == 200
+    assert r.json()["smart"] == [{"device": "/dev/sda", "passed": True, "model": "Fake HDD"}]
+
+
+def test_overview_smart_defaults_to_empty(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.get("/api/overview").json()["smart"] == []
+
+
 def test_storage_add_list_remove(web_client):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})

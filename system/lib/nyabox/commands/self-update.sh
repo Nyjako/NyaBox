@@ -17,7 +17,8 @@ main() {
     git log --oneline "$before..HEAD" | sed 's/^/  /'
     "$SRC_DIR/deploy.sh" /
     systemctl daemon-reload
-    systemctl enable nyabox.service nyabox-firewall.service nyabox-storage-watch.path >/dev/null 2>&1 || true
+    systemctl enable nyabox.service nyabox-firewall.service nyabox-storage-watch.path nyabox-smart.timer \
+        >/dev/null 2>&1 || true
     udevadm control --reload 2>/dev/null || true
     # re-exec the freshly deployed CLI for the rest
     exec /usr/local/bin/nyabox apply

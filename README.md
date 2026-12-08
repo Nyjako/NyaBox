@@ -170,6 +170,17 @@ TYPE="smb"  SERVER="192.168.1.110"  SHARE="Konrad"  SMB_VERSION="3.0"  LIBRARY="
 
 USB drives you plug in get mounted at `/mnt/usb/<label>` automatically. NTFS and exFAT are writable by the media server. A disk you want permanently is better added with `storage add disk`: it gets a fixed name and doesn't block boot when unplugged.
 
+### Disk health: `nyabox disks`
+
+```bash
+sudo nyabox disks   # SMART health of every physical disk, also written to the dashboard
+```
+
+Runs on its own every 30 minutes (`nyabox-smart.timer`) and shows up as a "Disk health" card on
+the dashboard's Overview page - model, pass/fail, temperature, power-on time, and early-warning
+attributes (reallocated/pending sectors, SSD wear, media errors) even when the drive still
+reports an overall PASS.
+
 ### Remote access without a static IP: `nyabox vpn`
 
 If your home connection has no static IP / port forwarding, a small relay VPS (e.g. Oracle Cloud's free tier) with a public IP solves it: NyaBox dials *out* to the relay over WireGuard (no inbound port needed at home), and your phone/laptop also connects to the relay, which forwards between the two. NyaBox is just one peer here - it never runs a WireGuard server itself.
@@ -246,6 +257,7 @@ sudo nyabox update          # newer container images (Jellyfin is pinned in /etc
 nyabox up | down | restart | status | logs [svc] | apply
 nyabox creds show|set
 nyabox storage add|list|edit|remove|apply
+nyabox disks
 nyabox firewall status|apply|off|open|close|show
 nyabox vpn setup|status|up|down|apply|edit
 nyabox qbit password|url|logs

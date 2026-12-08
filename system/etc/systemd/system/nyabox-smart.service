@@ -1,0 +1,6 @@
+[Unit]
+Description=Refresh disk SMART health
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nyabox disks
