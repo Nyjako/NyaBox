@@ -1,0 +1,2 @@
+# Auto-mount USB drives at /mnt/usb/<label> (switch off: USB_AUTOMOUNT="no" in /etc/mediaserver/mediaserver.conf)
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/local/lib/mediaserver/usb-automount %k"
