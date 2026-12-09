@@ -264,6 +264,25 @@ echo "== share (SMB file export, requested from the dashboard)"
 check "share.conf created by ensure_conf" test -f "$ETC_DIR/share.conf"
 check "share status works before anything is selected" "$MS" share status
 check "disabled by default" grep -qx 'ENABLED="no"' "$ETC_DIR/share.conf"
+
+# Regression: commands/share.sh only sourced share.sh, not stack.sh too - share_sync_password's
+# own MS_TEST guard meant every other check here never actually called load_env, so this shipped
+# and broke on a real (non-MS_TEST) run with "load_env: command not found".
+FAKEBIN_SHARE=$T/fakebin-share; mkdir -p "$FAKEBIN_SHARE"
+printf '#!/usr/bin/env bash\ncat >/dev/null\n' > "$FAKEBIN_SHARE/smbpasswd"
+chmod +x "$FAKEBIN_SHARE/smbpasswd"
+printf 'ADMIN_PASSWORD=testpw\n' > "$ETC_DIR/.env"
+# Sources the real commands/share.sh (not the pieces by hand) so this actually fails if its own
+# source lines stop wiring up something share_sync_password needs - then calls the function
+# directly, skipping main()/need_root, since MS_TEST has to be genuinely unset for this to mean
+# anything (share_sync_password's own guard would hide the bug).
+out=$(MS_TEST='' LC_ALL=C PATH="$FAKEBIN_SHARE:$PATH" bash -c '
+source "$MS_LIB/common.sh"; source "$MS_LIB/commands/share.sh"; share_sync_password
+' 2>&1)
+# shellcheck disable=SC2016  # single-quoted on purpose: $1 is the nested bash -c's own arg
+check "commands/share.sh wires up what share_sync_password needs (load_env)" \
+    bash -c '! grep -qi "command not found" <<<"$1"' _ "$out"
+
 export SMB_CONF=$T/smb.conf
 SRC1=$T/share-src1; SRC2=$T/share-src2; mkdir -p "$SRC1" "$SRC2"
 cat > "$ETC_DIR/share.conf" <<EOF
