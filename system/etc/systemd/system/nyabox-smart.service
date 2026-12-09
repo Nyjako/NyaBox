@@ -1,5 +1,9 @@
 [Unit]
 Description=Refresh disk SMART health
+# Writes into the dashboard's sqlite db, which nyabox.service creates (and can take minutes to
+# reach on first boot - it pulls container images). Without this, a timer tick landing before
+# that finishes fails outright instead of waiting.
+After=nyabox.service
 
 [Service]
 Type=oneshot

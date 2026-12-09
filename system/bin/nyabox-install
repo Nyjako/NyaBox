@@ -74,8 +74,8 @@ default_disk=$(lsblk -dpno NAME,TRAN | awk '$2!="usb"{print $1}' | grep -E 'nvme
 [[ -n $DISK ]] || DISK=$(ask "Install to disk" "$default_disk")
 [[ -b $DISK ]] || die "$DISK is not a block device"
 [[ -n $live_disk && $DISK == "/dev/$live_disk" ]] && die "that is the USB stick you booted from"
-[[ -n $HOSTNAME_NEW ]] || HOSTNAME_NEW=$( interactive && ask "Hostname" nyabox || echo nyabox)
-[[ -n $USERNAME ]] || USERNAME=$( interactive && ask "Your login user" media || echo media)
+[[ -n $HOSTNAME_NEW ]] || HOSTNAME_NEW=$( interactive && ask "Hostname" NyaBox || echo NyaBox)
+[[ -n $USERNAME ]] || USERNAME=$( interactive && ask "Your login user" nyabox || echo nyabox)
 [[ -n $TIMEZONE ]] || TIMEZONE=$( interactive && ask "Timezone" Europe/Warsaw || echo Europe/Warsaw)
 [[ -n $KEYMAP ]] || KEYMAP=$( interactive && ask "Console keymap" pl || echo pl)
 [[ -n $LOCALE ]] || LOCALE=$( interactive && ask "Locale" en_US.UTF-8 || echo en_US.UTF-8)
@@ -129,7 +129,8 @@ EOF
 lsblk "$DISK"
 if interactive; then
     read -rp "Type YES to erase $DISK and install: " confirm </dev/tty
-    [[ $confirm == YES ]] || die "aborted"
+    confirm=${confirm//[$' \t\r\n']/}
+    [[ ${confirm^^} == YES ]] || die "aborted (typed '$confirm', need YES)"
 fi
 
 # ======================================================================== install
