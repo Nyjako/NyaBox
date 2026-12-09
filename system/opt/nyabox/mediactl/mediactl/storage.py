@@ -27,6 +27,10 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,30}$")
 # Anything except these four can't break out of the double-quoted value storage_load() sources.
 UNSAFE_CHARS = re.compile(r'["$`\\\n\r]')
 SMB_VERSIONS = ("3.0", "2.1", "2.0", "1.0")
+# SMB_VERSIONS is the kernel cifs.ko `vers=` value (dotted - what storage.sh writes into the
+# mount unit); smbclient's own `-m`/"client max protocol" takes its own dialect keywords, not
+# that format - smbclient rejected "SMB2.1" outright, failing the preflight test for every share.
+_SMBCLIENT_PROTOCOL = {"3.0": "SMB3", "2.1": "SMB2_10", "2.0": "SMB2_02", "1.0": "NT1"}
 
 
 class StorageError(Exception):
@@ -72,7 +76,8 @@ def _test_smb(server: str, share: str, username: str, password: str, smb_version
             f.write(f"username={username or 'guest'}\npassword={password}\n")
         try:
             r = subprocess.run(
-                ["smbclient", f"//{server}/{share}", "-A", authfile, "-m", f"SMB{smb_version}", "-c", "quit"],
+                ["smbclient", f"//{server}/{share}", "-A", authfile, "-m",
+                 _SMBCLIENT_PROTOCOL.get(smb_version, "SMB3"), "-c", "quit"],
                 capture_output=True, text=True, timeout=10)
         except subprocess.TimeoutExpired as e:
             raise StorageError(f"{server} didn't respond in time") from e

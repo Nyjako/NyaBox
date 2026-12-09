@@ -588,3 +588,29 @@ def test_power_update_sets_running_state_immediately(web_client):
     r = client.post("/api/power", json={"action": "update"})
     assert r.status_code == 200
     assert client.get("/api/update").json()["running"] is True
+
+
+def test_smb_protocol_mapped_to_smbclient_dialect(monkeypatch):
+    # smbclient rejects the kernel cifs.ko `vers=` format (e.g. "SMB2.1") that SMB_VERSIONS and
+    # storage.sh's mount option use - it needs its own dialect keywords. Caught a real bug where
+    # every dashboard-added SMB share failed its preflight test regardless of the NAS itself.
+    # Force a fresh import: a web_client-using test earlier in the run may have permanently
+    # replaced storage._test_smb with a no-op (a plain attribute assignment, not monkeypatch.setattr,
+    # so it's never reverted) on the module object sys.modules would otherwise hand back.
+    for m in [m for m in sys.modules if m.startswith("mediactl")]:
+        del sys.modules[m]
+    from mediactl import storage
+    monkeypatch.setattr(storage.shutil, "which", lambda name: "/usr/bin/smbclient")
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+    monkeypatch.setattr(storage.subprocess, "run", fake_run)
+
+    for vers in storage.SMB_VERSIONS:
+        storage._test_smb("192.168.1.110", "Videos", "", "", vers)
+        argv = captured["argv"]
+        proto = argv[argv.index("-m") + 1]
+        assert proto == storage._SMBCLIENT_PROTOCOL[vers]
+        assert "." not in proto  # the old bug: f"SMB{vers}" produced e.g. "SMB2.1", which smbclient rejects
