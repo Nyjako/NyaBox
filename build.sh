@@ -84,9 +84,11 @@ fi
 # 4. Enable units (links created here so the repo has no symlinks that zip/Windows could break).
 sysd="$AIR/etc/systemd/system"
 mkdir -p "$sysd/multi-user.target.wants" "$sysd/local-fs.target.wants"
-for u in nyabox.service nyabox-firewall.service nyabox-storage-watch.path nyabox-power-watch.path \
-         nyabox-share-watch.path nyabox-smart.timer; do
-    ln -sf "/etc/systemd/system/$u" "$sysd/multi-user.target.wants/$u"
+# Globs for our own *.path/*.timer units instead of naming each one, so a new one doesn't need
+# remembering here too.
+for u in "$sysd/nyabox.service" "$sysd/nyabox-firewall.service" "$sysd"/nyabox-*.path "$sysd"/nyabox-*.timer; do
+    [[ -e $u ]] || continue
+    ln -sf "/etc/systemd/system/$(basename "$u")" "$sysd/multi-user.target.wants/$(basename "$u")"
 done
 for u in docker.service sshd.service; do
     ln -sf "/usr/lib/systemd/system/$u" "$sysd/multi-user.target.wants/$u"

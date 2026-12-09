@@ -23,8 +23,16 @@ main() {
     "$SRC_DIR/deploy.sh" /
     "$0" packages sync   # installs anything newly required (e.g. samba) - never removes/upgrades
     systemctl daemon-reload
-    systemctl enable nyabox.service nyabox-firewall.service nyabox-storage-watch.path \
-        nyabox-power-watch.path nyabox-share-watch.path nyabox-smart.timer >/dev/null 2>&1 || true
+    # Glob for *.path/*.timer units rather than naming each one: this function's own body was
+    # loaded into memory before the git pull above, so a unit *name* a just-pulled commit adds
+    # to a hardcoded list here wouldn't exist in this running copy yet (bit us once - a new
+    # unit's .path watcher silently never got enabled). The glob itself is evaluated against the
+    # filesystem right now though, after deploy.sh already wrote any new unit file to $UNIT_DIR,
+    # so it's never stale - every such unit just needs WantedBy=multi-user.target, same as these.
+    # shellcheck disable=SC2046
+    systemctl enable nyabox.service nyabox-firewall.service \
+        $(cd "$UNIT_DIR" 2>/dev/null && shopt -s nullglob && echo nyabox-*.path nyabox-*.timer) \
+        >/dev/null 2>&1 || true
     udevadm control --reload 2>/dev/null || true
     # re-exec the freshly deployed CLI for the rest
     exec /usr/local/bin/nyabox apply

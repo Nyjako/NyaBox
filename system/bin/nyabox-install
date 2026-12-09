@@ -206,9 +206,11 @@ EOF
 sed -e 's/initramfs-linux.img/initramfs-linux-fallback.img/' -e 's/ quiet$//' -e 's/^title .*/title   NyaBox (fallback)/' \
     /boot/loader/entries/nyabox.conf > /boot/loader/entries/nyabox-fallback.conf
 
+# Glob for our own *.path/*.timer units instead of naming each one, so a new one doesn't need
+# remembering here too (deploy.sh already copied them all in by this point).
 systemctl enable systemd-networkd systemd-resolved systemd-timesyncd sshd docker fstrim.timer \
-    systemd-boot-update.service nyabox-firewall.service nyabox.service nyabox-storage-watch.path \
-    nyabox-power-watch.path nyabox-share-watch.path nyabox-smart.timer
+    systemd-boot-update.service nyabox-firewall.service nyabox.service \
+    $(cd /etc/systemd/system && shopt -s nullglob && echo nyabox-*.path nyabox-*.timer)
 # storage units (generated from /etc/nyabox/storage, enabled, mounted on first boot)
 nyabox storage apply --no-start
 CHROOT
