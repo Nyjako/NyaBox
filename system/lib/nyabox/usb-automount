@@ -2,30 +2,42 @@
 # Called by udev (70-nyabox-usb-automount.rules) when a USB partition with a filesystem appears.
 # Mounts it at /mnt/usb/<label> through systemd (udev itself must not mount).
 # Turn off with USB_AUTOMOUNT="no" in /etc/nyabox/nyabox.conf.
+#
+# Logs why on every exit (journalctl -t nyabox) - udev gives no other feedback when this quietly
+# declines to act, which otherwise looks identical to "it's broken" from the outside.
 set -u
 MS_LIB=${MS_LIB:-/usr/local/lib/nyabox}
 # shellcheck source=common.sh
 source "$MS_LIB/common.sh"
 load_conf
-[[ ${USB_AUTOMOUNT:-yes} == yes ]] || exit 0
 
-dev=/dev/${1:?device}
-fstype=$(blkid -s TYPE -o value "$dev" 2>/dev/null) || exit 0
+kname=${1:?device}
+dev=/dev/$kname
+log() { logger -t nyabox "usb-automount $kname: $1"; }
+
+[[ ${USB_AUTOMOUNT:-yes} == yes ]] || { log "skipped, USB_AUTOMOUNT=no"; exit 0; }
+
+fstype=$(blkid -s TYPE -o value "$dev" 2>/dev/null) || { log "skipped, blkid couldn't read $dev"; exit 0; }
 uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null || true)
 label=$(blkid -s LABEL -o value "$dev" 2>/dev/null || true)
 
-case $fstype in ""|swap|iso9660|crypto_LUKS|LVM2_member|linux_raid_member) exit 0 ;; esac
-[[ $label =~ ^(NYABOX_|ARCHISO_|ARCH_) ]] && exit 0             # the live USB stick itself
-findmnt -rno SOURCE | grep -qx "$dev" && exit 0                   # already mounted
-[[ -n $uuid ]] && grep -qs "UUID=\"$uuid\"" "$ETC_DIR"/storage/*.conf && exit 0   # managed by `storage add disk`
+case $fstype in
+    "") log "skipped, no filesystem detected"; exit 0 ;;
+    swap|iso9660|crypto_LUKS|LVM2_member|linux_raid_member) log "skipped, $fstype isn't mountable media"; exit 0 ;;
+esac
+if [[ $label =~ ^(NYABOX_|ARCHISO_|ARCH_) ]]; then log "skipped, looks like the live USB stick itself ($label)"; exit 0; fi
+if findmnt -rno SOURCE | grep -qx "$dev"; then log "skipped, already mounted"; exit 0; fi
+if [[ -n $uuid ]] && grep -qs "UUID=\"$uuid\"" "$ETC_DIR"/storage/*.conf; then log "skipped, managed by nyabox storage add disk"; exit 0; fi
 
 name=$(echo "${label:-${uuid:0:8}}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '_' | sed 's/_*$//' | cut -c1-30)
-[[ -n $name ]] || name=${1}
+[[ -n $name ]] || name=$kname
 opts=noatime
 case $fstype in ntfs|ntfs3) fstype=ntfs3; opts+=",uid=$MEDIA_UID,gid=$MEDIA_GID,umask=0002" ;;
                 exfat|vfat) opts+=",uid=$MEDIA_UID,gid=$MEDIA_GID,umask=0002" ;; esac
 
-systemd-mount --no-block --collect -t "$fstype" -o "$opts" "$dev" "/mnt/usb/$name"
-logger -t nyabox "USB drive $dev ($fstype, ${label:-no label}) -> /mnt/usb/$name"
-[[ ${USB_AUTOMOUNT_LIBRARY:-no} == yes ]] && dashboard_add_library "/mnt/usb/$name"
-exit 0
+if systemd-mount --no-block --collect -t "$fstype" -o "$opts" "$dev" "/mnt/usb/$name"; then
+    log "mounted ($fstype, ${label:-no label}) -> /mnt/usb/$name"
+    [[ ${USB_AUTOMOUNT_LIBRARY:-no} == yes ]] && dashboard_add_library "/mnt/usb/$name"
+else
+    log "systemd-mount failed ($fstype -> /mnt/usb/$name) - see: journalctl -u mnt-usb-$name.mount"
+fi

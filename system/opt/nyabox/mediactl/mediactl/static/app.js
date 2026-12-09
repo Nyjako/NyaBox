@@ -680,6 +680,7 @@ async function storageSettings() {
   $("#stb").outerHTML = `<div class="form" id="stb">
     ${rows}
     <h3 class="full">Add an SMB/CIFS network drive</h3>
+    <div class="full help">For a NAS share over the network, not a USB drive plugged into this machine - those mount themselves automatically under /mnt/usb/&lt;name&gt; (see <code>nyabox storage list</code> on the server).</div>
     <div><label>Name (mounted at /mnt/&lt;name&gt;)</label><input name="st_name" pattern="[a-z0-9][a-z0-9_]{0,30}" placeholder="nas" required></div>
     <div><label>Server address</label><input name="st_server" placeholder="192.168.1.110" required></div>
     <div><label>Share name</label><input name="st_share" placeholder="Videos" required></div>
@@ -706,8 +707,9 @@ async function storageSettings() {
       username: v("st_user"), password: v("st_pass"), smb_version: v("st_vers"),
       library: box.querySelector("[name=st_lib]").checked,
     };
-    await act(() => api("/api/storage", { method: "POST", body }), "Added - mounting now");
-    storageSettings();
+    // Only re-render (which rebuilds this form, clearing it) on success - on failure the toast
+    // alone is easy to miss, and the user needs the fields as typed to see/fix what was wrong.
+    if (await act(() => api("/api/storage", { method: "POST", body }), "Added - mounting now")) storageSettings();
   };
 }
 
