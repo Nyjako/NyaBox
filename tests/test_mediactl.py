@@ -735,3 +735,23 @@ def test_share_rejects_duplicate_folder_names(web_client, tmp_path, monkeypatch)
                                         "paths": [str(tmp_path / "a" / "anime"), str(tmp_path / "b" / "anime")]})
     assert r.status_code == 400
     assert "collide" in r.json()["detail"]
+
+
+def test_worker_heartbeat_keeps_blocked_reason_and_refreshes(env):
+    # A full scan or encode can run far longer than the dashboard's "worker looks dead" window
+    # (120s, see web.py's overview()) - the heartbeat has to keep refreshing on its own schedule,
+    # independent of whatever the main loop is busy doing, or a perfectly healthy worker shows as
+    # down in the dashboard for the whole scan/encode (this is exactly what happened in prod).
+    import threading
+    import time
+    from mediactl import db, worker
+    db.set_state("worker", {"heartbeat": 0, "blocked": "paused from dashboard"})
+
+    worker._stop = False
+    threading.Thread(target=worker._heartbeat_loop, daemon=True).start()
+    time.sleep(0.2)  # the loop writes immediately on each pass, before its own 15s sleep
+    worker._stop = True
+
+    state = db.get_state("worker", {})
+    assert state["heartbeat"] > 0
+    assert state["blocked"] == "paused from dashboard"

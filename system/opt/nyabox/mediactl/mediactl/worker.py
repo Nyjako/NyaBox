@@ -5,6 +5,7 @@ import datetime as dt
 import logging
 import signal
 import sys
+import threading
 import time
 
 from . import db, logsetup
@@ -44,9 +45,24 @@ def blocked_reason(settings: dict) -> str | None:
     return None
 
 
+# The dashboard's Overview considers the worker "down" once its heartbeat is a couple of
+# minutes old (see web.py's overview()), but the main loop below only writes one right before
+# dispatching a scan or a job - either of which can run far longer than that (a big library
+# scan, a multi-hour encode), making a perfectly healthy worker look dead for its whole
+# duration. Refresh it on its own schedule instead, independent of whatever the main thread is
+# doing (db's sqlite connection is thread-local - see db.py - so this is safe from a thread).
+def _heartbeat_loop() -> None:
+    while not _stop:
+        cur = db.get_state("worker", {}) or {}
+        cur["heartbeat"] = time.time()
+        db.set_state("worker", cur)
+        time.sleep(15)
+
+
 def main() -> None:
     logsetup.configure()
     signal.signal(signal.SIGTERM, _on_term)
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
 
     # Jobs left "running" by a crash/reboot go back to the queue.
     db.ex("UPDATE jobs SET status='queued', progress=0 WHERE status IN ('running','paused')")
