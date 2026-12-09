@@ -263,11 +263,13 @@ Everything set up on the live USB is carried over: passwords, storage, firewall,
 The server has a git clone at `/opt/nyabox/src`. If your ISO was built from a clone of your GitHub repo, `origin` already points there. Otherwise run `git -C /opt/nyabox/src remote set-url origin https://github.com/<you>/nyabox.git` once.
 
 ```bash
-sudo nyabox self-update     # git pull --ff-only, deploy.sh /, nyabox apply
+sudo nyabox self-update     # git pull --ff-only, deploy.sh /, packages sync, nyabox apply
 sudo nyabox update          # newer container images (Jellyfin is pinned in /etc/nyabox/versions.env)
 ```
 
-`self-update` never touches your config (`/etc/nyabox`) or data (`/srv`). To try changes without pushing, use `SSH_PORT=22 scripts/vm-sync.sh nyabox@nyabox.local` from your PC.
+`self-update` never touches your config (`/etc/nyabox`) or data (`/srv`). It also runs `nyabox packages sync`, which installs anything newly required (e.g. `samba`, once sharing was added) straight from `system/share/nyabox/install-packages.txt` - it only ever installs what's missing, never removes or upgrades anything already there. Run it by hand any time with `nyabox packages check` (just reports) or `sudo nyabox packages sync`.
+
+To try changes without pushing, use `SSH_PORT=22 scripts/vm-sync.sh nyabox@nyabox.local` from your PC.
 
 The dashboard's Settings page also has power off, reboot and update buttons - "update" runs the same `self-update` above and shows whether it succeeded once the stack comes back.
 
@@ -284,6 +286,7 @@ nyabox qbit password|url|logs
 nyabox update | self-update | test-hw | install | compose <args>
 nyabox power poweroff|reboot|update
 nyabox share status|apply
+nyabox packages check|sync
 ```
 
 ## How the encoder protects your files

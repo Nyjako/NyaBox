@@ -21,6 +21,7 @@ main() {
     fi
     git log --oneline "$before..HEAD" | sed 's/^/  /'
     "$SRC_DIR/deploy.sh" /
+    "$0" packages sync   # installs anything newly required (e.g. samba) - never removes/upgrades
     systemctl daemon-reload
     systemctl enable nyabox.service nyabox-firewall.service nyabox-storage-watch.path \
         nyabox-power-watch.path nyabox-share-watch.path nyabox-smart.timer >/dev/null 2>&1 || true

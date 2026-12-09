@@ -238,6 +238,28 @@ s = json.loads('''$state''')
 assert s['running'] is False and s['ok'] is False and 'no git remote' in s['message'], s
 "
 
+echo "== packages (missing ones installed on self-update)"
+FAKEBIN=$T/fakebin-pacman; mkdir -p "$FAKEBIN"
+cat > "$FAKEBIN/pacman" <<'EOF'
+#!/usr/bin/env bash
+# Starts with only "samba" missing; an -S install "installs" it for later -Qi checks, just like
+# the real thing, so a second sync run can be checked as a no-op.
+STATE=$PACMAN_LOG.installed
+case $1 in
+    -Qi) [[ $2 == samba && ! -f $STATE ]] && exit 1; exit 0 ;;
+    -S) echo "install: ${*:2}" >> "$PACMAN_LOG"; touch "$STATE" ;;
+esac
+EOF
+chmod +x "$FAKEBIN/pacman"
+export PACMAN_LOG=$T/pacman.log
+out=$(PATH="$FAKEBIN:$PATH" "$MS" packages check 2>&1)
+check "check reports the one missing package" grep -qx 'warning: missing: samba - run: sudo nyabox packages sync' <<<"$out"
+PATH="$FAKEBIN:$PATH" "$MS" packages sync >/dev/null 2>&1
+check "sync installs exactly the missing package" grep -qx 'install: --needed --noconfirm samba' "$PACMAN_LOG"
+rm -f "$PACMAN_LOG"
+PATH="$FAKEBIN:$PATH" "$MS" packages sync >/dev/null 2>&1
+check "sync is a no-op once nothing is missing" test ! -s "$PACMAN_LOG"
+
 echo "== share (SMB file export, requested from the dashboard)"
 check "share.conf created by ensure_conf" test -f "$ETC_DIR/share.conf"
 check "share status works before anything is selected" "$MS" share status
