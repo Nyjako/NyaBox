@@ -789,7 +789,7 @@ async function shareSettings() {
   const host = location.hostname;
   $("#shb").outerHTML = `<div class="form" id="shb">
     <div class="full"><label><input type="checkbox" name="sh_enabled" ${s.enabled ? "checked" : ""}> Share the folders below over the network (SMB)</label>
-      <div class="help">Connect with this dashboard's login - Windows: <code>\\\\${esc(host)}\\nyabox</code> · macOS/Linux: <code>smb://${esc(host)}/nyabox</code></div></div>
+      <div class="help">Connect as <code>nyabox-share</code> with this dashboard's password (the dashboard itself has no separate username) - Windows: <code>\\\\${esc(host)}\\nyabox</code> · macOS/Linux: <code>smb://${esc(host)}/nyabox</code></div></div>
     <div class="full"><label>Folders to share (one per line)</label><textarea name="sh_paths" placeholder="/srv/media&#10;/mnt/nas_kacper_anime">${esc(s.paths.join("\n"))}</textarea>
       <div class="help">Each one appears as its own subfolder in that one shared location - e.g. /mnt/nas_kacper_anime shows up as "nas_kacper_anime". Must be under /srv or /mnt.</div></div>
     <div class="full"><button class="primary" type="button" id="shsave">Save sharing settings</button></div>
