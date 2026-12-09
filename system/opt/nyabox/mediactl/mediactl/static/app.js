@@ -518,10 +518,11 @@ const FILE_EXT = {
 };
 const fileIcon = (name, isDir) => FILE_ICONS[isDir ? "dir" : FILE_EXT[name.split(".").pop().toLowerCase()]] || FILE_ICONS.file;
 
-let browseState = { path: "/srv" };
+let browseState = { path: "/srv/media" };
 views.browse = async () => {
   main.innerHTML = `
   <div class="card">
+    <div id="broots" class="row small" style="margin-bottom:10px"></div>
     <div class="row">
       <input id="bpath" placeholder="/srv/media" style="flex:1">
       <button id="bgo">Go</button>
@@ -532,6 +533,24 @@ views.browse = async () => {
   folderInput($("#bpath"));
   $("#bgo").onclick = () => load($("#bpath").value || "/srv");
   $("#bpath").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); load($("#bpath").value || "/srv"); } });
+
+  // The drives/shares worth jumping straight to: the two well-known local folders, plus whatever
+  // is actually mounted under /mnt right now (named shares/disks, and USB drives one level deeper).
+  async function loadRoots() {
+    const roots = ["/srv/media", "/srv/downloads"];
+    try {
+      const mnt = await api("/api/browse?path=/mnt");
+      for (const e of mnt.entries.filter((x) => x.dir)) {
+        if (e.name !== "usb") { roots.push(`/mnt/${e.name}`); continue; }
+        try {
+          const usb = await api("/api/browse?path=/mnt/usb");
+          usb.entries.filter((u) => u.dir).forEach((u) => roots.push(`/mnt/usb/${u.name}`));
+        } catch { /* nothing mounted under /mnt/usb right now */ }
+      }
+    } catch { /* /mnt not reachable - skip */ }
+    $("#broots").innerHTML = roots.map((p) => `<button type="button" data-root="${esc(p)}">${esc(p)}</button>`).join("");
+    $$("#broots [data-root]").forEach((b) => (b.onclick = () => load(b.dataset.root)));
+  }
 
   async function load(path) {
     let d;
@@ -549,6 +568,7 @@ views.browse = async () => {
       : `<div class="empty">Empty folder.</div>`;
     $$("#blist [data-dir]").forEach((el) => (el.onclick = () => load(el.dataset.dir)));
   }
+  loadRoots();
   await load(browseState.path);
 };
 
@@ -563,7 +583,8 @@ views.settings = async () => {
     <div><label>Rescan every (hours)</label><input type="number" name="scan_interval_hours" min="1" value="${s.scan_interval_hours}"></div>
     <div><label>Ignore files smaller than (MB)</label><input type="number" name="min_size_mb" min="0" value="${s.min_size_mb}"></div>
     <div><label>Default download folder</label><input name="default_save_root" value="${esc(s.default_save_root)}"></div>
-    <div class="full"><label><input type="checkbox" name="auto_queue" ${s.auto_queue ? "checked" : ""}> Automatically queue new non-HEVC files found by scans</label></div>
+    <div class="full"><label><input type="checkbox" name="auto_queue" ${s.auto_queue ? "checked" : ""}> Automatically queue new files found by scans that are worth encoding</label>
+      <div class="help">Same rule as the Library's "Worth encoding" filter: skips HEVC/AV1, anything under the minimum size, and anything already efficient for its resolution/frame rate (see Encoding below).</div></div>
   </div></div>
   <div class="card"><h2>Network drives</h2><div id="stb" class="muted">Loading…</div></div>
   <div class="card"><h2>Encoding</h2><div class="form">
@@ -729,8 +750,7 @@ async function storageSettings() {
     <div class="full help">For a NAS share over the network, not a USB drive plugged into this machine - those mount themselves automatically under /mnt/usb/&lt;name&gt; (see <code>nyabox storage list</code> on the server).</div>
     <div><label>Name (mounted at /mnt/&lt;name&gt;)</label><input name="st_name" pattern="[a-z0-9][a-z0-9_]{0,30}" placeholder="nas" required></div>
     <div><label>Server address</label><input name="st_server" placeholder="192.168.1.110" required></div>
-    <div><label>Share name</label><input name="st_share" placeholder="Videos" required>
-      <div class="help">Just the share itself (e.g. "Videos"), or add a subfolder with a slash (e.g. "Videos/Anime") to mount only that folder.</div></div>
+    <div><label>Share name</label><input name="st_share" placeholder="Videos" required></div>
     <div><label>Username (empty = guest)</label><input name="st_user" autocomplete="off"></div>
     <div><label>Password</label><input type="password" name="st_pass" autocomplete="new-password"></div>
     <div><label>SMB version</label><select name="st_vers">
