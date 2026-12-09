@@ -146,9 +146,13 @@ share_apply() {
     done
 
     if [[ $ENABLED == yes ]]; then
-        sysd enable --now smb.service
+        if [[ ${MS_TEST:-0} != 1 ]] && ! command -v smbd >/dev/null; then
+            warn "sharing is enabled but samba isn't installed yet - sudo pacman -S samba, then: sudo nyabox share apply"
+        else
+            sysd enable --now smb.service
+        fi
     else
-        sysd disable --now smb.service
+        sysd disable --now smb.service 2>/dev/null || true
     fi
     "$0" firewall apply >/dev/null 2>&1 || true
 
