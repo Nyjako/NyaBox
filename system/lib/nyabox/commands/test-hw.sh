@@ -1,7 +1,18 @@
-# help: check Intel Quick Sync (vainfo + 10 s HEVC 10-bit test encode) and temperatures
+# help: check Intel Quick Sync and temperatures; pass a file to benchmark iGPU vs CPU on a real ~30s clip of it
 main() {
     echo "== CPU"; grep -m1 'model name' /proc/cpuinfo
-    echo "== GPU devices"; ls -l /dev/dri 2>/dev/null || { echo "no /dev/dri - no Intel GPU (normal in a VM)"; return 1; }
+    echo "== GPU devices"
+    if [[ -e /dev/dri/renderD128 ]]; then
+        ls -l /dev/dri
+    else
+        echo "no /dev/dri - no Intel GPU (normal in a VM); CPU-only x265 encoding still works"
+    fi
+    if [[ -n ${1:-} ]]; then
+        echo "== Benchmarking $(basename "$1") - iGPU vs CPU on a real clip, using your current quality/preset settings"
+        compose exec -T worker python3 -m mediactl.bench "$1"
+        return
+    fi
+    [[ -e /dev/dri/renderD128 ]] || return 1
     echo "== VAAPI profiles (look for HEVCMain10 with VAEntrypointEncSlice)"
     vainfo --display drm --device /dev/dri/renderD128 2>/dev/null | grep -E 'Driver version|HEVC|H264|VP9|AV1' || true
     echo "== 10 s synthetic 1080p HEVC 10-bit encode via Quick Sync (inside the worker container)"

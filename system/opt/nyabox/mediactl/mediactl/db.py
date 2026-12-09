@@ -20,6 +20,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # What counts as an encode candidate
     "skip_codecs": ["hevc", "av1"],
     "min_size_mb": 200,
+    "skip_efficient_kbps_1080p": 2500,  # skip files already this efficient (bitrate, normalized to 1080p); 0 = off
     "auto_queue": False,
     # Encoding
     "encoder": "qsv",          # qsv (Intel Quick Sync) | x265 (CPU, slow, best quality per bit)
@@ -44,7 +45,7 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY, root TEXT, size INTEGER, mtime REAL,
     codec TEXT, pix_fmt TEXT, bit_depth INTEGER, width INTEGER, height INTEGER,
-    duration REAL, bitrate INTEGER, audio TEXT, subs TEXT,
+    duration REAL, bitrate INTEGER, fps REAL, audio TEXT, subs TEXT,
     probed_at REAL, error TEXT, note TEXT
 );
 CREATE INDEX IF NOT EXISTS files_codec ON files(codec);
@@ -64,6 +65,18 @@ CREATE TABLE IF NOT EXISTS trash (
 
 _local = threading.local()
 
+# Columns added to `files` after its initial release: CREATE TABLE IF NOT EXISTS above only
+# covers a brand-new DB, so an on-disk DB from an earlier version needs an explicit ALTER TABLE.
+_MIGRATIONS = ["ALTER TABLE files ADD COLUMN fps REAL"]
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    for stmt in _MIGRATIONS:
+        try:
+            c.execute(stmt)
+        except sqlite3.OperationalError:
+            pass  # column already there
+
 
 def conn() -> sqlite3.Connection:
     c = getattr(_local, "conn", None)
@@ -74,6 +87,7 @@ def conn() -> sqlite3.Connection:
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA busy_timeout=30000")
         c.executescript(SCHEMA)
+        _migrate(c)
         _local.conn = c
     return c
 

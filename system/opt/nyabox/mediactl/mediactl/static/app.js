@@ -250,8 +250,10 @@ views.library = async () => {
     <div class="row" style="margin-bottom:10px">
       <button class="primary" id="qsel" disabled>Encode selected</button>
       <button id="qall">Encode all candidates</button>
+      <button id="qbench" disabled title="Select exactly one file">Test iGPU vs CPU</button>
       <span class="spacer"></span><span id="libcount" class="muted small"></span></div>
     <div class="table-wrap" id="libtable"></div>
+    <div id="benchout" class="muted small" style="margin-top:10px"></div>
   </div>`;
   $("#lf").value = libState.filter; $("#ls").value = libState.search;
   $("#lf").onchange = () => { libState.filter = $("#lf").value; load(); };
@@ -267,6 +269,32 @@ views.library = async () => {
     const r = await act(() => api("/api/queue", { method: "POST", body: { paths } }));
     if (r) { toast(`${r.added} files queued`); load(); }
   };
+  $("#qbench").onclick = async () => {
+    const sel = $$("#libtable input[data-p]:checked");
+    if (sel.length !== 1) return;
+    const r = await act(() => api("/api/benchmark", { method: "POST", body: { path: sel[0].dataset.p } }));
+    if (r) pollBenchmark();
+  };
+  function renderBenchResult(r) {
+    const out = $("#benchout");
+    if (!out) return;
+    if (!r || !r.path) { out.textContent = ""; return; }
+    if (r.error) { out.innerHTML = `<span class="pill bad">benchmark failed</span> ${esc(r.error)}`; return; }
+    const rows = (r.results || []).map((x) => x.ok
+      ? `<div>${esc(x.label)}: ${x.seconds}s for ${r.clip_seconds}s of video (${x.speed}x real-time) → ${x.kbps} kbps (${bytes(x.size)})</div>`
+      : `<div>${esc(x.label)}: <span class="pill bad">failed</span> ${esc(x.error || "")}</div>`).join("");
+    out.innerHTML = `<div>Tested a ${r.clip_seconds}s clip of ${esc(fileName(r.path))} at quality ${r.quality} / ${esc(r.preset)}:</div>${rows}`;
+  }
+  async function pollBenchmark() {
+    for (;;) {
+      const r = await api("/api/benchmark");
+      if (view !== "library") return;
+      if (!r || !r.running) { renderBenchResult(r); return; }
+      const out = $("#benchout");
+      if (out) out.textContent = `Testing ${fileName(r.path)}… this runs the iGPU then the CPU, one after another, so it takes a minute or two.`;
+      await new Promise((res) => setTimeout(res, 2000));
+    }
+  }
   async function load() {
     const d = await api(`/api/library?filter=${libState.filter}&search=${encodeURIComponent(libState.search)}&limit=500`);
     const sc = d.scan || {};
@@ -287,11 +315,17 @@ views.library = async () => {
         <td class="num">${bytes(r.size)}</td><td class="num hide-sm">${r.bitrate ? (r.bitrate / 1e6).toFixed(1) + " Mb/s" : ""}</td>
         <td>${r.job ? `<span class="pill acc">${esc(r.job)}</span>` : r.note ? `<span class="pill">${esc(r.note)}</span>` : ""}</td></tr>`).join("")}
       </table>`;
-    const upd = () => { $("#qsel").disabled = !$$("#libtable input[data-p]:checked").length; };
+    const upd = () => {
+      const n = $$("#libtable input[data-p]:checked").length;
+      $("#qsel").disabled = !n;
+      $("#qbench").disabled = n !== 1;
+    };
     $$("#libtable input[data-p]").forEach((c) => (c.onchange = upd));
     $("#lall").onchange = (e) => { $$("#libtable input[data-p]").forEach((c) => (c.checked = e.target.checked)); upd(); };
   }
   await load();
+  const b0 = await api("/api/benchmark");
+  if (b0 && b0.path) { if (b0.running) pollBenchmark(); else renderBenchResult(b0); }
   let wasRunning = false;
   timer = setInterval(async () => {
     if (document.hidden || view !== "library") return;
@@ -492,6 +526,8 @@ views.settings = async () => {
       <div class="help">Quick Sync: 21–25 is a good range. x265: 20–24.</div></div>
     <div><label>Preset</label><select name="preset">${opt("preset", ["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"].map((x) => [x, x]))}</select></div>
     <div><label>10-bit output</label><select name="ten_bit">${opt("ten_bit", [["auto", "Match source"], ["always", "Always (less banding)"], ["never", "Never (old TVs)"]])}</select></div>
+    <div><label>Skip files already this efficient (kbps at 1080p24 h264, 0 = off)</label><input type="number" name="skip_efficient_kbps_1080p" min="0" value="${s.skip_efficient_kbps_1080p}">
+      <div class="help">Files whose bitrate - scaled for their actual resolution, frame rate and source codec - is already at or below this are left alone, even if not HEVC yet. E.g. a well-compressed 300 MB H.264 episode has nothing worth re-encoding.</div></div>
     <div><label>Keep result only if it saves at least (%)</label><input type="number" name="min_saving_pct" min="0" value="${s.min_saving_pct}"></div>
     <div><label>Keep originals for (days, 0 = delete)</label><input type="number" name="keep_originals_days" min="0" value="${s.keep_originals_days}"></div>
     <div><label>Scratch folder (temp files)</label><input name="scratch_dir" value="${esc(s.scratch_dir)}"></div>

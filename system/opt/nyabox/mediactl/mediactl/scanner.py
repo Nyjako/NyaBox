@@ -23,6 +23,40 @@ def iter_videos(root: str, exts: set[str]):
                 yield os.path.join(dirpath, f)
 
 
+# Reference point the "efficient" threshold is expressed in: h264 at 1080p24. Resolution and
+# frame rate requirements scale sub-linearly with bits (per-title-encoding is well established on
+# this), hence the fractional exponents rather than a straight ratio.
+REF_W, REF_H, REF_FPS = 1920, 1080, 24
+PIXEL_EXP, FPS_EXP = 0.75, 0.5
+# Bits needed relative to h264 for similar visual quality (rough). hevc/av1 never reach this
+# function in practice - skip_codecs already excludes them earlier in is_candidate - kept here so
+# this stays correct if that list is ever edited.
+CODEC_FACTOR = {"h264": 1.0, "hevc": 0.6, "av1": 0.5, "vp9": 0.65, "mpeg4": 1.5, "mpeg2video": 2.0}
+
+
+def normalized_kbps(bitrate: float, width: int, height: int, fps: float | None, codec: str | None) -> float:
+    """`bitrate` expressed on a common h264-at-1080p24 scale, correcting for this file's actual
+    resolution, frame rate and source codec efficiency - so files of different shapes can be
+    compared against one fixed threshold fairly."""
+    fps = min(max(fps or REF_FPS, 10), 60)  # clamp slideshows / weird VFR outliers
+    pix_ratio = (REF_W * REF_H) / (width * height)
+    fps_ratio = REF_FPS / fps
+    return (bitrate / 1000) * pix_ratio ** PIXEL_EXP * fps_ratio ** FPS_EXP / CODEC_FACTOR.get(codec or "", 1.0)
+
+
+def is_already_efficient(row: dict, settings: dict) -> bool:
+    """True if the file's bitrate, normalized for resolution/fps/codec, is already at or below the
+    configured target - re-encoding a file like that would not meaningfully shrink it (e.g. a
+    23-minute 1080p episode already sitting at 300 MB has nothing worth saving)."""
+    threshold = settings.get("skip_efficient_kbps_1080p") or 0
+    if threshold <= 0:
+        return False
+    w, h, bitrate = row.get("width"), row.get("height"), row.get("bitrate")
+    if not w or not h or not bitrate:
+        return False
+    return normalized_kbps(bitrate, w, h, row.get("fps"), row.get("codec")) <= threshold
+
+
 def is_candidate(row: dict, settings: dict) -> bool:
     return bool(
         row.get("codec")
@@ -30,28 +64,30 @@ def is_candidate(row: dict, settings: dict) -> bool:
         and row["codec"] not in settings["skip_codecs"]
         and (row.get("size") or 0) >= settings["min_size_mb"] * 1024 * 1024
         and not row.get("note")  # "no gain (..)" or "restored by you"
+        and not is_already_efficient(row, settings)
     )
 
 
 def upsert_file(path: str, root: str, st: os.stat_result) -> dict:
     row = {"path": path, "root": root, "size": st.st_size, "mtime": st.st_mtime, "probed_at": time.time(),
            "codec": None, "pix_fmt": None, "bit_depth": None, "width": None, "height": None,
-           "duration": None, "bitrate": None, "audio": None, "subs": None, "error": None}
+           "duration": None, "bitrate": None, "fps": None, "audio": None, "subs": None, "error": None}
     try:
         info = probe(path)
-        row.update({k: info[k] for k in ("codec", "pix_fmt", "bit_depth", "width", "height", "duration", "bitrate")})
+        row.update({k: info[k] for k in
+                    ("codec", "pix_fmt", "bit_depth", "width", "height", "duration", "bitrate", "fps")})
         row["audio"] = ",".join(info["audio"])
         row["subs"] = ",".join(info["subs"])
     except ProbeError as e:
         row["error"] = str(e)
     db.ex("""INSERT INTO files(path,root,size,mtime,codec,pix_fmt,bit_depth,width,height,duration,bitrate,
-                               audio,subs,probed_at,error)
+                               fps,audio,subs,probed_at,error)
              VALUES(:path,:root,:size,:mtime,:codec,:pix_fmt,:bit_depth,:width,:height,:duration,:bitrate,
-                    :audio,:subs,:probed_at,:error)
+                    :fps,:audio,:subs,:probed_at,:error)
              ON CONFLICT(path) DO UPDATE SET root=excluded.root,size=excluded.size,mtime=excluded.mtime,
                codec=excluded.codec,pix_fmt=excluded.pix_fmt,bit_depth=excluded.bit_depth,width=excluded.width,
-               height=excluded.height,duration=excluded.duration,bitrate=excluded.bitrate,audio=excluded.audio,
-               subs=excluded.subs,probed_at=excluded.probed_at,error=excluded.error""", row)
+               height=excluded.height,duration=excluded.duration,bitrate=excluded.bitrate,fps=excluded.fps,
+               audio=excluded.audio,subs=excluded.subs,probed_at=excluded.probed_at,error=excluded.error""", row)
     return row
 
 

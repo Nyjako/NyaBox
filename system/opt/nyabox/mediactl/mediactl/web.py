@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from . import db, logs, logsetup, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .encoder import EncodeError, restore_from_trash
-from .scanner import is_candidate, queue_paths
+from .scanner import is_already_efficient, is_candidate, queue_paths
 
 logsetup.configure()
 log = logging.getLogger("mediactl.web")
@@ -298,6 +298,8 @@ def library(filter: str = "candidates", search: str = "", offset: int = 0, limit
         "SELECT path, status FROM jobs WHERE status IN ('queued','running','paused','canceling')")}
     for r in rows:
         r["job"] = active.get(r["path"])
+        if not r["note"] and not r["error"] and r["codec"] not in s["skip_codecs"] and is_already_efficient(r, s):
+            r["note"] = "already efficient"
     total_size = sum(r["size"] or 0 for r in rows)
     all_rows = db.q1("SELECT COUNT(*) n, COALESCE(SUM(size),0) s FROM files")
     by_codec = db.q("SELECT codec, COUNT(*) n, COALESCE(SUM(size),0) s FROM files GROUP BY codec ORDER BY s DESC")
@@ -387,6 +389,24 @@ class PauseReq(BaseModel):
 def pause_encoding(req: PauseReq):
     db.set_state("encoding_paused", req.paused)
     return {"ok": True}
+
+
+class BenchmarkReq(BaseModel):
+    path: str
+
+
+@app.post("/api/benchmark", dependencies=[Depends(auth)])
+def request_benchmark(req: BenchmarkReq):
+    if not os.path.isfile(req.path):
+        raise HTTPException(400, "file not found")
+    db.set_state("benchmark", {"running": True, "path": req.path})
+    db.set_state("benchmark_requested", req.path)
+    return {"ok": True}
+
+
+@app.get("/api/benchmark", dependencies=[Depends(auth)])
+def benchmark_status():
+    return db.get_state("benchmark", {})
 
 
 # ------------------------------------------------------------------ trash

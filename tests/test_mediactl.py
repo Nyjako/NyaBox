@@ -3,6 +3,7 @@ Needs ffmpeg/ffprobe with libx264 + libx265 for the end-to-end encode tests."""
 import datetime as dt
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -76,6 +77,57 @@ def test_settings_validation(env):
         db.set_settings({"window_start": "25:00"})
     s = db.set_settings({"quality": "22", "auto_queue": 1, "unknown_key": 5})
     assert s["quality"] == 22 and s["auto_queue"] is True and "unknown_key" not in s
+
+
+def test_efficient_skip():
+    from mediactl.scanner import is_already_efficient, is_candidate
+    settings = {"skip_efficient_kbps_1080p": 2500, "skip_codecs": ["hevc", "av1"], "min_size_mb": 0}
+    efficient = {"codec": "h264", "width": 1920, "height": 1080, "bitrate": 2_000_000, "fps": 24,
+                 "size": 300_000_000, "error": None, "note": None}
+    assert is_already_efficient(efficient, settings)
+    assert not is_candidate(efficient, settings)  # already small for its length - nothing to gain
+    hd720_same_bitrate = {**efficient, "width": 1280, "height": 720}
+    assert not is_already_efficient(hd720_same_bitrate, settings)  # fewer pixels -> actually inefficient
+    assert not is_already_efficient(efficient, {**settings, "skip_efficient_kbps_1080p": 0})  # 0 = disabled
+    assert not is_already_efficient({**efficient, "bitrate": None}, settings)  # missing data -> don't guess
+    assert is_already_efficient({**efficient, "fps": None}, settings)  # missing fps -> assume the 24fps default
+
+    above_threshold = {**efficient, "bitrate": 3_200_000}
+    assert not is_already_efficient(above_threshold, settings)  # 3200 kbps at 1080p24 h264: still worth it
+    assert is_already_efficient({**above_threshold, "fps": 60}, settings)  # same bits spread over more frames
+    assert is_already_efficient({**above_threshold, "codec": "mpeg2video"}, settings)  # less efficient codec
+
+
+def test_normalized_kbps():
+    from mediactl.scanner import normalized_kbps
+    base = normalized_kbps(2_000_000, 1920, 1080, 24, "h264")
+    assert base == 2000  # the reference point (1080p, 24fps, h264) is a straight kbps conversion
+    assert normalized_kbps(2_000_000, 1920, 1080, 24, "hevc") > base  # hevc needs fewer bits for the same look
+    assert normalized_kbps(2_000_000, 1920, 1080, 24, "mpeg2video") < base  # mpeg2 needs more
+    assert normalized_kbps(2_000_000, 1920, 1080, 60, "h264") < base  # same bits, more frames to cover
+    assert normalized_kbps(2_000_000, 3840, 2160, 24, "h264") < base  # same bits, way more pixels
+
+
+def test_migration_adds_fps_column(tmp_path, monkeypatch):
+    """An on-disk DB from before the fps column existed should get it via ALTER TABLE, not just
+    CREATE TABLE IF NOT EXISTS (which does nothing to a table that already exists)."""
+    monkeypatch.setenv("MEDIACTL_DATA", str(tmp_path / "data"))
+    for m in [m for m in sys.modules if m.startswith("mediactl")]:
+        del sys.modules[m]
+    from mediactl import db
+    db._local.__dict__.clear()
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    old = sqlite3.connect(tmp_path / "data" / "mediactl.db")
+    old.execute("""CREATE TABLE files (path TEXT PRIMARY KEY, root TEXT, size INTEGER, mtime REAL,
+        codec TEXT, pix_fmt TEXT, bit_depth INTEGER, width INTEGER, height INTEGER,
+        duration REAL, bitrate INTEGER, audio TEXT, subs TEXT, probed_at REAL, error TEXT, note TEXT)""")
+    old.execute("INSERT INTO files(path, size) VALUES ('x', 1)")
+    old.commit()
+    old.close()
+    rows = db.q("SELECT * FROM files")
+    assert rows[0]["path"] == "x" and rows[0]["fps"] is None
+    db.ex("UPDATE files SET fps=23.976 WHERE path='x'")
+    assert db.q1("SELECT fps FROM files WHERE path='x'")["fps"] == 23.976
 
 
 def test_time_window():

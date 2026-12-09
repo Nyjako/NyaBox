@@ -8,6 +8,7 @@ import sys
 import time
 
 from . import db, logsetup
+from .bench import BenchmarkError, compare as bench_compare
 from .clients import Jellyfin
 from .encoder import clean_scratch, purge_trash, run_job
 from .scanner import scan
@@ -73,6 +74,20 @@ def main() -> None:
                 log.exception("scan failed")
                 db.set_state("scan", {"running": False, "error": "scan failed, see worker logs"})
                 db.set_state("last_scan", time.time())
+
+        bench_path = db.get_state("benchmark_requested")
+        if bench_path:
+            db.set_state("benchmark_requested", None)
+            db.set_state("benchmark", {"running": True, "path": bench_path})
+            try:
+                result = dict(bench_compare(bench_path, settings), running=False, ok=True)
+            except BenchmarkError as e:
+                result = {"running": False, "ok": False, "path": bench_path, "error": str(e)}
+            except Exception as e:  # noqa: BLE001 - must never crash the worker
+                log.exception("benchmark of %s failed", bench_path)
+                result = {"running": False, "ok": False, "path": bench_path, "error": str(e)[:300]}
+            db.set_state("benchmark", result)
+            continue
 
         reason = blocked_reason(settings)
         db.set_state("worker", {"heartbeat": time.time(), "blocked": reason})

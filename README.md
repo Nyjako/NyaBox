@@ -17,7 +17,10 @@
 
 - **Jellyfin** with Intel Quick Sync hardware transcoding already switched on
 - **qBittorrent** with RSS auto-download (each feed saves to its own folder), managed from the dashboard
-- **Auto-encoder**: re-encodes H.264 and other old codecs to HEVC on the iGPU. It verifies every result, keeps originals for 7 days and pauses while someone watches.
+- **Auto-encoder**: re-encodes H.264 and other old codecs to HEVC on the iGPU (or the CPU with x265 -
+  your choice in Settings → Encoding). It verifies every result, keeps originals for 7 days, pauses
+  while someone watches, and can be paused by hand or restricted to a time window (e.g. only overnight)
+  from the dashboard's Queue page.
 - **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings, disk health, live logs
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.
@@ -266,13 +269,19 @@ nyabox update | self-update | test-hw | install | compose <args>
 
 ## How the encoder protects your files
 
-1. It encodes to `/srv/scratch`; the original isn't touched meanwhile.
-2. It verifies the result: readable, HEVC, same duration (±1%), no audio tracks lost.
-3. If the saving is under 10%, it discards the result and marks the file "no gain".
-4. It moves the original to `<library>/.mediactl-trash/` and deletes it after 7 days. You can restore it from the dashboard.
-5. Output is MKV. Audio, subtitles (ASS stays ASS), fonts and chapters are copied untouched, and 10-bit and HDR stay 10-bit/HDR.
+1. It only bothers with files worth re-encoding: wrong codec, big enough, and not already sitting at
+   an efficient bitrate for their resolution (configurable in Settings → Encoding) - a well-compressed
+   300 MB H.264 episode is left alone.
+2. It encodes to `/srv/scratch`; the original isn't touched meanwhile.
+3. It verifies the result: readable, HEVC, same duration (±1%), no audio tracks lost.
+4. If the saving is under 10%, it discards the result and marks the file "no gain".
+5. It moves the original to `<library>/.mediactl-trash/` and deletes it after 7 days. You can restore it from the dashboard.
+6. Output is MKV. Audio, subtitles (ASS stays ASS), fonts and chapters are copied untouched, and 10-bit and HDR stay 10-bit/HDR.
 
-`nyabox test-hw` checks Quick Sync on the real hardware.
+`nyabox test-hw` checks Quick Sync on the real hardware. Give it a file
+(`nyabox test-hw /srv/media/show/ep01.mkv`) to benchmark the iGPU against the CPU on a real ~30s clip
+of it, using your current quality/preset settings - the same comparison is one click away in the
+dashboard's Library view (select a file, "Test iGPU vs CPU").
 
 ## Files on the server
 

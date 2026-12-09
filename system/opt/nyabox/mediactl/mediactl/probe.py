@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from fractions import Fraction
 
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 
@@ -20,6 +21,17 @@ def bit_depth_of(pix_fmt: str | None, raw: str | int | None = None) -> int:
         if str(depth) in p:
             return depth
     return 8
+
+
+def parse_fps(rate: str | None) -> float | None:
+    """ffprobe gives frame rates as a fraction string, e.g. "24000/1001"; sometimes "0/0"."""
+    if not rate:
+        return None
+    try:
+        f = float(Fraction(rate))
+    except (ValueError, ZeroDivisionError):
+        return None
+    return f if f > 0 else None
 
 
 def probe(path: str, timeout: int = 120) -> dict:
@@ -50,6 +62,9 @@ def probe(path: str, timeout: int = 120) -> dict:
 
     duration = fnum(fmt.get("duration")) or fnum(video.get("duration")) or 0.0
     bitrate = int(fnum(fmt.get("bit_rate")) or 0)
+    # avg_frame_rate (frame count / duration) reflects the real rate on VFR sources;
+    # r_frame_rate (container-declared nominal rate) is the fallback when avg comes back "0/0".
+    fps = parse_fps(video.get("avg_frame_rate")) or parse_fps(video.get("r_frame_rate"))
     audio = [s.get("codec_name", "?") for s in streams if s.get("codec_type") == "audio"]
     subs = [s.get("codec_name", "?") for s in streams if s.get("codec_type") == "subtitle"]
     return {
@@ -63,6 +78,7 @@ def probe(path: str, timeout: int = 120) -> dict:
         "color_transfer": video.get("color_transfer"),
         "duration": duration,
         "bitrate": bitrate,
+        "fps": fps,
         "audio": audio,
         "subs": subs,
         "format": fmt.get("format_name", ""),
