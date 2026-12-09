@@ -11,6 +11,7 @@ RemainAfterExit=yes
 TimeoutStartSec=30min
 # (re)generate + mount storage from /etc/nyabox/storage (e.g. preconfigured via site/ on the ISO)
 ExecStartPre=-/usr/local/bin/nyabox storage apply
+ExecStartPre=-/usr/local/bin/nyabox share apply
 ExecStart=/usr/local/bin/nyabox up
 ExecStop=/usr/local/bin/nyabox down
 Restart=on-failure

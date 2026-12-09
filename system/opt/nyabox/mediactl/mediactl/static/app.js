@@ -587,6 +587,7 @@ views.settings = async () => {
       <div class="help">Same rule as the Library's "Worth encoding" filter: skips HEVC/AV1, anything under the minimum size, and anything already efficient for its resolution/frame rate (see Encoding below).</div></div>
   </div></div>
   <div class="card"><h2>Network drives</h2><div id="stb" class="muted">Loading…</div></div>
+  <div class="card"><h2>Sharing (SMB)</h2><div id="shb" class="muted">Loading…</div></div>
   <div class="card"><h2>Encoding</h2><div class="form">
     <div><label>Encoder</label><select name="encoder">${opt("encoder", [["qsv", "Intel Quick Sync (fast)"], ["x265", "x265 on CPU (slow, smallest)"]])}</select></div>
     <div><label>Quality (lower = better, bigger)</label><input type="number" name="quality" min="1" max="51" value="${s.quality}">
@@ -634,6 +635,7 @@ views.settings = async () => {
   <form id="qf" class="card" style="margin-top:14px"><h2>qBittorrent</h2><div id="qfb" class="muted">Loading…</div></form>`;
   qbitSettings();
   storageSettings();
+  shareSettings();
   folderInput($("#sf [name=scratch_dir]")); folderInput($("#sf [name=default_save_root]"));
   $("#sf").onsubmit = async (e) => {
     e.preventDefault();
@@ -777,6 +779,30 @@ async function storageSettings() {
     // Only re-render (which rebuilds this form, clearing it) on success - on failure the toast
     // alone is easy to miss, and the user needs the fields as typed to see/fix what was wrong.
     if (await act(() => api("/api/storage", { method: "POST", body }), "Added - mounting now")) storageSettings();
+  };
+}
+
+// ---------------------------------------------------------------- sharing (SMB export) card
+async function shareSettings() {
+  let s;
+  try { s = await api("/api/share"); } catch (e) { $("#shb").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  const host = location.hostname;
+  $("#shb").outerHTML = `<div class="form" id="shb">
+    <div class="full"><label><input type="checkbox" name="sh_enabled" ${s.enabled ? "checked" : ""}> Share the folders below over the network (SMB)</label>
+      <div class="help">Connect with this dashboard's login - Windows: <code>\\\\${esc(host)}\\nyabox</code> · macOS/Linux: <code>smb://${esc(host)}/nyabox</code></div></div>
+    <div class="full"><label>Folders to share (one per line)</label><textarea name="sh_paths" placeholder="/srv/media&#10;/mnt/nas_kacper_anime">${esc(s.paths.join("\n"))}</textarea>
+      <div class="help">Each one appears as its own subfolder in that one shared location - e.g. /mnt/nas_kacper_anime shows up as "nas_kacper_anime". Must be under /srv or /mnt.</div></div>
+    <div class="full"><button class="primary" type="button" id="shsave">Save sharing settings</button></div>
+  </div>`;
+  const box = $("#shb");
+  box.querySelector("#shsave").onclick = async () => {
+    const body = {
+      enabled: box.querySelector("[name=sh_enabled]").checked,
+      paths: box.querySelector("[name=sh_paths]").value.split("\n").map((x) => x.trim()).filter(Boolean),
+    };
+    // Only re-render (which rebuilds this form, clearing it) on success - same reason as the
+    // network-drive form above: on failure the user needs to see/fix what was actually typed.
+    if (await act(() => api("/api/share", { method: "PUT", body }), "Sharing settings saved")) shareSettings();
   };
 }
 

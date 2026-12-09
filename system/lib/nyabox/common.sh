@@ -88,6 +88,13 @@ ensure_conf() {
     # has to be writable by the web container's uid, same as .env.
     [[ -f $ETC_DIR/power-request ]] || install -m 600 /dev/null "$ETC_DIR/power-request"
     media_chown "$ETC_DIR/power-request"
+    # Dashboard's Settings -> Sharing card writes the SMB export selection here (see share.sh);
+    # same reasons as power-request - has to pre-exist for the bind mount, writable by the web uid.
+    if [[ ! -f $ETC_DIR/share.conf ]]; then
+        printf 'ENABLED="no"\nPATHS=()\n' > "$ETC_DIR/share.conf"
+        chmod 600 "$ETC_DIR/share.conf"
+    fi
+    media_chown "$ETC_DIR/share.conf"
 }
 
 load_conf() {

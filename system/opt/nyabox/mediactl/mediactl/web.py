@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, logs, logsetup, storage, system
+from . import db, logs, logsetup, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .encoder import EncodeError, restore_from_trash
 from .scanner import is_already_efficient, is_candidate, queue_paths
@@ -675,6 +675,25 @@ def storage_remove(name: str):
     except storage.StorageError as e:
         raise HTTPException(400, str(e)) from e
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ sharing (SMB export)
+@app.get("/api/share", dependencies=[Depends(auth)])
+def share_settings():
+    return share.get_settings()
+
+
+class ShareReq(BaseModel):
+    enabled: bool
+    paths: list[str] = []
+
+
+@app.put("/api/share", dependencies=[Depends(auth)])
+def share_set(req: ShareReq):
+    try:
+        return share.set_settings(req.enabled, req.paths)
+    except share.ShareError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 # ------------------------------------------------------------------ folders + settings

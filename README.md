@@ -23,6 +23,7 @@
   from the dashboard's Queue page.
 - **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings, disk health, live logs, power off/reboot/update, a simple file browser for anything under /srv or /mnt
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
+- **File sharing**: re-share any combination of local/mounted folders as one SMB share for other devices on the LAN, from the dashboard's Settings page
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.
 - **Remote access** via `nyabox vpn`: dials out to a WireGuard relay (e.g. a cheap cloud VPS) so you can reach it from outside even without a static IP or port forwarding.
 
@@ -173,6 +174,20 @@ TYPE="smb"  SERVER="192.168.1.110"  SHARE="Konrad"  SMB_VERSION="3.0"  LIBRARY="
 
 USB drives you plug in get mounted at `/mnt/usb/<label>` automatically. NTFS and exFAT are writable by the media server. A disk you want permanently is better added with `storage add disk`: it gets a fixed name and doesn't block boot when unplugged.
 
+### Sharing folders out over SMB: dashboard → Settings → Sharing
+
+The dashboard can go the other way too: pick any combination of local and mounted folders
+(`/srv/media`, a NAS share you've mounted at `/mnt/nas_kacper_anime`, a USB drive, ...) and they
+show up to other devices on your LAN as one SMB share, each folder appearing under its own name
+(so `/mnt/nas_kacper_anime` shows up as `nas_kacper_anime`). Connect with this dashboard's own
+login - Windows: `\\<server-ip>\nyabox`, macOS/Linux: `smb://<server-ip>/nyabox`. It's read-write
+and off by default; a change in Settings reaches Samba in a second or two, no restart needed.
+
+```bash
+nyabox share status   # on/off and what's currently shared
+sudo nyabox share apply   # re-apply by hand (the dashboard does this for you)
+```
+
 ### Disk health: `nyabox disks`
 
 ```bash
@@ -268,6 +283,7 @@ nyabox vpn setup|status|up|down|apply|edit
 nyabox qbit password|url|logs
 nyabox update | self-update | test-hw | install | compose <args>
 nyabox power poweroff|reboot|update
+nyabox share status|apply
 ```
 
 ## How the encoder protects your files

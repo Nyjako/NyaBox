@@ -1,0 +1,6 @@
+[Unit]
+Description=Apply the dashboard's sharing (SMB) selection
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nyabox share apply

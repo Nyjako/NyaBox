@@ -17,6 +17,7 @@ libva-utils
 intel-gpu-tools
 cifs-utils
 nfs-utils
+samba
 smartmontools
 hdparm
 lm_sensors

@@ -21,6 +21,12 @@ fw_services() {
     echo "torrent|$TORRENT_PORT|tcp|$TORRENT_FROM|ctr"
     echo "torrent|$TORRENT_PORT|udp|$TORRENT_FROM|ctr"
     echo "mdns|5353|udp|lan|host"
+    # file sharing (SMB) is opt-in from the dashboard - share.conf doesn't exist until then
+    local ENABLED=no PATHS=()
+    # shellcheck disable=SC1090
+    [[ -f $ETC_DIR/share.conf ]] && source "$ETC_DIR/share.conf" 2>/dev/null
+    echo "smb|445|tcp|$([[ $ENABLED == yes ]] && echo lan || echo off)|host"
+    : "${PATHS[*]:-}"
     local p
     for p in $EXTRA_TCP_LAN; do echo "extra|$p|tcp|lan|ctr"; done
     for p in $EXTRA_UDP_LAN; do echo "extra|$p|udp|lan|ctr"; done

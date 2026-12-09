@@ -1,0 +1,13 @@
+[Unit]
+Description=Watch for a sharing (SMB) change from the dashboard
+After=nyabox.service
+
+[Path]
+# The dashboard's Sharing card changing what's exported, or its credentials page changing the
+# admin password (share.sh keeps the Samba password equal to it) - either should re-apply.
+PathChanged=/etc/nyabox/share.conf
+PathChanged=/etc/nyabox/.env
+Unit=nyabox-share-apply.service
+
+[Install]
+WantedBy=multi-user.target

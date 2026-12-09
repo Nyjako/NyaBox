@@ -36,6 +36,7 @@ def web_client(tmp_path, monkeypatch):
     monkeypatch.setenv("NYABOX_JELLYFIN_LOG_DIR", str(tmp_path / "jellyfin_logs"))
     monkeypatch.setenv("NYABOX_QBIT_LOG", str(tmp_path / "qbit" / "qbittorrent.log"))
     monkeypatch.setenv("NYABOX_POWER_REQUEST", str(tmp_path / "power-request"))
+    monkeypatch.setenv("NYABOX_SHARE_CONF", str(tmp_path / "share.conf"))
     for m in [m for m in sys.modules if m.startswith("mediactl")]:
         del sys.modules[m]
     from fastapi.testclient import TestClient
@@ -681,3 +682,56 @@ def test_smb_share_strips_surrounding_slashes(web_client):
     assert r.status_code == 200, r.text
     conf = (web.storage.STORAGE_DIR / "nas.conf").read_text()
     assert 'SHARE="Kacper/Anime"' in conf
+
+
+def test_share_get_defaults_to_disabled(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.get("/api/share").json() == {"enabled": False, "paths": []}
+
+
+def test_share_set_persists_and_round_trips(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web.share, "SHARE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    (tmp_path / "anime").mkdir()
+    (tmp_path / "media").mkdir()
+    paths = [str(tmp_path / "anime"), str(tmp_path / "media")]
+
+    r = client.put("/api/share", json={"enabled": True, "paths": paths})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"enabled": True, "paths": paths}
+    assert client.get("/api/share").json() == {"enabled": True, "paths": paths}
+
+    text = web.share.SHARE_CONF.read_text()
+    assert 'ENABLED="yes"' in text
+    assert f'"{tmp_path / "anime"}"' in text
+
+
+def test_share_rejects_paths_outside_allowed_roots(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.put("/api/share", json={"enabled": False, "paths": ["/etc"]})
+    assert r.status_code == 400
+
+
+def test_share_rejects_nonexistent_folder(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web.share, "SHARE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.put("/api/share", json={"enabled": False, "paths": [str(tmp_path / "nope")]})
+    assert r.status_code == 400
+
+
+def test_share_rejects_duplicate_folder_names(web_client, tmp_path, monkeypatch):
+    # two different source folders that happen to share a basename would collide once bind-mounted
+    # side by side under the one combined share root (see share.sh) - reject it up front instead.
+    client, web, *_ = web_client
+    monkeypatch.setattr(web.share, "SHARE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    (tmp_path / "a" / "anime").mkdir(parents=True)
+    (tmp_path / "b" / "anime").mkdir(parents=True)
+    r = client.put("/api/share", json={"enabled": False,
+                                        "paths": [str(tmp_path / "a" / "anime"), str(tmp_path / "b" / "anime")]})
+    assert r.status_code == 400
+    assert "collide" in r.json()["detail"]

@@ -82,6 +82,8 @@ services:
       - /etc/nyabox/power-request:/etc/nyabox/power-request   # the dashboard's power off/reboot/update
                                                                 # buttons write here; nyabox-power-watch.path
                                                                 # runs it on the host
+      - /etc/nyabox/share.conf:/etc/nyabox/share.conf   # the dashboard's Sharing settings write here;
+                                                         # nyabox-share-watch.path applies it on the host
     ports:
       - "${DASHBOARD_PORT}:8000"
     depends_on: [jellyfin, qbittorrent]

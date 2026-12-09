@@ -238,6 +238,49 @@ s = json.loads('''$state''')
 assert s['running'] is False and s['ok'] is False and 'no git remote' in s['message'], s
 "
 
+echo "== share (SMB file export, requested from the dashboard)"
+check "share.conf created by ensure_conf" test -f "$ETC_DIR/share.conf"
+check "share status works before anything is selected" "$MS" share status
+check "disabled by default" grep -qx 'ENABLED="no"' "$ETC_DIR/share.conf"
+export SMB_CONF=$T/smb.conf
+SRC1=$T/share-src1; SRC2=$T/share-src2; mkdir -p "$SRC1" "$SRC2"
+cat > "$ETC_DIR/share.conf" <<EOF
+ENABLED="yes"
+PATHS=(
+"$SRC1"
+"$SRC2"
+)
+EOF
+"$MS" share apply >/dev/null 2>&1
+check "smb.conf points at the combined share root" grep -qx "    path = $DATA_DIR/share" "$SMB_CONF"
+check "smb.conf forces the dedicated share user" grep -q 'force user = nyabox-share' "$SMB_CONF"
+U1=$UNIT_DIR/$(systemd-escape --path --suffix=mount "$DATA_DIR/share/$(basename "$SRC1")")
+U2=$UNIT_DIR/$(systemd-escape --path --suffix=mount "$DATA_DIR/share/$(basename "$SRC2")")
+check "mount unit written for first folder" grep -qx "What=$SRC1" "$U1"
+check "mount unit written for second folder" grep -qx "What=$SRC2" "$U2"
+check "firewall opens smb to the LAN once enabled" bash -c "'$MS' firewall show 2>/dev/null | grep -q 'tcp dport 445 accept comment \"smb\"'"
+
+cat > "$ETC_DIR/share.conf" <<EOF
+ENABLED="no"
+PATHS=(
+"$SRC1"
+)
+EOF
+"$MS" share apply >/dev/null 2>&1
+check "unit for a folder no longer selected is removed" test ! -e "$U2"
+check "unit for a folder still selected stays" test -e "$U1"
+check "firewall closes smb once disabled" bash -c "! '$MS' firewall show 2>/dev/null | grep -q 'tcp dport 445 accept comment \"smb\"'"
+
+mkdir -p "$T/other-src/$(basename "$SRC1")"
+cat > "$ETC_DIR/share.conf" <<EOF
+ENABLED="no"
+PATHS=(
+"$SRC1"
+"$T/other-src/$(basename "$SRC1")"
+)
+EOF
+check "two folders with the same name warn, don't fail" bash -c "'$MS' share apply 2>&1 | grep -qi 'already used'"
+
 echo "== build.sh"
 for f in "$REPO"/system/bin/*; do
     b=$(basename "$f")

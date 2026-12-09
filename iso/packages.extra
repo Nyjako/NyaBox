@@ -10,6 +10,7 @@ intel-gpu-tools
 # Storage, NAS, disks
 cifs-utils
 nfs-utils
+samba
 smartmontools
 hdparm
 ncdu
