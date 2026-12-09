@@ -7,6 +7,11 @@ main() {
     if ! git remote get-url origin >/dev/null 2>&1; then
         die "no git remote set. Point it at your repo first:  git -C $SRC_DIR remote add origin https://github.com/<you>/nyabox.git"
     fi
+    # mkarchiso strips the executable bit from everything but a short whitelist in build.sh, so
+    # a checkout from an older ISO can have scripts git tracks as 755 sitting at 644 on disk -
+    # looks like a local edit and blocks the merge below on any commit that touches one. Newer
+    # deploy.sh sets this on creation; fix it here too so an existing install self-heals.
+    git config core.fileMode false
     git fetch --prune origin
     [[ -n $branch ]] && git checkout "$branch"
     local before; before=$(git rev-parse HEAD)

@@ -59,6 +59,11 @@ if [[ $WITH_SRC == 1 ]]; then
     install -d "$ROOT/opt/nyabox/src"
     tar -C "$REPO" --exclude=./out --exclude=./.vm --exclude=./site --exclude='__pycache__' \
         --exclude='.pytest_cache' -cf - . | tar -C "$ROOT/opt/nyabox/src" -xf -
+    # mkarchiso resets the executable bit on every file not explicitly listed in build.sh's
+    # file_permissions (which only covers the *deployed* copies, not this whole source tree) -
+    # without this, `git pull`/self-update refuses to fast-forward past any commit that touches
+    # a script whose mode it tracks as 755, since the mode-only diff looks like a local edit.
+    git -C "$ROOT/opt/nyabox/src" config core.fileMode false
 fi
 
 echo "deployed to ${ROOT:-/}"
