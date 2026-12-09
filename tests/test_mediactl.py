@@ -648,3 +648,36 @@ def test_browse_404s_on_a_file(web_client, tmp_path, monkeypatch):
 
     r = client.get(f"/api/browse?path={f}")
     assert r.status_code == 404
+
+
+def test_smb_share_with_subfolder_connects_to_top_share_only(monkeypatch):
+    # smbclient has no share literally named "Videos/Anime" (NT_STATUS_BAD_NETWORK_NAME) - connect
+    # to the real share ("Videos") and -D into the subfolder instead.
+    for m in [m for m in sys.modules if m.startswith("mediactl")]:
+        del sys.modules[m]
+    from mediactl import storage
+    monkeypatch.setattr(storage.shutil, "which", lambda name: "/usr/bin/smbclient")
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+    monkeypatch.setattr(storage.subprocess, "run", fake_run)
+
+    storage._test_smb("192.168.1.110", "Videos/Anime", "u", "p", "2.1")
+    argv = captured["argv"]
+    assert argv[1] == "//192.168.1.110/Videos"
+    assert argv[argv.index("-D") + 1] == "Anime"
+
+    storage._test_smb("192.168.1.110", "Videos", "u", "p", "2.1")
+    assert "-D" not in captured["argv"]
+
+
+def test_smb_share_strips_surrounding_slashes(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.storage._test_smb = lambda *a: None
+    r = client.post("/api/storage", json={"name": "nas", "server": "192.168.1.110", "share": "Kacper/Anime/"})
+    assert r.status_code == 200, r.text
+    conf = (web.storage.STORAGE_DIR / "nas.conf").read_text()
+    assert 'SHARE="Kacper/Anime"' in conf

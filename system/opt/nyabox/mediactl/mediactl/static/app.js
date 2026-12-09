@@ -729,7 +729,8 @@ async function storageSettings() {
     <div class="full help">For a NAS share over the network, not a USB drive plugged into this machine - those mount themselves automatically under /mnt/usb/&lt;name&gt; (see <code>nyabox storage list</code> on the server).</div>
     <div><label>Name (mounted at /mnt/&lt;name&gt;)</label><input name="st_name" pattern="[a-z0-9][a-z0-9_]{0,30}" placeholder="nas" required></div>
     <div><label>Server address</label><input name="st_server" placeholder="192.168.1.110" required></div>
-    <div><label>Share name</label><input name="st_share" placeholder="Videos" required></div>
+    <div><label>Share name</label><input name="st_share" placeholder="Videos" required>
+      <div class="help">Just the share itself (e.g. "Videos"), or add a subfolder with a slash (e.g. "Videos/Anime") to mount only that folder.</div></div>
     <div><label>Username (empty = guest)</label><input name="st_user" autocomplete="off"></div>
     <div><label>Password</label><input type="password" name="st_pass" autocomplete="new-password"></div>
     <div><label>SMB version</label><select name="st_vers">

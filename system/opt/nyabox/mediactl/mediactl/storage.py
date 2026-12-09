@@ -69,16 +69,24 @@ def list_shares() -> list[dict]:
 def _test_smb(server: str, share: str, username: str, password: str, smb_version: str) -> None:
     if not shutil.which("smbclient"):
         return  # no smbclient in this image build - skip the preflight rather than block adding
+    # `share` may be "name/sub/folder" - the kernel cifs client happily mounts a subdirectory of a
+    # share that way (what storage.sh's `what="//$SERVER/$SHARE"` relies on), but smbclient's own
+    # tree-connect only ever takes the share's own name - treating the whole thing as one would try
+    # to connect to a share literally named "name/sub/folder", which doesn't exist
+    # (NT_STATUS_BAD_NETWORK_NAME). Connect to just the share, then `-D` into the subdirectory.
+    top_share, _, subdir = share.partition("/")
     fd, authfile = tempfile.mkstemp()
     try:
         os.chmod(authfile, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(f"username={username or 'guest'}\npassword={password}\n")
+        cmd = ["smbclient", f"//{server}/{top_share}", "-A", authfile,
+               "-m", _SMBCLIENT_PROTOCOL.get(smb_version, "SMB3")]
+        if subdir:
+            cmd += ["-D", subdir]
+        cmd += ["-c", "quit"]
         try:
-            r = subprocess.run(
-                ["smbclient", f"//{server}/{share}", "-A", authfile, "-m",
-                 _SMBCLIENT_PROTOCOL.get(smb_version, "SMB3"), "-c", "quit"],
-                capture_output=True, text=True, timeout=10)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         except subprocess.TimeoutExpired as e:
             raise StorageError(f"{server} didn't respond in time") from e
         except OSError as e:
@@ -97,7 +105,7 @@ def add_smb_share(name: str, server: str, share: str, username: str, password: s
     if (STORAGE_DIR / f"{name}.conf").exists():
         raise StorageError(f"'{name}' already exists")
     server = _safe(server, "server address")
-    share = _safe(share, "share name")
+    share = _safe(share, "share name").strip("/")  # "Share/sub/folder/" -> "Share/sub/folder"
     if smb_version not in SMB_VERSIONS:
         raise StorageError(f"smb_version must be one of {', '.join(SMB_VERSIONS)}")
     if "\n" in username or "\n" in password:
