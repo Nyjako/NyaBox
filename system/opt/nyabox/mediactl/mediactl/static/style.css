@@ -93,6 +93,15 @@ tr:hover td { background: color-mix(in srgb, var(--panel2) 50%, transparent); }
   margin-top: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.3); }
 #toast div.bad { border-color: var(--bad); }
 .empty { text-align: center; color: var(--muted); padding: 26px; }
+
+.crumbs a { color: var(--text); }
+.crumbs a:hover { color: var(--accent); }
+.filelist { display: flex; flex-direction: column; gap: 1px; }
+.fitem { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 7px; }
+.fitem.fdir { cursor: pointer; }
+.fitem.fdir:hover { background: var(--panel2); }
+.ficon { width: 18px; text-align: center; flex: none; }
+.fname { overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   main { padding: 12px; } .top { padding: 8px 12px; gap: 8px; } .grid.wide { grid-template-columns: 1fr; }
   .hide-sm { display: none; }

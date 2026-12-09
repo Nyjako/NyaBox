@@ -506,6 +506,52 @@ views.downloads = async () => {
   });
 };
 
+// ---------------------------------------------------------------- file browser
+const FILE_ICONS = { dir: "📁", video: "🎬", audio: "🎵", image: "🖼️", archive: "🗜️", subtitle: "💬", file: "📄" };
+const FILE_EXT = {
+  mkv: "video", mp4: "video", avi: "video", mov: "video", webm: "video", ts: "video", m2ts: "video",
+  wmv: "video", mpg: "video", mpeg: "video", flv: "video", m4v: "video",
+  mp3: "audio", flac: "audio", aac: "audio", ogg: "audio", wav: "audio", m4a: "audio",
+  jpg: "image", jpeg: "image", png: "image", gif: "image", webp: "image", bmp: "image", svg: "image",
+  zip: "archive", rar: "archive", "7z": "archive", tar: "archive", gz: "archive",
+  srt: "subtitle", ass: "subtitle", ssa: "subtitle", vtt: "subtitle", sub: "subtitle",
+};
+const fileIcon = (name, isDir) => FILE_ICONS[isDir ? "dir" : FILE_EXT[name.split(".").pop().toLowerCase()]] || FILE_ICONS.file;
+
+let browseState = { path: "/srv" };
+views.browse = async () => {
+  main.innerHTML = `
+  <div class="card">
+    <div class="row">
+      <input id="bpath" placeholder="/srv/media" style="flex:1">
+      <button id="bgo">Go</button>
+    </div>
+    <div id="bcrumbs" class="muted small row" style="margin-top:10px"></div>
+  </div>
+  <div class="card"><div id="blist" class="filelist"></div></div>`;
+  folderInput($("#bpath"));
+  $("#bgo").onclick = () => load($("#bpath").value || "/srv");
+  $("#bpath").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); load($("#bpath").value || "/srv"); } });
+
+  async function load(path) {
+    let d;
+    try { d = await api(`/api/browse?path=${encodeURIComponent(path)}`); }
+    catch (e) { $("#blist").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+    browseState.path = d.path;
+    $("#bpath").value = d.path;
+    const parts = d.path.split("/").filter(Boolean);
+    let acc = "";
+    const crumbs = parts.map((p) => { acc += "/" + p; return `<a href="#" data-p="${esc(acc)}">${esc(p)}</a>`; });
+    $("#bcrumbs").innerHTML = `<span class="crumbs">/ ${crumbs.join(" / ")}</span>`;
+    $$("#bcrumbs a").forEach((a) => (a.onclick = (e) => { e.preventDefault(); load(a.dataset.p); }));
+    $("#blist").innerHTML = d.entries.length ? d.entries.map((e) => `<div class="fitem${e.dir ? " fdir" : ""}" ${e.dir ? `data-dir="${esc(d.path + "/" + e.name)}"` : ""}>
+      <span class="ficon">${fileIcon(e.name, e.dir)}</span><span class="fname">${esc(e.name)}</span></div>`).join("")
+      : `<div class="empty">Empty folder.</div>`;
+    $$("#blist [data-dir]").forEach((el) => (el.onclick = () => load(el.dataset.dir)));
+  }
+  await load(browseState.path);
+};
+
 // ---------------------------------------------------------------- settings
 views.settings = async () => {
   const s = await api("/api/settings");

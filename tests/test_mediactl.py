@@ -614,3 +614,37 @@ def test_smb_protocol_mapped_to_smbclient_dialect(monkeypatch):
         proto = argv[argv.index("-m") + 1]
         assert proto == storage._SMBCLIENT_PROTOCOL[vers]
         assert "." not in proto  # the old bug: f"SMB{vers}" produced e.g. "SMB2.1", which smbclient rejects
+
+
+def test_browse_lists_dirs_and_files(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    (tmp_path / "Shows").mkdir()
+    (tmp_path / "movie.mkv").write_text("x")
+    (tmp_path / ".hidden").mkdir()
+
+    r = client.get(f"/api/browse?path={tmp_path}")
+    assert r.status_code == 200
+    entries = {(e["name"], e["dir"]) for e in r.json()["entries"]}
+    assert ("Shows", True) in entries
+    assert ("movie.mkv", False) in entries
+    assert not any(name.startswith(".") for name, _ in entries)
+
+
+def test_browse_rejects_paths_outside_allowed_roots(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.get("/api/browse?path=/etc")
+    assert r.status_code == 400
+
+
+def test_browse_404s_on_a_file(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    f = tmp_path / "video.mkv"
+    f.write_text("x")
+
+    r = client.get(f"/api/browse?path={f}")
+    assert r.status_code == 404

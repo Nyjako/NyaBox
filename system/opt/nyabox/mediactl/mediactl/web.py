@@ -690,6 +690,20 @@ def dirs(path: str = "/srv/media"):
     return {"path": p, "dirs": names, "exists": True}
 
 
+@app.get("/api/browse", dependencies=[Depends(auth)])
+def browse(path: str = "/srv"):
+    p = _check_dir(path)
+    if not os.path.isdir(p):
+        raise HTTPException(404, "not a folder")
+    try:
+        entries = [{"name": e.name, "dir": e.is_dir()} for e in os.scandir(p)
+                   if not e.name.startswith((".", "@", "#"))]
+    except OSError as e:
+        raise HTTPException(400, str(e)) from e
+    entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
+    return {"path": p, "entries": entries}
+
+
 @app.get("/api/settings", dependencies=[Depends(auth)])
 def get_settings():
     s = db.get_settings()

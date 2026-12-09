@@ -21,7 +21,7 @@
   your choice in Settings → Encoding). It verifies every result, keeps originals for 7 days, pauses
   while someone watches, and can be paused by hand or restricted to a time window (e.g. only overnight)
   from the dashboard's Queue page.
-- **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings, disk health, live logs, power off/reboot/update
+- **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings, disk health, live logs, power off/reboot/update, a simple file browser for anything under /srv or /mnt
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.
 - **Remote access** via `nyabox vpn`: dials out to a WireGuard relay (e.g. a cheap cloud VPS) so you can reach it from outside even without a static IP or port forwarding.
