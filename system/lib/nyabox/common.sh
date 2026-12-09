@@ -83,6 +83,11 @@ ensure_conf() {
     install -d -m 700 "$ETC_DIR" "$ETC_DIR/storage" "$ETC_DIR/hooks/pre-up.d" "$ETC_DIR/hooks/post-up.d"
     [[ -f $CONF ]] || install -m 600 "$MS_SHARE/nyabox.conf.default" "$CONF"
     [[ -f $ETC_DIR/versions.env ]] || install -m 644 "$MS_SHARE/versions.env.default" "$ETC_DIR/versions.env"
+    # Dashboard's power off/reboot/update buttons write an action word here (see power.sh); has to
+    # pre-exist so Docker can bind-mount it as a file (see compose.yaml) instead of a directory, and
+    # has to be writable by the web container's uid, same as .env.
+    [[ -f $ETC_DIR/power-request ]] || install -m 600 /dev/null "$ETC_DIR/power-request"
+    media_chown "$ETC_DIR/power-request"
 }
 
 load_conf() {

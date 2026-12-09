@@ -21,7 +21,7 @@
   your choice in Settings → Encoding). It verifies every result, keeps originals for 7 days, pauses
   while someone watches, and can be paused by hand or restricted to a time window (e.g. only overnight)
   from the dashboard's Queue page.
-- **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings, disk health, live logs
+- **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings, disk health, live logs, power off/reboot/update
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.
 - **Remote access** via `nyabox vpn`: dials out to a WireGuard relay (e.g. a cheap cloud VPS) so you can reach it from outside even without a static IP or port forwarding.
@@ -252,7 +252,9 @@ sudo nyabox self-update     # git pull --ff-only, deploy.sh /, nyabox apply
 sudo nyabox update          # newer container images (Jellyfin is pinned in /etc/nyabox/versions.env)
 ```
 
-`self-update` never touches your config (`/etc/nyabox`) or data (`/srv`). To try changes without pushing, use `SSH_PORT=22 scripts/vm-sync.sh media@nyabox.local` from your PC.
+`self-update` never touches your config (`/etc/nyabox`) or data (`/srv`). To try changes without pushing, use `SSH_PORT=22 scripts/vm-sync.sh nyabox@nyabox.local` from your PC.
+
+The dashboard's Settings page also has power off, reboot and update buttons - "update" runs the same `self-update` above and shows whether it succeeded once the stack comes back.
 
 ## Commands
 
@@ -265,6 +267,7 @@ nyabox firewall status|apply|off|open|close|show
 nyabox vpn setup|status|up|down|apply|edit
 nyabox qbit password|url|logs
 nyabox update | self-update | test-hw | install | compose <args>
+nyabox power poweroff|reboot|update
 ```
 
 ## How the encoder protects your files

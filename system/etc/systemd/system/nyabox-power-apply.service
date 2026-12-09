@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply a power off/reboot/update request queued by the dashboard
+
+[Service]
+Type=oneshot
+# "update" runs a full self-update (git pull, redeploy, restart the stack) - give it the same
+# generous budget nyabox.service gets for a first-start image pull.
+TimeoutStartSec=30min
+ExecStart=/usr/local/bin/nyabox power apply

@@ -35,6 +35,7 @@ def web_client(tmp_path, monkeypatch):
     monkeypatch.setenv("NYABOX_MOUNT_ROOT", str(tmp_path / "mnt"))
     monkeypatch.setenv("NYABOX_JELLYFIN_LOG_DIR", str(tmp_path / "jellyfin_logs"))
     monkeypatch.setenv("NYABOX_QBIT_LOG", str(tmp_path / "qbit" / "qbittorrent.log"))
+    monkeypatch.setenv("NYABOX_POWER_REQUEST", str(tmp_path / "power-request"))
     for m in [m for m in sys.modules if m.startswith("mediactl")]:
         del sys.modules[m]
     from fastapi.testclient import TestClient
@@ -544,3 +545,46 @@ def test_logs_qbittorrent_reads_its_own_log_path(web_client):
 
     r = client.get("/api/logs/qbittorrent")
     assert r.json()["text"] == "qbit started\n"
+
+
+def test_power_rejects_unknown_action(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/power", json={"action": "nope"})
+    assert r.status_code == 400
+
+
+def test_power_unavailable_without_the_request_file(web_client):
+    # the file only exists on a system where ensure_conf has run and nyabox-power-watch.path is
+    # wired up (see power.sh) - without it there's no host side to apply the request.
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/power", json={"action": "reboot"})
+    assert r.status_code == 503
+
+
+def test_power_writes_the_request_file(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    req_file = web.POWER_REQUEST_FILE
+    req_file.parent.mkdir(parents=True, exist_ok=True)
+    req_file.touch()
+
+    r = client.post("/api/power", json={"action": "reboot"})
+    assert r.status_code == 200
+    assert req_file.read_text() == "reboot"
+
+
+def test_power_update_sets_running_state_immediately(web_client):
+    # the host (power.sh) also records this once it actually starts, but the dashboard shouldn't
+    # have to wait for that round trip just to show "updating..." right after the click.
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    req_file = web.POWER_REQUEST_FILE
+    req_file.parent.mkdir(parents=True, exist_ok=True)
+    req_file.touch()
+    assert client.get("/api/update").json() == {}
+
+    r = client.post("/api/power", json={"action": "update"})
+    assert r.status_code == 200
+    assert client.get("/api/update").json()["running"] is True

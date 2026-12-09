@@ -549,6 +549,14 @@ views.settings = async () => {
   <div class="row" style="margin-top:14px"><button class="primary" type="submit">Save settings</button><span class="spacer"></span>
     <button type="button" id="lo">Log out</button></div>
   </form>
+  <div class="card" style="margin-top:14px"><h2>System</h2>
+    <div class="row">
+      <button type="button" id="sysUpdate">Check for updates</button><span class="spacer"></span>
+      <button type="button" id="sysReboot">Reboot</button>
+      <button type="button" class="danger" id="sysPoweroff">Power off</button>
+    </div>
+    <div id="sysUpdateOut" class="muted small" style="margin-top:8px"></div>
+  </div>
   <form id="af" class="card" style="margin-top:14px"><h2>Account</h2><div class="form">
     <div><label>New dashboard password</label><input type="password" name="admin_password" autocomplete="new-password" placeholder="leave empty to keep it"></div>
     <div><label>qBittorrent username</label><input name="qbit_username" value="${esc(s._qbit_user)}" autocomplete="username"></div>
@@ -583,7 +591,37 @@ views.settings = async () => {
     views.settings();
   };
   $("#lo").onclick = () => api("/api/logout", { method: "POST" }).then(showLogin);
+  $("#sysPoweroff").onclick = () => confirm("Power off the server now? Everyone loses access until you turn it back on.") &&
+    requestPower("poweroff", "Powering off…");
+  $("#sysReboot").onclick = () => confirm("Reboot the server now? It'll be unreachable for a minute or two.") &&
+    requestPower("reboot", "Rebooting…");
+  $("#sysUpdate").onclick = () => confirm("Update NyaBox now? This pulls the latest version and restarts the stack - a minute or two of downtime.") &&
+    requestPower("update", "Update started…").then(() => pollUpdate());
+  pollUpdate();
 };
+
+async function requestPower(action, okMsg) {
+  return act(() => api("/api/power", { method: "POST", body: { action } }), okMsg);
+}
+
+// Shows the result of the last update, even if the page was reloaded while it was running.
+async function pollUpdate() {
+  const out = $("#sysUpdateOut");
+  for (;;) {
+    let r;
+    try { r = await api("/api/update"); } catch { return; }
+    if (view !== "settings" || !$("#sysUpdateOut")) return;
+    if (!r || !r.running) {
+      if (r && r.started) {
+        $("#sysUpdateOut").innerHTML = r.ok === false ? `<span class="err">Update failed: ${esc((r.message || "").slice(-500))}</span>`
+          : r.ok ? "Last update finished - the stack may still be restarting." : "";
+      }
+      return;
+    }
+    if (out) out.textContent = "Updating… (git pull, redeploy, restart - this can take a minute or two)";
+    await new Promise((res) => setTimeout(res, 3000));
+  }
+}
 
 // ---------------------------------------------------------------- qBittorrent settings card
 async function qbitSettings() {

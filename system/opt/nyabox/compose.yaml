@@ -79,6 +79,9 @@ services:
       - /etc/nyabox/.env:/etc/nyabox/.env   # the dashboard's "change password" writes here directly
       - /etc/nyabox/storage:/etc/nyabox/storage   # the dashboard's "add network drive" writes here;
                                                    # nyabox-storage-watch.path mounts it on the host
+      - /etc/nyabox/power-request:/etc/nyabox/power-request   # the dashboard's power off/reboot/update
+                                                                # buttons write here; nyabox-power-watch.path
+                                                                # runs it on the host
     ports:
       - "${DASHBOARD_PORT}:8000"
     depends_on: [jellyfin, qbittorrent]

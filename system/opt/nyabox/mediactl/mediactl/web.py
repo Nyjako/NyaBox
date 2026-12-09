@@ -409,6 +409,35 @@ def benchmark_status():
     return db.get_state("benchmark", {})
 
 
+# ------------------------------------------------------------------ power (off/reboot/update)
+# This container can't power the host or replace itself - no CAP_SYS_BOOT, own mount/pid namespace.
+# So, same pattern as storage.py: write the requested action into a file bind-mounted from the
+# host (see compose.yaml); nyabox-power-watch.path notices and runs it as root for real.
+POWER_REQUEST_FILE = Path(os.environ.get("NYABOX_POWER_REQUEST", "/etc/nyabox/power-request"))
+POWER_ACTIONS = ("poweroff", "reboot", "update")
+
+
+class PowerReq(BaseModel):
+    action: str
+
+
+@app.post("/api/power", dependencies=[Depends(auth)])
+def request_power(req: PowerReq):
+    if req.action not in POWER_ACTIONS:
+        raise HTTPException(400, "action must be poweroff, reboot or update")
+    if not POWER_REQUEST_FILE.exists():
+        raise HTTPException(503, "not available on this system (needs nyabox-power-watch.path - try nyabox self-update)")
+    if req.action == "update":
+        db.set_state("update", {"running": True, "started": time.time()})
+    POWER_REQUEST_FILE.write_text(req.action)
+    return {"ok": True}
+
+
+@app.get("/api/update", dependencies=[Depends(auth)])
+def update_status():
+    return db.get_state("update", {})
+
+
 # ------------------------------------------------------------------ trash
 @app.get("/api/trash", dependencies=[Depends(auth)])
 def trash():

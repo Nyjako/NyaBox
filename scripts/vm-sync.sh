@@ -2,8 +2,8 @@
 # Push your working copy into a running VM (or the real server) and apply it - no ISO rebuild.
 #
 #   scripts/vm-sync.sh                     live VM (root, ISO built with --dev-key)
-#   scripts/vm-sync.sh media@localhost     installed VM (your user, asks for the sudo password)
-#   SSH_PORT=22 scripts/vm-sync.sh media@nyabox.local     the real server
+#   scripts/vm-sync.sh nyabox@localhost     installed VM (your user, asks for the sudo password)
+#   SSH_PORT=22 scripts/vm-sync.sh nyabox@nyabox.local     the real server
 #
 # What happens: rsync repo -> /opt/nyabox/src, then deploy.sh / + `nyabox apply`
 # (which rebuilds the dashboard container if its code changed).

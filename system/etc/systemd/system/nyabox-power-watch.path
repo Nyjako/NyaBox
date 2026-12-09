@@ -1,0 +1,14 @@
+[Unit]
+Description=Watch for a power off/reboot/update request from the dashboard
+# nyabox.service's ExecStartPre (storage apply) isn't involved here, but the file this watches
+# is only created by ensure_conf, which ensure_runtime (called from `nyabox up`) runs first.
+After=nyabox.service
+
+[Path]
+# The file always exists (Docker needs it to, to bind-mount it into the web container); the
+# dashboard overwrites its content with an action word, which is what fires this.
+PathChanged=/etc/nyabox/power-request
+Unit=nyabox-power-apply.service
+
+[Install]
+WantedBy=multi-user.target

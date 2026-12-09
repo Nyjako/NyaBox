@@ -195,6 +195,49 @@ check "tunnel subnet added to LAN_SUBNETS" grep -qx 'LAN_SUBNETS="auto 10.66.0.0
 check "re-apply doesn't duplicate the subnet" grep -qx 'LAN_SUBNETS="auto 10.66.0.0/24"' "$ETC_DIR/nyabox.conf"
 check "status after setup" bash -c "'$MS' vpn status 2>&1 | grep -q '203.0.113.5:51820'"
 
+echo "== power (poweroff/reboot/update, requested from the dashboard)"
+(source "$MS_LIB/common.sh"; ensure_conf)
+check "power-request file created by ensure_conf" test -f "$ETC_DIR/power-request"
+check "apply is a no-op when nothing is queued" "$MS" power apply
+printf 'poweroff' > "$ETC_DIR/power-request"
+check "apply runs the queued action" "$MS" power apply
+check "power-request cleared after apply" bash -c "[[ ! -s '$ETC_DIR/power-request' ]]"
+printf 'mystery' > "$ETC_DIR/power-request"
+check "unknown queued action warns, doesn't fail" bash -c "'$MS' power apply 2>&1 | grep -qi unknown"
+check "bad power subcommand rejected" bash -c "! '$MS' power bogus >/dev/null 2>&1"
+
+# power_update shells out to `$0 self-update` - stand in a fake nyabox for that one call (via
+# bash -c's own $0 trick) so this can check the db bookkeeping without a real git checkout.
+FAKENYA=$T/fake-nyabox.sh
+cat > "$FAKENYA" <<'EOF'
+#!/usr/bin/env bash
+[[ $1 == self-update ]] || exit 1
+if [[ -n ${FAKE_UPDATE_FAIL:-} ]]; then echo "boom: no git remote set"; exit 1; fi
+echo "already up to date"
+EOF
+chmod +x "$FAKENYA"
+out=$(bash -c 'source "$MS_LIB/common.sh"; source "$MS_LIB/power.sh"; power_update' "$FAKENYA" 2>&1)
+check "power_update prints the (fake) self-update output" grep -q "already up to date" <<<"$out"
+state=$(python3 -c "
+import sqlite3
+print(sqlite3.connect('$DATA_DIR/mediactl/mediactl.db').execute(\"SELECT value FROM settings WHERE key='_state:update'\").fetchone()[0])
+")
+check "db: update success recorded" python3 -c "
+import json
+s = json.loads('''$state''')
+assert s['running'] is False and s['ok'] is True, s
+"
+FAKE_UPDATE_FAIL=1 bash -c 'source "$MS_LIB/common.sh"; source "$MS_LIB/power.sh"; power_update' "$FAKENYA" >/dev/null 2>&1
+state=$(python3 -c "
+import sqlite3
+print(sqlite3.connect('$DATA_DIR/mediactl/mediactl.db').execute(\"SELECT value FROM settings WHERE key='_state:update'\").fetchone()[0])
+")
+check "db: update failure recorded, message kept" python3 -c "
+import json
+s = json.loads('''$state''')
+assert s['running'] is False and s['ok'] is False and 'no git remote' in s['message'], s
+"
+
 echo "== build.sh"
 for f in "$REPO"/system/bin/*; do
     b=$(basename "$f")
