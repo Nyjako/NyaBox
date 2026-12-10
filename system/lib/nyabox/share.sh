@@ -58,6 +58,7 @@ share_write_smb_conf() {
     disable spoolss = yes
     log file = /var/log/samba/log.%m
     max log size = 100
+    log level = 2
 
 [nyabox]
     path = $SHARE_ROOT
