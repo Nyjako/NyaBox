@@ -232,6 +232,80 @@ def test_failed_encode_keeps_original(env, monkeypatch, tmp_path):
     assert not list(Path(db.get_settings()["scratch_dir"]).glob("*.mkv"))
 
 
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+def test_run_job_fails_cleanly_when_scratch_has_no_room(env, monkeypatch):
+    from mediactl import db, encoder, scanner
+    src = env / "x.mkv"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
+    scanner.scan()
+    scanner.queue_paths([str(src)])
+    job = db.q1("SELECT * FROM jobs WHERE status='queued'")
+    scratch_dir = Path(db.get_settings()["scratch_dir"])
+
+    real_disk_usage = shutil.disk_usage
+
+    def fake_disk_usage(path):
+        u = real_disk_usage(path)
+        return u._replace(free=0) if Path(path) == scratch_dir else u
+    monkeypatch.setattr(encoder.shutil, "disk_usage", fake_disk_usage)
+
+    encoder.run_job(job, db.get_settings(), should_pause=lambda: False)
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (job["id"],))
+    assert row["status"] == "failed" and "not enough free space" in row["message"]
+    assert src.exists() and os.path.getsize(src) > 0
+    assert not list(scratch_dir.glob("*.mkv"))
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+def test_run_job_fails_cleanly_when_destination_has_no_room(env, monkeypatch):
+    # scratch itself has plenty of room, but it's on a different filesystem from the library
+    # (e.g. local scratch + NAS library) - the final swap needs a real copy there, so that side
+    # needs checking too, before running the whole encode only to fail at the very last step.
+    from mediactl import db, encoder, scanner
+    src = env / "x.mkv"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
+    scanner.scan()
+    scanner.queue_paths([str(src)])
+    job = db.q1("SELECT * FROM jobs WHERE status='queued'")
+
+    monkeypatch.setattr(encoder, "_same_fs", lambda a, b: False)
+    real_disk_usage = shutil.disk_usage
+
+    def fake_disk_usage(path):
+        u = real_disk_usage(path)
+        return u._replace(free=0) if Path(path) == src.parent else u
+    monkeypatch.setattr(encoder.shutil, "disk_usage", fake_disk_usage)
+
+    encoder.run_job(job, db.get_settings(), should_pause=lambda: False)
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (job["id"],))
+    assert row["status"] == "failed" and "not enough free space" in row["message"]
+    assert src.exists() and os.path.getsize(src) > 0
+    assert not list(Path(db.get_settings()["scratch_dir"]).glob("*.mkv"))
+
+
+def test_install_output_cleans_up_partial_on_cross_fs_copy_failure(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ROOT / "system/opt/nyabox/mediactl"))
+    for m in [m for m in sys.modules if m.startswith("mediactl")]:
+        del sys.modules[m]
+    from mediactl import encoder
+
+    src = tmp_path / "orig.mkv"
+    src.write_bytes(b"original content")
+    tmp = tmp_path / "encoded.mkv"
+    tmp.write_bytes(b"encoded content")
+    monkeypatch.setattr(encoder, "_same_fs", lambda a, b: False)  # force the copy path
+
+    def boom(*_a, **_kw):
+        raise OSError("disk full")
+    monkeypatch.setattr(encoder.shutil, "copyfile", boom)
+
+    with pytest.raises(OSError):
+        encoder.install_output(str(tmp), str(src), {"keep_originals_days": 7, "library_roots": [str(tmp_path)]})
+
+    assert src.read_bytes() == b"original content"  # untouched
+    assert not Path(f"{src}.mediactl-partial").exists()  # no stray partial left behind
+
+
 # ------------------------------------------------------------------ dashboard auth / credentials
 def test_login_with_default_password_flags_must_change(web_client):
     client, _web, _env_file, _rij = web_client

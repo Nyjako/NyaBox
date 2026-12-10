@@ -160,10 +160,15 @@ def install_output(tmp: str, src: str, settings: dict) -> str:
     if final != src and os.path.exists(final):
         raise EncodeError(f"{os.path.basename(final)} already exists next to the source")
     staging = final + ".mediactl-partial"
-    if _same_fs(tmp, src):
-        os.replace(tmp, staging)
-    else:
-        shutil.copyfile(tmp, staging)
+    try:
+        if _same_fs(tmp, src):
+            os.replace(tmp, staging)
+        else:
+            shutil.copyfile(tmp, staging)
+    except Exception:
+        if os.path.exists(staging):
+            os.remove(staging)
+        raise
     trashed = None
     try:
         trashed = move_to_trash(src, settings)
@@ -206,6 +211,12 @@ def run_job(job: dict, settings: dict, should_pause: Callable[[], bool]) -> None
         if shutil.disk_usage(scratch).free < size_before * 1.1:
             raise EncodeError(f"not enough free space in {scratch}")
         tmp = str(scratch / f"job{jid}.mkv")
+        # install_output() only needs a cheap rename when scratch and the source share a
+        # filesystem; otherwise the final swap is a real copy (e.g. local scratch, NAS library),
+        # which needs its own room on the destination - check that up front too, rather than
+        # running the whole encode only to fail at the very last step.
+        if not _same_fs(tmp, src) and shutil.disk_usage(os.path.dirname(src)).free < size_before * 1.1:
+            raise EncodeError(f"not enough free space in {os.path.dirname(src)}")
         if settings["encoder"] == "qsv" and not os.path.exists(RENDER_DEVICE):
             settings = dict(settings, encoder="x265")
             log.warning("no %s (no Intel GPU / VM): encoding job %s with x265 on the CPU", RENDER_DEVICE, jid)
