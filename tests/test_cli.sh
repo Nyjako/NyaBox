@@ -294,7 +294,7 @@ PATHS=(
 EOF
 "$MS" share apply >/dev/null 2>&1
 check "smb.conf points at the combined share root" grep -qx "    path = $DATA_DIR/share" "$SMB_CONF"
-check "smb.conf forces the dedicated share user" grep -q 'force user = nyabox-share' "$SMB_CONF"
+check "smb.conf forces the dedicated share user" grep -q 'force user = nyabox' "$SMB_CONF"
 U1=$UNIT_DIR/$(systemd-escape --path --suffix=mount "$DATA_DIR/share/$(basename "$SRC1")")
 U2=$UNIT_DIR/$(systemd-escape --path --suffix=mount "$DATA_DIR/share/$(basename "$SRC2")")
 check "mount unit written for first folder" grep -qx "What=$SRC1" "$U1"

@@ -179,10 +179,9 @@ USB drives you plug in get mounted at `/mnt/usb/<label>` automatically. NTFS and
 The dashboard can go the other way too: pick any combination of local and mounted folders
 (`/srv/media`, a NAS share you've mounted at `/mnt/nas_kacper_anime`, a USB drive, ...) and they
 show up to other devices on your LAN as one SMB share, each folder appearing under its own name
-(so `/mnt/nas_kacper_anime` shows up as `nas_kacper_anime`). Connect as `nyabox-share` with the
-dashboard's own password (the dashboard itself is password-only, no username to reuse) - Windows:
-`\\<server-ip>\nyabox`, macOS/Linux: `smb://<server-ip>/nyabox`. It's read-write and off by
-default; a change in Settings reaches Samba in a second or two, no restart needed.
+(so `/mnt/nas_kacper_anime` shows up as `nas_kacper_anime`). Connect with this dashboard's own
+login - Windows: `\\<server-ip>\nyabox`, macOS/Linux: `smb://<server-ip>/nyabox`. It's read-write
+and off by default; a change in Settings reaches Samba in a second or two, no restart needed.
 
 ```bash
 nyabox share status   # on/off and what's currently shared
