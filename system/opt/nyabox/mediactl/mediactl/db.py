@@ -59,15 +59,18 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
 CREATE TABLE IF NOT EXISTS trash (
     id INTEGER PRIMARY KEY AUTOINCREMENT, original_path TEXT, trash_path TEXT,
-    size INTEGER, created REAL
+    size INTEGER, size_after INTEGER, created REAL
 );
 """
 
 _local = threading.local()
 
-# Columns added to `files` after its initial release: CREATE TABLE IF NOT EXISTS above only
-# covers a brand-new DB, so an on-disk DB from an earlier version needs an explicit ALTER TABLE.
-_MIGRATIONS = ["ALTER TABLE files ADD COLUMN fps REAL"]
+# Columns added after initial release: CREATE TABLE IF NOT EXISTS above only covers a brand-new
+# DB, so an on-disk DB from an earlier version needs an explicit ALTER TABLE.
+_MIGRATIONS = [
+    "ALTER TABLE files ADD COLUMN fps REAL",
+    "ALTER TABLE trash ADD COLUMN size_after INTEGER",
+]
 
 
 def _migrate(c: sqlite3.Connection) -> None:

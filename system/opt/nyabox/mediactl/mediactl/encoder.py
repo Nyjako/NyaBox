@@ -136,7 +136,7 @@ def library_root_for(path: str, roots: list[str]) -> str:
     return best or os.path.dirname(path)
 
 
-def move_to_trash(path: str, settings: dict) -> str | None:
+def move_to_trash(path: str, settings: dict, size_after: int | None = None) -> str | None:
     if settings["keep_originals_days"] <= 0:
         os.remove(path)
         return None
@@ -149,13 +149,16 @@ def move_to_trash(path: str, settings: dict) -> str | None:
     if dest.exists():
         dest = dest.with_name(f"{dest.stem}.{int(time.time())}{dest.suffix}")
     shutil.move(path, dest)
-    db.ex("INSERT INTO trash(original_path,trash_path,size,created) VALUES(?,?,?,?)",
-          (path, str(dest), dest.stat().st_size, time.time()))
+    db.ex("INSERT INTO trash(original_path,trash_path,size,size_after,created) VALUES(?,?,?,?,?)",
+          (path, str(dest), dest.stat().st_size, size_after, time.time()))
     return str(dest)
 
 
 def install_output(tmp: str, src: str, settings: dict) -> str:
     """Put the encoded file in place of `src`. Returns the final path."""
+    # Recorded on the trash row too (not just the job row) so the % saved for a kept original
+    # survives clearing the encode history, which deletes the job row but not the trash one.
+    size_after = os.path.getsize(tmp)
     final = str(Path(src).with_suffix(".mkv"))
     if final != src and os.path.exists(final):
         raise EncodeError(f"{os.path.basename(final)} already exists next to the source")
@@ -171,7 +174,7 @@ def install_output(tmp: str, src: str, settings: dict) -> str:
         raise
     trashed = None
     try:
-        trashed = move_to_trash(src, settings)
+        trashed = move_to_trash(src, settings, size_after)
         os.replace(staging, final)
     except Exception:
         # roll back: restore the original if we moved it

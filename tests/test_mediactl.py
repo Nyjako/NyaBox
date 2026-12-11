@@ -132,6 +132,24 @@ def test_migration_adds_fps_column(tmp_path, monkeypatch):
     assert db.q1("SELECT fps FROM files WHERE path='x'")["fps"] == 23.976
 
 
+def test_migration_adds_trash_size_after_column(tmp_path, monkeypatch):
+    """An on-disk DB from before trash.size_after existed should get it via ALTER TABLE too."""
+    monkeypatch.setenv("MEDIACTL_DATA", str(tmp_path / "data"))
+    for m in [m for m in sys.modules if m.startswith("mediactl")]:
+        del sys.modules[m]
+    from mediactl import db
+    db._local.__dict__.clear()
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    old = sqlite3.connect(tmp_path / "data" / "mediactl.db")
+    old.execute("""CREATE TABLE trash (id INTEGER PRIMARY KEY AUTOINCREMENT, original_path TEXT,
+        trash_path TEXT, size INTEGER, created REAL)""")
+    old.execute("INSERT INTO trash(original_path, trash_path, size, created) VALUES ('x', 'y', 100, 0)")
+    old.commit()
+    old.close()
+    rows = db.q("SELECT * FROM trash")
+    assert rows[0]["original_path"] == "x" and rows[0]["size_after"] is None
+
+
 def test_time_window():
     from mediactl.worker import in_window
     night = {"schedule_mode": "window", "window_start": "22:00", "window_end": "07:00"}
@@ -183,6 +201,9 @@ def test_scan_encode_restore(env):
     assert db.q1("SELECT codec FROM files WHERE path=?", (str(out),))["codec"] == "hevc"
     trash = db.q1("SELECT * FROM trash")
     assert Path(trash["trash_path"]).exists() and ".mediactl-trash" in trash["trash_path"]
+    # Recorded on the trash row itself (not just the job row), so the % saved still shows even
+    # after the encode history is cleared.
+    assert trash["size_after"] == job["size_after"] and 0 < trash["size_after"] < trash["size"]
 
     restored = encoder.restore_from_trash(trash["id"])
     assert restored == str(src) and src.exists() and not out.exists()

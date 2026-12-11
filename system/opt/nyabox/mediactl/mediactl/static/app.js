@@ -359,6 +359,7 @@ views.library = async () => {
 // ---------------------------------------------------------------- queue / encoding
 let queueState = { offset: 0, limit: 100 };
 let trashSelected = new Set();
+let historyShown = false;
 views.queue = () => every(3000, async () => {
   const [d, tr] = await Promise.all([
     api(`/api/jobs?queued_offset=${queueState.offset}&queued_limit=${queueState.limit}`), api("/api/trash"),
@@ -396,29 +397,34 @@ views.queue = () => every(3000, async () => {
       <button id="qnext" ${queueState.offset + queueState.limit >= d.queued_total ? "disabled" : ""}>Next →</button>
     </div>` : '<div class="empty">Queue is empty. Pick files in <a href="#library">Library</a>.</div>'}
   </div>
-  <div class="card"><div class="row" style="margin-bottom:8px"><h2 style="margin:0">History</h2><span class="spacer"></span>
-    ${d.history.length ? '<button class="link" id="clr">clear</button>' : ""}</div>
-    ${d.history.length ? `<div class="table-wrap"><table><tr><th>File</th><th>Result</th><th class="num">Before</th><th class="num">After</th><th class="hide-sm">Finished</th><th></th></tr>
+  <div class="card"><div class="row" style="margin-bottom:8px">
+    <h2 style="margin:0">History <span class="muted small">${d.history.length}</span></h2><span class="spacer"></span>
+    ${d.history.length ? `<button class="link" id="histToggle">${historyShown ? "hide" : "show"}</button>` : ""}
+    ${historyShown && d.history.length ? '<button class="link" id="clr">clear</button>' : ""}</div>
+    ${!d.history.length ? '<div class="muted">Nothing encoded yet.</div>'
+      : !historyShown ? "" : `<div class="table-wrap"><table><tr><th>File</th><th>Result</th><th class="num">Before</th><th class="num">After</th><th class="hide-sm">Finished</th><th></th></tr>
     ${d.history.map((j) => `<tr>${pathCell(j.output_path || j.path)}
       <td><span class="pill ${statusPill[j.status] || ""}">${esc(j.status)}</span> <span class="muted small">${esc(j.message || "")}</span></td>
       <td class="num">${bytes(j.size_before)}</td><td class="num">${j.size_after ? bytes(j.size_after) : "–"}</td>
       <td class="muted small hide-sm">${ago(j.finished)}</td>
-      <td>${j.status !== "done" ? `<button class="link" data-retry="${j.id}">retry</button>` : ""}</td></tr>`).join("")}</table></div>`
-      : '<div class="muted">Nothing encoded yet.</div>'}
+      <td>${j.status !== "done" ? `<button class="link" data-retry="${j.id}">retry</button>` : ""}</td></tr>`).join("")}</table></div>`}
   </div>
   <div class="card"><div class="row" style="margin-bottom:8px">
     <h2 style="margin:0">Kept originals <span class="muted small">${tr.rows.length} files · ${bytes(tr.size)}</span></h2>
     <span class="spacer"></span>
     ${tr.rows.length ? `<button id="trestore" disabled>Restore selected</button><button class="danger" id="tdelsel" disabled>Delete selected</button>` : ""}
   </div>
-    ${tr.rows.length ? `<div class="table-wrap"><table><tr><th><input type="checkbox" id="tall" ${tr.rows.every((t) => trashSelected.has(t.id)) ? "checked" : ""}></th><th>Original</th><th class="hide-sm">Deleted in</th><th></th></tr>
-      ${tr.rows.map((t) => `<tr><td><input type="checkbox" data-tid="${t.id}" ${trashSelected.has(t.id) ? "checked" : ""}></td>${pathCell(t.original_path)}<td class="muted small hide-sm">${dur(t.expires - Date.now() / 1000)}</td>
+    ${tr.rows.length ? `<div class="table-wrap"><table><tr><th><input type="checkbox" id="tall" ${tr.rows.every((t) => trashSelected.has(t.id)) ? "checked" : ""}></th><th>Original</th><th class="num">Saved</th><th class="hide-sm">Deleted in</th><th></th></tr>
+      ${tr.rows.map((t) => `<tr><td><input type="checkbox" data-tid="${t.id}" ${trashSelected.has(t.id) ? "checked" : ""}></td>${pathCell(t.original_path)}
+        <td class="num">${t.size_after != null && t.size ? `${Math.round(100 * (1 - t.size_after / t.size))}% <span class="muted small">(${bytes(t.size - t.size_after)})</span>` : "–"}</td>
+        <td class="muted small hide-sm">${dur(t.expires - Date.now() / 1000)}</td>
         <td style="white-space:nowrap"><button class="link" data-restore="${t.id}">restore</button>
         <button class="link danger" data-tdel="${t.id}">delete now</button></td></tr>`).join("")}</table></div>`
       : '<div class="muted small">Originals of encoded files are kept here for the number of days set in Settings.</div>'}
   </div>`;
   $("#pz").onclick = () => act(() => api("/api/encoding/pause", { method: "POST", body: { paused: !d.encoding_paused } })).then(views.queue);
   $("#clr") && ($("#clr").onclick = () => act(() => api("/api/jobs/history", { method: "DELETE" })).then(views.queue));
+  $("#histToggle") && ($("#histToggle").onclick = () => { historyShown = !historyShown; views.queue(); });
   $("#qprev") && ($("#qprev").onclick = () => { queueState.offset = Math.max(0, queueState.offset - queueState.limit); views.queue(); });
   $("#qnext") && ($("#qnext").onclick = () => { queueState.offset += queueState.limit; views.queue(); });
   $("#cancelAllQueued") && ($("#cancelAllQueued").onclick = () => confirm(`Cancel all ${d.queued_total} queued jobs? They'll stay in the library to queue again later.`) &&
