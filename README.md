@@ -21,7 +21,12 @@
   your choice in Settings → Encoding). It verifies every result, keeps originals for 7 days, pauses
   while someone watches, and can be paused by hand or restricted to a time window (e.g. only overnight)
   from the dashboard's Queue page.
-- **Admin dashboard** at `http://<server>/`: stats, library, encode queue, RSS, downloads, qBittorrent settings, disk health, live logs, power off/reboot/update, a simple file browser for anything under /srv or /mnt
+- **Admin dashboard** at `http://<server>/`: storage-savings stats (saved so far + estimated future
+  savings), library, a paginated encode queue (handles thousands of queued files without turning into
+  one giant scroll) with a "cancel all queued" button, RSS, downloads, qBittorrent settings, disk
+  health, live logs, power off/reboot/update, and a file browser for anything under /srv or /mnt with
+  rename/move/delete (including moving across drives) - plus a list of folders Jellyfin couldn't
+  identify, so you can rename them by hand (online metadata auto-suggestion is a planned feature)
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **File sharing**: re-share any combination of local/mounted folders as one SMB share for other devices on the LAN, from the dashboard's Settings page
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.
@@ -297,7 +302,9 @@ nyabox packages check|sync
 2. It encodes to `/srv/scratch`; the original isn't touched meanwhile.
 3. It verifies the result: readable, HEVC, same duration (±1%), no audio tracks lost.
 4. If the saving is under 10%, it discards the result and marks the file "no gain".
-5. It moves the original to `<library>/.mediactl-trash/` and deletes it after 7 days. You can restore it from the dashboard.
+5. It moves the original to `<library>/.mediactl-trash/` and deletes it after 7 days. You can restore it
+   from the dashboard's Queue page - one at a time, or select several ("Kept originals") and restore or
+   delete them in bulk.
 6. Output is MKV. Audio, subtitles (ASS stays ASS), fonts and chapters are copied untouched, and 10-bit and HDR stay 10-bit/HDR.
 
 `nyabox test-hw` checks Quick Sync on the real hardware. Give it a file
