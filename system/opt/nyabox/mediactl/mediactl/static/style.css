@@ -28,7 +28,7 @@ main { max-width: 1200px; margin: 0 auto; padding: 18px; }
 @media (prefers-color-scheme: light) { #banner .live { background: #fff3d6; color: #7a5200; } }
 
 .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
-.grid.wide { grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); }
+.grid .wide2 { grid-column: span 2; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; }
 .card + .card, .card + .grid, .grid + .card, .grid + .grid { margin-top: 14px; }
 .grid > .card { margin-top: 0; }
@@ -103,7 +103,7 @@ tr:hover td { background: color-mix(in srgb, var(--panel2) 50%, transparent); }
 .ficon { width: 18px; text-align: center; flex: none; }
 .fname { overflow-wrap: anywhere; }
 @media (max-width: 640px) {
-  main { padding: 12px; } .top { padding: 8px 12px; gap: 8px; } .grid.wide { grid-template-columns: 1fr; }
+  main { padding: 12px; } .top { padding: 8px 12px; gap: 8px; } .grid .wide2 { grid-column: span 1; }
   .hide-sm { display: none; }
 }
 

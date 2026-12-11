@@ -147,9 +147,7 @@ views.overview = () => every(3000, async () => {
         ? ` · ~${bytes(d.stats.potential_bytes)} more could be saved from ${d.stats.potential_count} candidate${d.stats.potential_count === 1 ? "" : "s"} (avg ${(d.stats.savings_ratio * 100).toFixed(0)}% smaller)`
         : " · nothing left worth encoding right now"}</div>
     </div>
-  </div>
-  <div class="grid wide">
-    <div class="card"><h3>Encoding</h3>
+    <div class="card wide2"><h3>Encoding</h3>
       ${job ? `<div class="name small" style="word-break:break-all">${esc(fileName(job.path))}</div>
         <div class="row" style="margin:8px 0"><div style="flex:1">${pctBar(job.progress, "ok")}</div><b>${(job.progress || 0).toFixed(1)}%</b></div>
         <div class="muted small">${job.status === "paused" ? "⏸ " + esc(job.message || "paused") : `${esc(job.speed || "")} · ETA ${dur(job.eta)}`}</div>`
