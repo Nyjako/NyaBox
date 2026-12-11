@@ -139,6 +139,21 @@ def scan(settings: dict | None = None) -> dict:
     return stats
 
 
+# The flat 50% guess used before any job has ever completed - replaced by the real average as
+# soon as there's history to learn from.
+DEFAULT_SAVINGS_RATIO = 0.5
+
+
+def savings_ratio() -> float:
+    """Average fraction of size saved by completed encodes so far (e.g. 0.4 = 40% smaller on
+    average), or the default guess if nothing has completed yet. Used to estimate how much a
+    still-queued candidate is likely to save, both in the dashboard's stats and the Library view."""
+    row = db.q1("SELECT AVG(1.0 - CAST(size_after AS REAL) / size_before) r "
+                "FROM jobs WHERE status='done' AND size_before > 0")
+    r = row["r"] if row else None
+    return r if r is not None else DEFAULT_SAVINGS_RATIO
+
+
 def queue_paths(paths: list[str], priority: int = 0) -> int:
     added = 0
     for p in paths:

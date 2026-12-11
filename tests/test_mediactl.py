@@ -860,6 +860,29 @@ def test_cancel_all_queued(web_client):
     assert {row["status"] for row in web.db.q("SELECT status FROM jobs")} == {"running", "canceled"}
 
 
+def test_overview_includes_savings_stats(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.ex("INSERT INTO jobs(path,status,size_before,size_after,created,finished) VALUES(?,?,?,?,0,0)",
+              ("/srv/media/done.mkv", "done", 1000, 400))
+    web.db.ex("INSERT INTO files(path,root,size,codec) VALUES(?,?,?,?)",
+              ("/srv/media/candidate.mkv", "/srv/media", 2000, "h264"))
+    web.db.set_settings({"min_size_mb": 0})
+
+    stats = client.get("/api/overview").json()["stats"]
+    assert stats["saved_bytes"] == 600 and stats["saved_count"] == 1
+    assert stats["savings_ratio"] == pytest.approx(0.6)
+    assert stats["potential_count"] == 1
+    assert stats["potential_bytes"] == pytest.approx(2000 * 0.6)
+
+
+def test_library_includes_savings_ratio(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    # no completed jobs yet - falls back to the default guess
+    assert client.get("/api/library").json()["savings_ratio"] == pytest.approx(0.5)
+
+
 def test_trash_delete_batch(web_client, tmp_path):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})

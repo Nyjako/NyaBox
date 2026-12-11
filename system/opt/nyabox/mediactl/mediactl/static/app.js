@@ -138,6 +138,13 @@ views.overview = () => every(3000, async () => {
       ${net.map((n) => `<div class="row between"><span>${esc(n.iface)}</span><span class="muted">↓ ${rate(n.rx_rate)} · ↑ ${rate(n.tx_rate)}</span></div>`).join("") || '<span class="muted">no interfaces</span>'}
       ${d.torrents ? `<div class="muted small" style="margin-top:10px">Torrents: ${d.torrents.downloading} downloading · ↓ ${rate(d.torrents.dl_rate)} ↑ ${rate(d.torrents.up_rate)}</div>` : ""}
     </div>
+    <div class="card"><h3>Storage savings</h3>
+      <div class="row between"><span class="big">${bytes(d.stats.saved_bytes)}</span>
+        <span class="muted small">saved so far · ${d.stats.saved_count} file${d.stats.saved_count === 1 ? "" : "s"}</span></div>
+      <div class="muted small" style="margin-top:8px">Library: ${bytes(d.stats.library_size)}${d.stats.potential_count
+        ? ` · ~${bytes(d.stats.potential_bytes)} more could be saved from ${d.stats.potential_count} candidate${d.stats.potential_count === 1 ? "" : "s"} (avg ${(d.stats.savings_ratio * 100).toFixed(0)}% smaller)`
+        : " · nothing left worth encoding right now"}</div>
+    </div>
   </div>
   <div class="grid wide">
     <div class="card"><h3>Encoding</h3>
@@ -301,7 +308,7 @@ views.library = async () => {
     $("#libsum").innerHTML = `Library: ${d.library.n} files, ${bytes(d.library.s)} · ` +
       d.by_codec.map((c) => `<span class="pill">${esc(c.codec || "?")} ${c.n} · ${bytes(c.s, 0)}</span>`).join(" ") +
       ` · ${sc.running ? `<b>scanning… ${sc.seen || 0} seen, ${sc.probed || 0} probed</b>` : "last scan " + ago(d.last_scan)}`;
-    $("#libcount").textContent = `${d.count} files · ${bytes(d.size)}` + (libState.filter === "candidates" ? ` · roughly ${bytes(d.size * 0.5)} could be saved` : "");
+    $("#libcount").textContent = `${d.count} files · ${bytes(d.size)}` + (libState.filter === "candidates" ? ` · roughly ${bytes(d.size * d.savings_ratio)} could be saved` : "");
     if (!d.rows.length) {
       $("#libtable").innerHTML = `<div class="empty">${d.library.n ? "Nothing here." : "No files scanned yet. Check the library folders in Settings and press Scan now."}</div>`;
       return;

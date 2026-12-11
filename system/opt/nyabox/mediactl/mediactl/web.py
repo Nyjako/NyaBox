@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from . import db, logs, logsetup, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .encoder import EncodeError, restore_from_trash
-from .scanner import is_already_efficient, is_candidate, queue_paths
+from .scanner import is_already_efficient, is_candidate, queue_paths, savings_ratio
 
 logsetup.configure()
 log = logging.getLogger("mediactl.web")
@@ -259,6 +259,15 @@ def overview():
     counts = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) n FROM jobs GROUP BY status")}
     running = db.q1("SELECT * FROM jobs WHERE status IN ('running','paused','canceling') ORDER BY started DESC LIMIT 1")
     saved = db.q1("SELECT COALESCE(SUM(size_before-size_after),0) s, COUNT(*) n FROM jobs WHERE status='done'")
+    ratio = savings_ratio()
+    candidates = [r for r in db.q("SELECT * FROM files") if is_candidate(r, s)]
+    candidate_size = sum(r["size"] or 0 for r in candidates)
+    stats = {
+        "library_size": db.q1("SELECT COALESCE(SUM(size),0) s FROM files")["s"],
+        "saved_bytes": saved["s"], "saved_count": saved["n"],
+        "potential_bytes": candidate_size * ratio, "potential_count": len(candidates),
+        "savings_ratio": ratio,
+    }
     try:
         torrents = qbit.torrents()
         tstats = {"total": len(torrents),
@@ -270,7 +279,7 @@ def overview():
     return {
         "system": snap, "services": services,
         "streams": jellyfin.sessions(s["jellyfin_api_key"]), "has_jellyfin_key": bool(s["jellyfin_api_key"]),
-        "queue": counts, "running": running, "saved": saved, "torrents": tstats,
+        "queue": counts, "running": running, "saved": saved, "stats": stats, "torrents": tstats,
         "scan": db.get_state("scan", {}), "last_scan": db.get_state("last_scan", 0),
         "encoding_paused": db.get_state("encoding_paused", False),
         "smart": db.get_state("smart", []),
@@ -305,7 +314,7 @@ def library(filter: str = "candidates", search: str = "", offset: int = 0, limit
     by_codec = db.q("SELECT codec, COUNT(*) n, COALESCE(SUM(size),0) s FROM files GROUP BY codec ORDER BY s DESC")
     return {"rows": rows[offset:offset + limit], "count": len(rows), "size": total_size,
             "library": all_rows, "by_codec": by_codec, "scan": db.get_state("scan", {}),
-            "last_scan": db.get_state("last_scan", 0)}
+            "last_scan": db.get_state("last_scan", 0), "savings_ratio": savings_ratio()}
 
 
 @app.get("/api/scan", dependencies=[Depends(auth)])
