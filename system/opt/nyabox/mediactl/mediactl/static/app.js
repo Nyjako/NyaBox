@@ -71,6 +71,8 @@ $("#loginForm").addEventListener("submit", async (e) => {
   } catch (err) { $("#loginErr").textContent = err.message; }
 });
 
+$("#logoutBtn").onclick = () => api("/api/logout", { method: "POST" }).then(showLogin);
+
 $("#forcePwForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
@@ -674,8 +676,14 @@ views.browse = async () => {
 views.settings = async () => {
   const s = await api("/api/settings");
   const opt = (name, values) => values.map((v) => `<option ${s[name] === v[0] ? "selected" : ""} value="${v[0]}">${v[1]}</option>`).join("");
-  main.innerHTML = `<form id="sf">
-  <div class="card"><h2>Library</h2><div class="form">
+  const QUICK_NAV = [["sec-library", "Library"], ["sec-storage", "Storage"], ["sec-encoding", "Encoding"],
+    ["sec-services", "Services"], ["sec-system", "System"], ["af", "Account"], ["qf", "qBittorrent"]];
+  main.innerHTML = `
+  <div class="card" style="margin-bottom:14px"><div class="row small" id="setnav">
+    ${QUICK_NAV.map(([id, label]) => `<button type="button" class="link" data-jump="${id}">${esc(label)}</button>`).join("")}
+  </div></div>
+  <form id="sf">
+  <div class="card" id="sec-library"><h2>Library</h2><div class="form">
     <div class="full"><label>Library folders to scan (one per line)</label><textarea name="library_roots">${esc(s.library_roots.join("\n"))}</textarea>
       <div class="help">Local: /srv/media. Network drives appear under /mnt/&lt;name&gt; - add one below.</div></div>
     <div><label>Rescan every (hours)</label><input type="number" name="scan_interval_hours" min="1" value="${s.scan_interval_hours}"></div>
@@ -684,9 +692,9 @@ views.settings = async () => {
     <div class="full"><label><input type="checkbox" name="auto_queue" ${s.auto_queue ? "checked" : ""}> Automatically queue new files found by scans that are worth encoding</label>
       <div class="help">Same rule as the Library's "Worth encoding" filter: skips HEVC/AV1, anything under the minimum size, and anything already efficient for its resolution/frame rate (see Encoding below).</div></div>
   </div></div>
-  <div class="card"><h2>Network drives</h2><div id="stb" class="muted">Loading…</div></div>
+  <div class="card" id="sec-storage"><h2>Network drives</h2><div id="stb" class="muted">Loading…</div></div>
   <div class="card"><h2>Sharing (SMB)</h2><div id="shb" class="muted">Loading…</div></div>
-  <div class="card"><h2>Encoding</h2><div class="form">
+  <div class="card" id="sec-encoding"><h2>Encoding</h2><div class="form">
     <div><label>Encoder</label><select name="encoder">${opt("encoder", [["qsv", "Intel Quick Sync (fast)"], ["x265", "x265 on CPU (slow, smallest)"]])}</select></div>
     <div><label>Quality (lower = better, bigger)</label><input type="number" name="quality" min="1" max="51" value="${s.quality}">
       <div class="help">Quick Sync: 21–25 is a good range. x265: 20–24.</div></div>
@@ -704,7 +712,7 @@ views.settings = async () => {
     <div><label>To</label><input name="window_end" value="${esc(s.window_end)}" placeholder="08:00"></div>
     <div class="full"><label><input type="checkbox" name="pause_while_streaming" ${s.pause_while_streaming ? "checked" : ""}> Pause encoding while someone is watching (needs the API key below)</label></div>
   </div></div>
-  <div class="card"><h2>Jellyfin & qBittorrent</h2><div class="form">
+  <div class="card" id="sec-services"><h2>Jellyfin & qBittorrent</h2><div class="form">
     <div class="full"><label>Jellyfin API key</label><input name="jellyfin_api_key" value="${esc(s.jellyfin_api_key)}" placeholder="Jellyfin → Dashboard → API Keys → +">
       <div class="help">Created automatically on first start. Used to see who's watching, pause encoding during playback and refresh the library after encodes.</div></div>
     <div class="full kv small"><span class="k">qBittorrent login</span><span><code>${esc(s._qbit_user)}</code> / <code>${esc(s._qbit_password)}</code>
@@ -712,10 +720,9 @@ views.settings = async () => {
     <div class="full kv small"><span class="k">Jellyfin login</span><span><code>${esc(s._jellyfin_user)}</code>
       · <a href="http://${location.hostname}:${s._jellyfin_port}/" target="_blank">open Jellyfin ↗</a> · change below</span></div>
   </div></div>
-  <div class="row" style="margin-top:14px"><button class="primary" type="submit">Save settings</button><span class="spacer"></span>
-    <button type="button" id="lo">Log out</button></div>
+  <div class="row" style="margin-top:14px"><button class="primary" type="submit">Save settings</button></div>
   </form>
-  <div class="card" style="margin-top:14px"><h2>System</h2>
+  <div class="card" id="sec-system" style="margin-top:14px"><h2>System</h2>
     <div class="row">
       <button type="button" id="sysUpdate">Check for updates</button><span class="spacer"></span>
       <button type="button" id="sysReboot">Reboot</button>
@@ -731,6 +738,7 @@ views.settings = async () => {
     <div class="full"><button class="primary" type="submit">Update credentials</button></div>
   </div></form>
   <form id="qf" class="card" style="margin-top:14px"><h2>qBittorrent</h2><div id="qfb" class="muted">Loading…</div></form>`;
+  $$("#setnav [data-jump]").forEach((b) => (b.onclick = () => $("#" + b.dataset.jump)?.scrollIntoView({ behavior: "smooth", block: "start" })));
   qbitSettings();
   storageSettings();
   shareSettings();
@@ -757,7 +765,6 @@ views.settings = async () => {
     el.admin_password.value = ""; el.qbit_password.value = ""; el.jellyfin_password.value = "";
     views.settings();
   };
-  $("#lo").onclick = () => api("/api/logout", { method: "POST" }).then(showLogin);
   $("#sysPoweroff").onclick = () => confirm("Power off the server now? Everyone loses access until you turn it back on.") &&
     requestPower("poweroff", "Powering off…");
   $("#sysReboot").onclick = () => confirm("Reboot the server now? It'll be unreachable for a minute or two.") &&
