@@ -729,8 +729,6 @@ views.settings = async () => {
     <div class="full"><label><input type="checkbox" name="auto_queue" ${s.auto_queue ? "checked" : ""}> Automatically queue new files found by scans that are worth encoding</label>
       <div class="help">Same rule as the Library's "Worth encoding" filter: skips HEVC/AV1, anything under the minimum size, and anything already efficient for its resolution/frame rate (see Encoding below).</div></div>
   </div></div>
-  <div class="card" id="sec-storage"><h2>Network drives</h2><div id="stb" class="muted">Loading…</div></div>
-  <div class="card"><h2>Sharing (SMB)</h2><div id="shb" class="muted">Loading…</div></div>
   <div class="card" id="sec-encoding"><h2>Encoding</h2><div class="form">
     <div><label>Encoder</label><select name="encoder">${opt("encoder", [["qsv", "Intel Quick Sync (fast)"], ["x265", "x265 on CPU (slow, smallest)"]])}</select></div>
     <div><label>Quality (lower = better, bigger)</label><input type="number" name="quality" min="1" max="51" value="${s.quality}">
@@ -759,6 +757,8 @@ views.settings = async () => {
   </div></div>
   <div class="row" style="margin-top:14px"><button class="primary" type="submit">Save settings</button></div>
   </form>
+  <div class="card" id="sec-storage" style="margin-top:14px"><h2>Network drives</h2><div id="stb" class="muted">Loading…</div></div>
+  <div class="card"><h2>Sharing (SMB)</h2><div id="shb" class="muted">Loading…</div></div>
   <div class="card" id="sec-system" style="margin-top:14px"><h2>System</h2>
     <div class="row">
       <button type="button" id="sysUpdate">Check for updates</button><span class="spacer"></span>
