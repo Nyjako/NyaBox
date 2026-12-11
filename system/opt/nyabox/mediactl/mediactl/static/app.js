@@ -243,6 +243,7 @@ async function loadLogs() {
 
 // ---------------------------------------------------------------- library
 let libState = { filter: "candidates", search: "" };
+let libSelected = new Set();
 views.library = async () => {
   main.innerHTML = `
   <div class="card">
@@ -274,14 +275,13 @@ views.library = async () => {
     if (r) { toast(`${r.added} files queued`); load(); }
   };
   $("#qsel").onclick = async () => {
-    const paths = $$("#libtable input[data-p]:checked").map((c) => c.dataset.p);
+    const paths = [...libSelected];
     const r = await act(() => api("/api/queue", { method: "POST", body: { paths } }));
-    if (r) { toast(`${r.added} files queued`); load(); }
+    if (r) { paths.forEach((p) => libSelected.delete(p)); toast(`${r.added} files queued`); load(); }
   };
   $("#qbench").onclick = async () => {
-    const sel = $$("#libtable input[data-p]:checked");
-    if (sel.length !== 1) return;
-    const r = await act(() => api("/api/benchmark", { method: "POST", body: { path: sel[0].dataset.p } }));
+    if (libSelected.size !== 1) return;
+    const r = await act(() => api("/api/benchmark", { method: "POST", body: { path: [...libSelected][0] } }));
     if (r) pollBenchmark();
   };
   function renderBenchResult(r) {
@@ -315,22 +315,34 @@ views.library = async () => {
       $("#libtable").innerHTML = `<div class="empty">${d.library.n ? "Nothing here." : "No files scanned yet. Check the library folders in Settings and press Scan now."}</div>`;
       return;
     }
-    $("#libtable").innerHTML = `<table><tr><th><input type="checkbox" id="lall"></th><th>File</th><th>Codec</th>
+    const selectable = d.rows.filter((r) => !r.job).map((r) => r.path);
+    libSelected = new Set([...libSelected].filter((p) => selectable.includes(p)));
+    $("#libtable").innerHTML = `<table><tr><th><input type="checkbox" id="lall" ${selectable.length && selectable.every((p) => libSelected.has(p)) ? "checked" : ""}></th><th>File</th><th>Codec</th>
       <th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th><th>Status</th></tr>
       ${d.rows.map((r) => `<tr>
-        <td>${r.job ? "" : `<input type="checkbox" data-p="${esc(r.path)}">`}</td>${pathCell(r.path)}
+        <td>${r.job ? "" : `<input type="checkbox" data-p="${esc(r.path)}" ${libSelected.has(r.path) ? "checked" : ""}>`}</td>${pathCell(r.path)}
         <td>${r.error ? `<span class="pill bad" title="${esc(r.error)}">error</span>` : `${esc(r.codec)}${r.bit_depth > 8 ? ` <span class="pill">${r.bit_depth}-bit</span>` : ""}`}</td>
         <td class="hide-sm">${r.width ? r.width + "×" + r.height : ""}</td>
         <td class="num">${bytes(r.size)}</td><td class="num hide-sm">${r.bitrate ? (r.bitrate / 1e6).toFixed(1) + " Mb/s" : ""}</td>
         <td>${r.job ? `<span class="pill acc">${esc(r.job)}</span>` : r.note ? `<span class="pill">${esc(r.note)}</span>` : ""}</td></tr>`).join("")}
       </table>`;
     const upd = () => {
-      const n = $$("#libtable input[data-p]:checked").length;
+      const n = libSelected.size;
       $("#qsel").disabled = !n;
       $("#qbench").disabled = n !== 1;
     };
-    $$("#libtable input[data-p]").forEach((c) => (c.onchange = upd));
-    $("#lall").onchange = (e) => { $$("#libtable input[data-p]").forEach((c) => (c.checked = e.target.checked)); upd(); };
+    $$("#libtable input[data-p]").forEach((c) => (c.onchange = () => {
+      if (c.checked) libSelected.add(c.dataset.p); else libSelected.delete(c.dataset.p);
+      upd();
+    }));
+    $("#lall").onchange = (e) => {
+      $$("#libtable input[data-p]").forEach((c) => {
+        c.checked = e.target.checked;
+        if (c.checked) libSelected.add(c.dataset.p); else libSelected.delete(c.dataset.p);
+      });
+      upd();
+    };
+    upd();
   }
   await load();
   const b0 = await api("/api/benchmark");
@@ -346,11 +358,14 @@ views.library = async () => {
 
 // ---------------------------------------------------------------- queue / encoding
 let queueState = { offset: 0, limit: 100 };
+let trashSelected = new Set();
 views.queue = () => every(3000, async () => {
   const [d, tr] = await Promise.all([
     api(`/api/jobs?queued_offset=${queueState.offset}&queued_limit=${queueState.limit}`), api("/api/trash"),
   ]);
   if (view !== "queue") return;
+  const trashIds = new Set(tr.rows.map((t) => t.id));
+  trashSelected = new Set([...trashSelected].filter((id) => trashIds.has(id)));
   const statusPill = { done: "ok", failed: "bad", canceled: "", skipped: "warn" };
   main.innerHTML = `
   <div class="card"><div class="row">
@@ -396,8 +411,8 @@ views.queue = () => every(3000, async () => {
     <span class="spacer"></span>
     ${tr.rows.length ? `<button id="trestore" disabled>Restore selected</button><button class="danger" id="tdelsel" disabled>Delete selected</button>` : ""}
   </div>
-    ${tr.rows.length ? `<div class="table-wrap"><table><tr><th><input type="checkbox" id="tall"></th><th>Original</th><th class="hide-sm">Deleted in</th><th></th></tr>
-      ${tr.rows.map((t) => `<tr><td><input type="checkbox" data-tid="${t.id}"></td>${pathCell(t.original_path)}<td class="muted small hide-sm">${dur(t.expires - Date.now() / 1000)}</td>
+    ${tr.rows.length ? `<div class="table-wrap"><table><tr><th><input type="checkbox" id="tall" ${tr.rows.every((t) => trashSelected.has(t.id)) ? "checked" : ""}></th><th>Original</th><th class="hide-sm">Deleted in</th><th></th></tr>
+      ${tr.rows.map((t) => `<tr><td><input type="checkbox" data-tid="${t.id}" ${trashSelected.has(t.id) ? "checked" : ""}></td>${pathCell(t.original_path)}<td class="muted small hide-sm">${dur(t.expires - Date.now() / 1000)}</td>
         <td style="white-space:nowrap"><button class="link" data-restore="${t.id}">restore</button>
         <button class="link danger" data-tdel="${t.id}">delete now</button></td></tr>`).join("")}</table></div>`
       : '<div class="muted small">Originals of encoded files are kept here for the number of days set in Settings.</div>'}
@@ -416,23 +431,41 @@ views.queue = () => every(3000, async () => {
   $$("[data-tdel]").forEach((b) => (b.onclick = () => confirm("Delete this original permanently?") &&
     act(() => api(`/api/trash/${b.dataset.tdel}`, { method: "DELETE" }), "Deleted").then(views.queue)));
   const tUpd = () => {
-    const n = $$("[data-tid]:checked").length;
+    const n = trashSelected.size;
     $("#trestore") && ($("#trestore").disabled = !n);
     $("#tdelsel") && ($("#tdelsel").disabled = !n);
   };
-  $$("[data-tid]").forEach((c) => (c.onchange = tUpd));
-  $("#tall") && ($("#tall").onchange = (e) => { $$("[data-tid]").forEach((c) => (c.checked = e.target.checked)); tUpd(); });
+  $$("[data-tid]").forEach((c) => (c.onchange = () => {
+    const id = Number(c.dataset.tid);
+    if (c.checked) trashSelected.add(id); else trashSelected.delete(id);
+    tUpd();
+  }));
+  $("#tall") && ($("#tall").onchange = (e) => {
+    $$("[data-tid]").forEach((c) => {
+      c.checked = e.target.checked;
+      const id = Number(c.dataset.tid);
+      if (c.checked) trashSelected.add(id); else trashSelected.delete(id);
+    });
+    tUpd();
+  });
+  tUpd();
   $("#trestore") && ($("#trestore").onclick = async () => {
-    const ids = $$("[data-tid]:checked").map((c) => Number(c.dataset.tid));
+    const ids = [...trashSelected];
     if (!confirm(`Restore ${ids.length} original file(s) and delete their encoded versions?`)) return;
     const r = await act(() => api("/api/trash/restore-batch", { method: "POST", body: { ids } }));
-    if (r) { toast(`${r.restored.length} restored${r.failed.length ? `, ${r.failed.length} failed` : ""}`, !!r.failed.length); views.queue(); }
+    if (r) {
+      ids.forEach((id) => trashSelected.delete(id));
+      toast(`${r.restored.length} restored${r.failed.length ? `, ${r.failed.length} failed` : ""}`, !!r.failed.length); views.queue();
+    }
   });
   $("#tdelsel") && ($("#tdelsel").onclick = async () => {
-    const ids = $$("[data-tid]:checked").map((c) => Number(c.dataset.tid));
+    const ids = [...trashSelected];
     if (!confirm(`Permanently delete ${ids.length} original file(s)? This can't be undone.`)) return;
     const r = await act(() => api("/api/trash/delete-batch", { method: "POST", body: { ids } }));
-    if (r) { toast(`${r.deleted} deleted${r.failed.length ? `, ${r.failed.length} failed` : ""}`, !!r.failed.length); views.queue(); }
+    if (r) {
+      ids.forEach((id) => trashSelected.delete(id));
+      toast(`${r.deleted} deleted${r.failed.length ? `, ${r.failed.length} failed` : ""}`, !!r.failed.length); views.queue();
+    }
   });
 });
 
