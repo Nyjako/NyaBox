@@ -201,6 +201,24 @@ class Jellyfin:
             })
         return out
 
+    def unidentified(self, api_key: str) -> list[dict]:
+        """Series/Movies Jellyfin has in its library but couldn't match to an online metadata
+        source (no ProviderIds) - almost always means the folder name doesn't follow a pattern
+        Jellyfin recognizes (missing year, odd punctuation, a release-group tag in the way, ...).
+        """
+        if not api_key:
+            return []
+        try:
+            r = self._client.get("/Items", params={
+                "Recursive": "true", "IncludeItemTypes": "Series,Movie", "Fields": "ProviderIds,Path",
+            }, headers=self._headers(api_key))
+            r.raise_for_status()
+        except (httpx.HTTPError, ValueError) as e:
+            log.warning("Jellyfin unidentified-items check failed: %s", e)
+            return []
+        return [{"name": i.get("Name"), "path": i.get("Path"), "type": i.get("Type")}
+                for i in r.json().get("Items", []) if not i.get("ProviderIds") and i.get("Path")]
+
     def refresh_library(self, api_key: str) -> bool:
         if not api_key:
             return False

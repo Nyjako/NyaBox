@@ -913,3 +913,107 @@ def test_trash_restore_batch_reports_successes_and_failures(web_client, monkeypa
     body = r.json()
     assert body["restored"] == ["/srv/media/restored1.mkv", "/srv/media/restored3.mkv"]
     assert body["failed"] == [{"id": 2, "error": "boom"}]
+
+
+def test_file_delete_file_and_dir(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    f = tmp_path / "a.txt"; f.write_text("x")
+    d = tmp_path / "folder"; d.mkdir(); (d / "inner.txt").write_text("y")
+
+    assert client.delete(f"/api/files?path={f}").status_code == 200
+    assert not f.exists()
+    assert client.delete(f"/api/files?path={d}").status_code == 200
+    assert not d.exists()
+
+
+def test_file_delete_missing_404s(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.delete(f"/api/files?path={tmp_path}/nope.txt").status_code == 404
+
+
+def test_file_rename(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    f = tmp_path / "old.txt"; f.write_text("x")
+    r = client.post("/api/files/rename", json={"path": str(f), "new_name": "new.txt"})
+    assert r.status_code == 200
+    assert not f.exists() and (tmp_path / "new.txt").exists()
+
+
+def test_file_rename_rejects_path_separators(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    f = tmp_path / "old.txt"; f.write_text("x")
+    r = client.post("/api/files/rename", json={"path": str(f), "new_name": "../escape.txt"})
+    assert r.status_code == 400
+    assert f.exists()
+
+
+def test_file_rename_rejects_existing_destination(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    (tmp_path / "old.txt").write_text("x")
+    (tmp_path / "taken.txt").write_text("y")
+    r = client.post("/api/files/rename", json={"path": str(tmp_path / "old.txt"), "new_name": "taken.txt"})
+    assert r.status_code == 400
+
+
+def test_file_move(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    f = tmp_path / "a.txt"; f.write_text("x")
+    dest = tmp_path / "dest"; dest.mkdir()
+    r = client.post("/api/files/move", json={"path": str(f), "dest_dir": str(dest)})
+    assert r.status_code == 200
+    assert not f.exists() and (dest / "a.txt").exists()
+
+
+def test_file_move_rejects_existing_destination(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    f = tmp_path / "a.txt"; f.write_text("x")
+    dest = tmp_path / "dest"; dest.mkdir()
+    (dest / "a.txt").write_text("already here")
+    r = client.post("/api/files/move", json={"path": str(f), "dest_dir": str(dest)})
+    assert r.status_code == 400
+
+
+def test_files_protect_nyabox_app_data(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.delete("/api/files?path=/srv/nyabox/mediactl/mediactl.db").status_code == 400
+    r = client.post("/api/files/rename", json={"path": "/srv/nyabox/jellyfin/config", "new_name": "x"})
+    assert r.status_code == 400
+
+
+def test_share_export_path_is_not_protected(web_client):
+    # /srv/nyabox/share is the SMB-sharing feature's bind-mounted *view* of other (already
+    # mutable) folders, not app data of its own - it should stay editable from the Files view.
+    _client, web, *_ = web_client
+    assert not any("/srv/nyabox/share".startswith(p) for p in web.PROTECTED_PATHS)
+
+
+def test_unidentified_without_jellyfin_key(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.get("/api/unidentified").json() == {"items": [], "has_jellyfin_key": False}
+
+
+def test_unidentified_with_key_calls_jellyfin(web_client, monkeypatch):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"jellyfin_api_key": "testkey"})
+    monkeypatch.setattr(web.jellyfin, "unidentified",
+                        lambda key: [{"name": "Foo", "path": "/srv/media/Foo", "type": "Series"}])
+    body = client.get("/api/unidentified").json()
+    assert body == {"has_jellyfin_key": True,
+                     "items": [{"name": "Foo", "path": "/srv/media/Foo", "type": "Series"}]}

@@ -571,6 +571,7 @@ const fileIcon = (name, isDir) => FILE_ICONS[isDir ? "dir" : FILE_EXT[name.split
 let browseState = { path: "/srv/media" };
 views.browse = async () => {
   main.innerHTML = `
+  <div class="card hidden" id="unidCard"><h2>Unidentified by Jellyfin</h2><div id="unidList" class="muted">Loading…</div></div>
   <div class="card">
     <div id="broots" class="row small" style="margin-bottom:10px"></div>
     <div class="row">
@@ -581,6 +582,46 @@ views.browse = async () => {
   </div>
   <div class="card"><div id="blist" class="filelist"></div></div>`;
   folderInput($("#bpath"));
+
+  async function renameFile(path) {
+    const name = prompt("New name:", fileName(path));
+    if (!name || name === fileName(path)) return;
+    if (await act(() => api("/api/files/rename", { method: "POST", body: { path, new_name: name } }), "Renamed")) {
+      load(browseState.path); loadUnidentified();
+    }
+  }
+  async function moveFile(path) {
+    const dest = prompt("Move to folder (full path):", dirName(browseState.path));
+    if (!dest) return;
+    if (await act(() => api("/api/files/move", { method: "POST", body: { path, dest_dir: dest } }), "Moved")) {
+      load(browseState.path); loadUnidentified();
+    }
+  }
+  async function deleteFile(path) {
+    if (!confirm(`Permanently delete "${fileName(path)}"? This can't be undone.`)) return;
+    if (await act(() => api(`/api/files?path=${encodeURIComponent(path)}`, { method: "DELETE" }), "Deleted")) {
+      load(browseState.path); loadUnidentified();
+    }
+  }
+
+  async function loadUnidentified() {
+    let d;
+    try { d = await api("/api/unidentified"); } catch { return; }
+    const card = $("#unidCard");
+    if (!card) return;
+    if (!d.has_jellyfin_key) { card.classList.add("hidden"); return; }
+    card.classList.remove("hidden");
+    $("#unidList").innerHTML = d.items.length
+      ? `<div class="muted small" style="margin-bottom:8px">Jellyfin has these in its library but couldn't match them to an online metadata source - usually a folder name it doesn't recognize (missing year, odd punctuation, a release-group tag in the way, …). Auto-suggesting a better name is planned for later - for now, rename by hand.</div>
+        <div class="filelist">${d.items.map((it) => `<div class="fitem">
+          <span class="ficon">${it.type === "Movie" ? "🎬" : "📁"}</span>
+          <span class="fname">${esc(it.name)}<div class="muted small">${esc(it.path)}</div></span><span class="spacer"></span>
+          <button class="link" data-urename="${esc(it.path)}">rename</button>
+          <button class="link" data-ushow="${esc(it.path)}">show in files</button></div>`).join("")}</div>`
+      : '<div class="muted small">Nothing unidentified right now.</div>';
+    $$("#unidList [data-urename]").forEach((b) => (b.onclick = () => renameFile(b.dataset.urename)));
+    $$("#unidList [data-ushow]").forEach((b) => (b.onclick = () => load(dirName(b.dataset.ushow))));
+  }
   $("#bgo").onclick = () => load($("#bpath").value || "/srv");
   $("#bpath").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); load($("#bpath").value || "/srv"); } });
 
@@ -613,12 +654,19 @@ views.browse = async () => {
     const crumbs = parts.map((p) => { acc += "/" + p; return `<a href="#" data-p="${esc(acc)}">${esc(p)}</a>`; });
     $("#bcrumbs").innerHTML = `<span class="crumbs">/ ${crumbs.join(" / ")}</span>`;
     $$("#bcrumbs a").forEach((a) => (a.onclick = (e) => { e.preventDefault(); load(a.dataset.p); }));
-    $("#blist").innerHTML = d.entries.length ? d.entries.map((e) => `<div class="fitem${e.dir ? " fdir" : ""}" ${e.dir ? `data-dir="${esc(d.path + "/" + e.name)}"` : ""}>
-      <span class="ficon">${fileIcon(e.name, e.dir)}</span><span class="fname">${esc(e.name)}</span></div>`).join("")
+    $("#blist").innerHTML = d.entries.length ? d.entries.map((e) => { const full = d.path + "/" + e.name; return `<div class="fitem${e.dir ? " fdir" : ""}" ${e.dir ? `data-dir="${esc(full)}"` : ""}>
+      <span class="ficon">${fileIcon(e.name, e.dir)}</span><span class="fname">${esc(e.name)}</span><span class="spacer"></span>
+      <button class="link" data-rename="${esc(full)}">rename</button>
+      <button class="link" data-move="${esc(full)}">move</button>
+      <button class="link danger" data-fdel="${esc(full)}">delete</button></div>`; }).join("")
       : `<div class="empty">Empty folder.</div>`;
     $$("#blist [data-dir]").forEach((el) => (el.onclick = () => load(el.dataset.dir)));
+    $$("#blist [data-rename]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); renameFile(b.dataset.rename); }));
+    $$("#blist [data-move]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); moveFile(b.dataset.move); }));
+    $$("#blist [data-fdel]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); deleteFile(b.dataset.fdel); }));
   }
   loadRoots();
+  loadUnidentified();
   await load(browseState.path);
 };
 

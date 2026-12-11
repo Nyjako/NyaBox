@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import logging
 import os
+import shutil
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -564,6 +565,20 @@ def _check_dir(path: str) -> str:
     return p
 
 
+# Jellyfin/qBittorrent config and the dashboard's own database live under /srv/nyabox - readable
+# via browse, but never a target for the Files view's own mutations. /srv/nyabox/share is excluded
+# from that: it's just the SMB-sharing feature's bind-mounted *view* of other folders (themselves
+# already mutable), not app data of its own.
+PROTECTED_PATHS = ("/srv/nyabox/jellyfin", "/srv/nyabox/qbittorrent", "/srv/nyabox/mediactl")
+
+
+def _check_mutable(path: str) -> str:
+    p = _check_dir(path)
+    if any(p == pp or p.startswith(pp + "/") for pp in PROTECTED_PATHS):
+        raise HTTPException(400, "that's NyaBox's own app data, not editable here")
+    return p
+
+
 @app.post("/api/rss", dependencies=[Depends(auth)])
 def rss_add(req: RssReq):
     name = req.name.strip().replace("\\", "-")
@@ -777,6 +792,68 @@ def browse(path: str = "/srv"):
         raise HTTPException(400, str(e)) from e
     entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
     return {"path": p, "entries": entries}
+
+
+@app.delete("/api/files", dependencies=[Depends(auth)])
+def file_delete(path: str):
+    p = _check_mutable(path)
+    if not os.path.exists(p):
+        raise HTTPException(404, "not found")
+    if os.path.isdir(p):
+        shutil.rmtree(p)
+    else:
+        os.remove(p)
+    return {"ok": True}
+
+
+class FileRename(BaseModel):
+    path: str
+    new_name: str
+
+
+@app.post("/api/files/rename", dependencies=[Depends(auth)])
+def file_rename(req: FileRename):
+    p = _check_mutable(req.path)
+    if not os.path.exists(p):
+        raise HTTPException(404, "not found")
+    name = req.new_name.strip()
+    if not name or "/" in name or name in (".", ".."):
+        raise HTTPException(400, "invalid name")
+    dest = os.path.join(os.path.dirname(p), name)
+    if os.path.exists(dest):
+        raise HTTPException(400, f"'{name}' already exists there")
+    os.rename(p, dest)
+    return {"ok": True, "path": dest}
+
+
+class FileMove(BaseModel):
+    path: str
+    dest_dir: str
+
+
+@app.post("/api/files/move", dependencies=[Depends(auth)])
+def file_move(req: FileMove):
+    src = _check_mutable(req.path)
+    dest_dir = _check_mutable(req.dest_dir)
+    if not os.path.exists(src):
+        raise HTTPException(404, "source not found")
+    if not os.path.isdir(dest_dir):
+        raise HTTPException(400, "destination must be an existing folder")
+    dest = os.path.join(dest_dir, os.path.basename(src))
+    if os.path.normpath(dest_dir) == os.path.dirname(os.path.normpath(src)):
+        raise HTTPException(400, "already in that folder")
+    if os.path.exists(dest):
+        raise HTTPException(400, f"'{os.path.basename(src)}' already exists there")
+    shutil.move(src, dest)  # handles crossing filesystems (e.g. a different drive) on its own
+    return {"ok": True, "path": dest}
+
+
+@app.get("/api/unidentified", dependencies=[Depends(auth)])
+def unidentified():
+    s = db.get_settings()
+    if not s["jellyfin_api_key"]:
+        return {"items": [], "has_jellyfin_key": False}
+    return {"items": jellyfin.unidentified(s["jellyfin_api_key"]), "has_jellyfin_key": True}
 
 
 @app.get("/api/settings", dependencies=[Depends(auth)])
