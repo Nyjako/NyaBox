@@ -829,3 +829,64 @@ def test_worker_heartbeat_keeps_blocked_reason_and_refreshes(env):
     state = db.get_state("worker", {})
     assert state["heartbeat"] > 0
     assert state["blocked"] == "paused from dashboard"
+
+
+def test_jobs_paginates_queued_and_keeps_running_full(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/srv/media/running.mkv','running',0,0)")
+    for i in range(5):
+        web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES(?,?,?,0)",
+                  (f"/srv/media/q{i}.mkv", "queued", i))
+
+    body = client.get("/api/jobs?queued_offset=0&queued_limit=2").json()
+    assert len(body["running"]) == 1 and body["running"][0]["path"] == "/srv/media/running.mkv"
+    assert body["queued_total"] == 5
+    assert [j["path"] for j in body["queued"]] == ["/srv/media/q4.mkv", "/srv/media/q3.mkv"]
+
+    page2 = client.get("/api/jobs?queued_offset=2&queued_limit=2").json()
+    assert [j["path"] for j in page2["queued"]] == ["/srv/media/q2.mkv", "/srv/media/q1.mkv"]
+
+
+def test_cancel_all_queued(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/srv/media/running.mkv','running',0,0)")
+    for i in range(3):
+        web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES(?,'queued',0,0)", (f"/srv/media/q{i}.mkv",))
+
+    r = client.delete("/api/jobs/queued")
+    assert r.status_code == 200 and r.json()["canceled"] == 3
+    assert {row["status"] for row in web.db.q("SELECT status FROM jobs")} == {"running", "canceled"}
+
+
+def test_trash_delete_batch(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    f1, f2 = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    f1.write_text("x"); f2.write_text("y")
+    id1 = web.db.ex("INSERT INTO trash(original_path,trash_path,size,created) VALUES(?,?,1,0)", (f"{f1}.orig", str(f1)))
+    id2 = web.db.ex("INSERT INTO trash(original_path,trash_path,size,created) VALUES(?,?,1,0)", (f"{f2}.orig", str(f2)))
+
+    r = client.post("/api/trash/delete-batch", json={"ids": [id1, id2]})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["deleted"] == 2 and body["failed"] == []
+    assert not f1.exists() and not f2.exists()
+    assert web.db.q("SELECT * FROM trash") == []
+
+
+def test_trash_restore_batch_reports_successes_and_failures(web_client, monkeypatch):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+
+    def fake_restore(tid):
+        if tid == 2:
+            raise web.EncodeError("boom")
+        return f"/srv/media/restored{tid}.mkv"
+    monkeypatch.setattr(web, "restore_from_trash", fake_restore)
+
+    r = client.post("/api/trash/restore-batch", json={"ids": [1, 2, 3]})
+    body = r.json()
+    assert body["restored"] == ["/srv/media/restored1.mkv", "/srv/media/restored3.mkv"]
+    assert body["failed"] == [{"id": 2, "error": "boom"}]

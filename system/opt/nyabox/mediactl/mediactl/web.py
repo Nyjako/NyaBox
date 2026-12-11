@@ -338,13 +338,28 @@ def queue(req: QueueReq):
 
 # ------------------------------------------------------------------ jobs
 @app.get("/api/jobs", dependencies=[Depends(auth)])
-def jobs():
-    active = db.q("""SELECT * FROM jobs WHERE status IN ('queued','running','paused','canceling')
-                     ORDER BY CASE status WHEN 'queued' THEN 1 ELSE 0 END, priority DESC, id""")
+def jobs(queued_offset: int = 0, queued_limit: int = 100):
+    # running/paused/canceling is normally at most one job (the worker does them one at a time) -
+    # always return it in full. "queued" can be thousands long though, so that part is paginated;
+    # rendering all of them as one giant list is what made the dashboard painful to scroll.
+    running = db.q("SELECT * FROM jobs WHERE status IN ('running','paused','canceling') ORDER BY priority DESC, id")
+    queued_total = db.q1("SELECT COUNT(*) n FROM jobs WHERE status='queued'")["n"]
+    queued = db.q("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, id LIMIT ? OFFSET ?",
+                  (queued_limit, queued_offset))
     history = db.q("SELECT * FROM jobs WHERE status IN ('done','failed','canceled','skipped') ORDER BY finished DESC LIMIT 100")
     worker = db.get_state("worker", {}) or {}
-    return {"active": active, "history": history, "blocked": worker.get("blocked"),
-            "encoding_paused": db.get_state("encoding_paused", False)}
+    return {"running": running, "queued": queued, "queued_total": queued_total, "history": history,
+            "blocked": worker.get("blocked"), "encoding_paused": db.get_state("encoding_paused", False)}
+
+
+@app.delete("/api/jobs/queued", dependencies=[Depends(auth)])
+def cancel_all_queued():
+    # db.ex()'s return value is lastrowid-or-rowcount - meaningless here (lastrowid isn't touched
+    # by UPDATE, so it'd just be whatever stale value an earlier INSERT on this connection left
+    # behind). Count first, then update, same number either way since the WHERE clause is identical.
+    n = db.q1("SELECT COUNT(*) n FROM jobs WHERE status='queued'")["n"]
+    db.ex("UPDATE jobs SET status='canceled', finished=? WHERE status='queued'", (time.time(),))
+    return {"canceled": n}
 
 
 @app.post("/api/jobs/{jid}/cancel", dependencies=[Depends(auth)])
@@ -465,6 +480,38 @@ def trash_delete(tid: int):
         os.remove(r["trash_path"])
     db.ex("DELETE FROM trash WHERE id=?", (tid,))
     return {"ok": True}
+
+
+class TrashBatchReq(BaseModel):
+    ids: list[int]
+
+
+@app.post("/api/trash/restore-batch", dependencies=[Depends(auth)])
+def trash_restore_batch(req: TrashBatchReq):
+    ok, failed = [], []
+    for tid in req.ids:
+        try:
+            ok.append(restore_from_trash(tid))
+        except (EncodeError, OSError) as e:
+            failed.append({"id": tid, "error": str(e)})
+    return {"restored": ok, "failed": failed}
+
+
+@app.post("/api/trash/delete-batch", dependencies=[Depends(auth)])
+def trash_delete_batch(req: TrashBatchReq):
+    deleted, failed = 0, []
+    for tid in req.ids:
+        r = db.q1("SELECT * FROM trash WHERE id=?", (tid,))
+        if not r:
+            continue
+        try:
+            if os.path.exists(r["trash_path"]):
+                os.remove(r["trash_path"])
+            db.ex("DELETE FROM trash WHERE id=?", (tid,))
+            deleted += 1
+        except OSError as e:
+            failed.append({"id": tid, "error": str(e)})
+    return {"deleted": deleted, "failed": failed}
 
 
 # ------------------------------------------------------------------ RSS (stored in qBittorrent)

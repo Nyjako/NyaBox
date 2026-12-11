@@ -336,25 +336,41 @@ views.library = async () => {
 };
 
 // ---------------------------------------------------------------- queue / encoding
+let queueState = { offset: 0, limit: 100 };
 views.queue = () => every(3000, async () => {
-  const [d, tr] = await Promise.all([api("/api/jobs"), api("/api/trash")]);
+  const [d, tr] = await Promise.all([
+    api(`/api/jobs?queued_offset=${queueState.offset}&queued_limit=${queueState.limit}`), api("/api/trash"),
+  ]);
   if (view !== "queue") return;
   const statusPill = { done: "ok", failed: "bad", canceled: "", skipped: "warn" };
   main.innerHTML = `
   <div class="card"><div class="row">
-    <h2 style="margin:0">Encode queue</h2><span class="spacer"></span>
+    <h2 style="margin:0">Running</h2><span class="spacer"></span>
     ${d.blocked ? `<span class="pill warn">waiting: ${esc(d.blocked)}</span>` : ""}
     <button id="pz">${d.encoding_paused ? "▶ Resume encoding" : "⏸ Pause encoding"}</button>
   </div>
-  ${d.active.length ? d.active.map((j) => `<div class="job">
+  ${d.running.length ? d.running.map((j) => `<div class="job">
       <div class="row"><div class="name" style="flex:1">${esc(fileName(j.path))}<div class="muted small">${esc(dirName(j.path))}</div></div>
         <span class="pill ${j.status === "running" ? "ok" : j.status === "paused" ? "warn" : "acc"}">${esc(j.status)}</span>
-        ${j.status === "queued" ? `<button class="link" data-top="${j.id}">↑ top</button>` : ""}
         <button class="link danger" data-cancel="${j.id}">cancel</button></div>
-      ${j.status !== "queued" ? `<div class="row" style="margin-top:8px"><div style="flex:1">${pctBar(j.progress, "ok")}</div>
+      <div class="row" style="margin-top:8px"><div style="flex:1">${pctBar(j.progress, "ok")}</div>
         <span class="small">${(j.progress || 0).toFixed(1)}% · ${esc(j.speed || "")} · ETA ${dur(j.eta)}</span></div>
-        ${j.message ? `<div class="muted small">${esc(j.message)}</div>` : ""}` : ""}
-    </div>`).join("") : '<div class="empty">Queue is empty. Pick files in <a href="#library">Library</a>.</div>'}
+        ${j.message ? `<div class="muted small">${esc(j.message)}</div>` : ""}
+    </div>`).join("") : '<div class="empty">Nothing encoding right now.</div>'}
+  </div>
+  <div class="card"><div class="row" style="margin-bottom:8px">
+    <h2 style="margin:0">Queued <span class="muted small">${d.queued_total}</span></h2><span class="spacer"></span>
+    ${d.queued_total ? `<button class="danger" id="cancelAllQueued">Cancel all queued</button>` : ""}
+  </div>
+  ${d.queued.length ? `<div class="table-wrap"><table><tr><th>File</th><th></th></tr>
+    ${d.queued.map((j) => `<tr>${pathCell(j.path)}<td style="white-space:nowrap">
+      <button class="link" data-top="${j.id}">↑ top</button>
+      <button class="link danger" data-cancel="${j.id}">cancel</button></td></tr>`).join("")}</table></div>
+    <div class="row" style="margin-top:10px;justify-content:center">
+      <button id="qprev" ${queueState.offset === 0 ? "disabled" : ""}>← Prev</button>
+      <span class="muted small">${queueState.offset + 1}–${Math.min(queueState.offset + queueState.limit, d.queued_total)} of ${d.queued_total}</span>
+      <button id="qnext" ${queueState.offset + queueState.limit >= d.queued_total ? "disabled" : ""}>Next →</button>
+    </div>` : '<div class="empty">Queue is empty. Pick files in <a href="#library">Library</a>.</div>'}
   </div>
   <div class="card"><div class="row" style="margin-bottom:8px"><h2 style="margin:0">History</h2><span class="spacer"></span>
     ${d.history.length ? '<button class="link" id="clr">clear</button>' : ""}</div>
@@ -366,22 +382,49 @@ views.queue = () => every(3000, async () => {
       <td>${j.status !== "done" ? `<button class="link" data-retry="${j.id}">retry</button>` : ""}</td></tr>`).join("")}</table></div>`
       : '<div class="muted">Nothing encoded yet.</div>'}
   </div>
-  <div class="card"><h2>Kept originals <span class="muted small">${tr.rows.length} files · ${bytes(tr.size)}</span></h2>
-    ${tr.rows.length ? `<div class="table-wrap"><table><tr><th>Original</th><th class="hide-sm">Deleted in</th><th></th></tr>
-      ${tr.rows.map((t) => `<tr>${pathCell(t.original_path)}<td class="muted small hide-sm">${dur(t.expires - Date.now() / 1000)}</td>
+  <div class="card"><div class="row" style="margin-bottom:8px">
+    <h2 style="margin:0">Kept originals <span class="muted small">${tr.rows.length} files · ${bytes(tr.size)}</span></h2>
+    <span class="spacer"></span>
+    ${tr.rows.length ? `<button id="trestore" disabled>Restore selected</button><button class="danger" id="tdelsel" disabled>Delete selected</button>` : ""}
+  </div>
+    ${tr.rows.length ? `<div class="table-wrap"><table><tr><th><input type="checkbox" id="tall"></th><th>Original</th><th class="hide-sm">Deleted in</th><th></th></tr>
+      ${tr.rows.map((t) => `<tr><td><input type="checkbox" data-tid="${t.id}"></td>${pathCell(t.original_path)}<td class="muted small hide-sm">${dur(t.expires - Date.now() / 1000)}</td>
         <td style="white-space:nowrap"><button class="link" data-restore="${t.id}">restore</button>
         <button class="link danger" data-tdel="${t.id}">delete now</button></td></tr>`).join("")}</table></div>`
       : '<div class="muted small">Originals of encoded files are kept here for the number of days set in Settings.</div>'}
   </div>`;
   $("#pz").onclick = () => act(() => api("/api/encoding/pause", { method: "POST", body: { paused: !d.encoding_paused } })).then(views.queue);
   $("#clr") && ($("#clr").onclick = () => act(() => api("/api/jobs/history", { method: "DELETE" })).then(views.queue));
-  $$("[data-cancel]").forEach((b) => (b.onclick = () => act(() => api(`/api/jobs/${b.dataset.cancel}/cancel`, { method: "POST" }), "Canceling…")));
-  $$("[data-top]").forEach((b) => (b.onclick = () => act(() => api(`/api/jobs/${b.dataset.top}/top`, { method: "POST" }))));
+  $("#qprev") && ($("#qprev").onclick = () => { queueState.offset = Math.max(0, queueState.offset - queueState.limit); views.queue(); });
+  $("#qnext") && ($("#qnext").onclick = () => { queueState.offset += queueState.limit; views.queue(); });
+  $("#cancelAllQueued") && ($("#cancelAllQueued").onclick = () => confirm(`Cancel all ${d.queued_total} queued jobs? They'll stay in the library to queue again later.`) &&
+    act(() => api("/api/jobs/queued", { method: "DELETE" }), "Queue cleared").then(() => { queueState.offset = 0; views.queue(); }));
+  $$("[data-cancel]").forEach((b) => (b.onclick = () => act(() => api(`/api/jobs/${b.dataset.cancel}/cancel`, { method: "POST" }), "Canceling…").then(views.queue)));
+  $$("[data-top]").forEach((b) => (b.onclick = () => act(() => api(`/api/jobs/${b.dataset.top}/top`, { method: "POST" })).then(views.queue)));
   $$("[data-retry]").forEach((b) => (b.onclick = () => act(() => api(`/api/jobs/${b.dataset.retry}/retry`, { method: "POST" }), "Queued again")));
   $$("[data-restore]").forEach((b) => (b.onclick = () => confirm("Put the original back and delete the encoded version?") &&
-    act(() => api(`/api/trash/${b.dataset.restore}/restore`, { method: "POST" }), "Original restored")));
+    act(() => api(`/api/trash/${b.dataset.restore}/restore`, { method: "POST" }), "Original restored").then(views.queue)));
   $$("[data-tdel]").forEach((b) => (b.onclick = () => confirm("Delete this original permanently?") &&
-    act(() => api(`/api/trash/${b.dataset.tdel}`, { method: "DELETE" }), "Deleted")));
+    act(() => api(`/api/trash/${b.dataset.tdel}`, { method: "DELETE" }), "Deleted").then(views.queue)));
+  const tUpd = () => {
+    const n = $$("[data-tid]:checked").length;
+    $("#trestore") && ($("#trestore").disabled = !n);
+    $("#tdelsel") && ($("#tdelsel").disabled = !n);
+  };
+  $$("[data-tid]").forEach((c) => (c.onchange = tUpd));
+  $("#tall") && ($("#tall").onchange = (e) => { $$("[data-tid]").forEach((c) => (c.checked = e.target.checked)); tUpd(); });
+  $("#trestore") && ($("#trestore").onclick = async () => {
+    const ids = $$("[data-tid]:checked").map((c) => Number(c.dataset.tid));
+    if (!confirm(`Restore ${ids.length} original file(s) and delete their encoded versions?`)) return;
+    const r = await act(() => api("/api/trash/restore-batch", { method: "POST", body: { ids } }));
+    if (r) { toast(`${r.restored.length} restored${r.failed.length ? `, ${r.failed.length} failed` : ""}`, !!r.failed.length); views.queue(); }
+  });
+  $("#tdelsel") && ($("#tdelsel").onclick = async () => {
+    const ids = $$("[data-tid]:checked").map((c) => Number(c.dataset.tid));
+    if (!confirm(`Permanently delete ${ids.length} original file(s)? This can't be undone.`)) return;
+    const r = await act(() => api("/api/trash/delete-batch", { method: "POST", body: { ids } }));
+    if (r) { toast(`${r.deleted} deleted${r.failed.length ? `, ${r.failed.length} failed` : ""}`, !!r.failed.length); views.queue(); }
+  });
 });
 
 // ---------------------------------------------------------------- folder suggestions for path inputs
