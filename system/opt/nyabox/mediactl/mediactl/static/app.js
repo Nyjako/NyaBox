@@ -525,7 +525,7 @@ views.duplicates = async () => {
     <h2 style="margin:0">Duplicates</h2><span class="spacer"></span>
     <span class="muted small">${d.last_scan ? "last checked " + ago(d.last_scan) : "not checked yet"}</span>
   </div>
-  <div class="help" style="margin-top:8px">Runs automatically across all library folders on its own schedule (Settings → Library). Byte-identical copies are flagged today; matching re-encodes by name and by comparing frames is planned next - nothing here is ever deleted without you picking which copy to keep.</div>
+  <div class="help" style="margin-top:8px">Runs automatically across all library folders on its own schedule (Settings → Library). Byte-identical copies and same-name/duration matches across folders are flagged; comparing frames for re-encodes with unrecognizable names is planned next - nothing here is ever deleted without you picking which copy to keep.</div>
   </div>
   ${d.groups.length ? d.groups.map((g) => `<div class="card">
     <div class="row" style="margin-bottom:10px"><b>${g.files.length} copies</b>
@@ -533,22 +533,28 @@ views.duplicates = async () => {
       ${g.confidence != null ? `<span class="pill">${g.confidence.toFixed(0)}% similar</span>` : ""}
       <span class="spacer"></span>
       <button class="link" data-dismiss="${g.id}">not a duplicate</button>
-      <button class="primary" data-resolve="${g.id}">Keep selected, trash the rest</button></div>
-    ${g.kind === "exact" ? '<div class="muted small" style="margin-bottom:8px">Exact byte-for-byte copies - any one of these is safe to keep.</div>' : ""}
-    <div class="table-wrap"><table><tr><th></th><th>File</th><th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th></tr>
-      ${g.files.map((f, i) => `<tr>
-        <td><input type="radio" name="keep-${g.id}" value="${esc(f.path)}" ${i === 0 ? "checked" : ""}></td>
-        ${pathCell(f.path)}
+      <button class="primary" data-resolve="${g.id}">Resolve</button></div>
+    ${g.kind === "exact" ? '<div class="muted small" style="margin-bottom:8px">Exact byte-for-byte copies - any one of these is safe to keep.</div>'
+      : '<div class="muted small" style="margin-bottom:8px">Pick which copy\'s quality to keep, and optionally a different copy\'s location to move it to.</div>'}
+    <div class="table-wrap"><table><tr><th>Keep</th><th>File</th><th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th><th>Use this path</th></tr>
+      ${g.files.map((f) => { const def = g.recommended_path || g.files[0].path; return `<tr>
+        <td><input type="radio" name="keep-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}></td>
+        ${pathCell(f.path)}${f.path === g.recommended_path ? ' <span class="pill ok">recommended</span>' : ""}
         <td class="hide-sm">${f.width ? f.width + "×" + f.height : ""}</td>
         <td class="num">${bytes(f.size)}</td><td class="num hide-sm">${f.bitrate ? (f.bitrate / 1e6).toFixed(1) + " Mb/s" : ""}</td>
-      </tr>`).join("")}</table></div>
+        <td><input type="radio" name="path-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}></td>
+      </tr>`; }).join("")}</table></div>
   </div>`).join("") : '<div class="card"><div class="empty">No duplicates found.</div></div>'}`;
   $$("[data-resolve]").forEach((b) => (b.onclick = async () => {
     const gid = b.dataset.resolve;
     const keep = $(`input[name="keep-${gid}"]:checked`)?.value;
+    const target = $(`input[name="path-${gid}"]:checked`)?.value;
     if (!keep) return;
-    if (!confirm("Keep the selected copy and move the others to Kept originals (restorable from the Encoding page)?")) return;
-    if (await act(() => api(`/api/duplicates/${gid}/resolve`, { method: "POST", body: { keep_path: keep } }), "Resolved")) views.duplicates();
+    const msg = target && target !== keep
+      ? "Keep that copy's quality, move it to the other copy's location, and trash the rest (restorable from the Encoding page)?"
+      : "Keep the selected copy and move the others to Kept originals (restorable from the Encoding page)?";
+    if (!confirm(msg)) return;
+    if (await act(() => api(`/api/duplicates/${gid}/resolve`, { method: "POST", body: { keep_path: keep, target_path: target } }), "Resolved")) views.duplicates();
   }));
   $$("[data-dismiss]").forEach((b) => (b.onclick = async () => {
     if (!confirm("Mark this as not a duplicate? It won't be flagged again.")) return;

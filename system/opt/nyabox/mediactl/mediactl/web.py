@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from . import db, logs, logsetup, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
-from .dedup import group_signature
+from .dedup import group_signature, recommend_best
 from .encoder import EncodeError, move_to_trash, restore_from_trash
 from .scanner import is_already_efficient, is_candidate, queue_paths, savings_ratio
 
@@ -572,7 +572,11 @@ def duplicates():
         files = [f for m in members if (f := db.q1("SELECT * FROM files WHERE path=?", (m["path"],)))]
         if len(files) < 2:
             continue  # a member vanished since the scan (moved/deleted outside the dashboard)
-        out.append({"id": g["id"], "kind": g["kind"], "confidence": g["confidence"], "files": files})
+        # Byte-identical copies have no quality difference to recommend between - only meaningful
+        # once files can actually differ (name/visual matches).
+        recommended = recommend_best(files) if g["kind"] != "exact" else None
+        out.append({"id": g["id"], "kind": g["kind"], "confidence": g["confidence"], "files": files,
+                    "recommended_path": recommended})
     return {"groups": out, "last_scan": db.get_state("last_dedup_scan", 0)}
 
 

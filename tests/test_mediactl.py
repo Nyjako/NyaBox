@@ -1038,9 +1038,80 @@ def test_run_dedup_scan_disabled_at_zero_interval(env):
     settings = db.set_settings({"dedup_scan_interval_hours": 0})
 
     stats = dedup.run_dedup_scan(settings)
-    assert "exact" not in stats
+    assert "exact" not in stats and "name" not in stats
     assert db.q("SELECT * FROM dup_groups") == []
     assert db.get_state("last_dedup_scan") == stats["finished"]
+
+
+def test_run_dedup_scan_runs_both_passes_when_enabled(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
+    b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(env), 1000))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(env), 1000))
+
+    stats = dedup.run_dedup_scan(db.get_settings())
+    assert stats["exact"] == 1 and stats["name"] == 0  # byte-identical already covers this pair
+
+
+def test_normalize_name_strips_noise_keeps_episode_and_year():
+    from mediactl import dedup
+    a = dedup.normalize_name("/mnt/nas/Show (2020)/Show.S01E01.1080p.WEB-DL.mkv")
+    b = dedup.normalize_name("/srv/media/Show/[SubsPlease] Show - S01E01 (1080p) [DEADBEEF].mkv")
+    other_ep = dedup.normalize_name("/srv/media/Show/Show.S01E02.1080p.WEB-DL.mkv")
+    assert a == b
+    assert a != other_ep  # different episode numbers must not collide
+
+
+def test_recommend_best_prefers_higher_resolution_then_bitrate():
+    from mediactl import dedup
+    low = {"path": "/a/low.mkv", "width": 1280, "height": 720, "bitrate": 2_000_000, "fps": 24, "codec": "h264"}
+    high = {"path": "/a/high.mkv", "width": 1920, "height": 1080, "bitrate": 8_000_000, "fps": 24, "codec": "h264"}
+    assert dedup.recommend_best([low, high]) == "/a/high.mkv"
+
+    same_res_a = {"path": "/a/weak.mkv", "width": 1920, "height": 1080, "bitrate": 2_000_000, "fps": 24, "codec": "h264"}
+    same_res_b = {"path": "/a/strong.mkv", "width": 1920, "height": 1080, "bitrate": 8_000_000, "fps": 24, "codec": "h264"}
+    assert dedup.recommend_best([same_res_a, same_res_b]) == "/a/strong.mkv"
+
+
+def test_find_name_duplicates_matches_across_folders_by_duration(env):
+    from mediactl import db, dedup
+    (env / "Show A").mkdir()
+    (env / "Show A 1080p").mkdir()
+    a = env / "Show A" / "Show.S01E01.720p.mkv"; a.write_bytes(b"a" * 100)
+    b = env / "Show A 1080p" / "Show.S01E01.1080p.mkv"; b.write_bytes(b"b" * 200)
+    for p, dur in [(a, 1200.0), (b, 1203.0)]:
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,?,?)", (str(p), str(env), p.stat().st_size, dur))
+
+    assert dedup.find_name_duplicates() == 1
+    groups = db.q("SELECT * FROM dup_groups WHERE kind='name'")
+    assert len(groups) == 1
+    members = {r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (groups[0]["id"],))}
+    assert members == {str(a), str(b)}
+
+
+def test_find_name_duplicates_requires_close_duration(env):
+    from mediactl import db, dedup
+    (env / "sub").mkdir()
+    a = env / "Movie.2020.mkv"; a.write_bytes(b"a")
+    b = env / "sub" / "Movie.2020.mkv"; b.write_bytes(b"b")
+    # same normalized name, but durations far enough apart to not be the same cut/encode
+    db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,?,?)", (str(a), str(env), 1, 1200.0))
+    db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,?,?)", (str(b), str(env), 1, 2400.0))
+
+    assert dedup.find_name_duplicates() == 0
+
+
+def test_find_name_duplicates_skips_signature_already_found_exact(env):
+    from mediactl import db, dedup
+    a = env / "Show.S01E01.mkv"; a.write_bytes(b"same")
+    b = env / "sub" / "Show.S01E01.mkv"
+    (env / "sub").mkdir(); b.write_bytes(b"same")
+    for p, dur in [(a, 1200.0), (b, 1200.0)]:
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,?,?)", (str(p), str(env), p.stat().st_size, dur))
+
+    assert dedup.find_exact_duplicates() == 1
+    assert dedup.find_name_duplicates() == 0  # identical pair already covered - no redundant group
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
@@ -1071,6 +1142,7 @@ def test_duplicates_list_and_resolve(web_client, tmp_path):
     assert len(body["groups"]) == 1
     g = body["groups"][0]
     assert g["kind"] == "exact" and {f["path"] for f in g["files"]} == {str(a), str(b)}
+    assert g["recommended_path"] is None  # byte-identical copies have nothing to recommend between
 
     r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(a)})
     assert r.status_code == 200
@@ -1080,6 +1152,23 @@ def test_duplicates_list_and_resolve(web_client, tmp_path):
     assert web.db.q("SELECT * FROM dup_groups") == []
     trash = web.db.q1("SELECT * FROM trash")
     assert trash and trash["original_path"] == str(b)  # moved to trash, not just deleted
+
+
+def test_duplicates_list_recommends_best_quality_for_name_group(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    low = tmp_path / "Show S01E01.mkv"; low.write_bytes(b"x")
+    high = tmp_path / "Show S01E01 1080p.mkv"; high.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size, width, height, bitrate, fps, codec) VALUES(?,?,1,640,360,500000,24,'h264')",
+              (str(low), str(tmp_path)))
+    web.db.ex("INSERT INTO files(path, root, size, width, height, bitrate, fps, codec) VALUES(?,?,1,1920,1080,8000000,24,'h264')",
+              (str(high), str(tmp_path)))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('name', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(low)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(high)))
+
+    g = client.get("/api/duplicates").json()["groups"][0]
+    assert g["recommended_path"] == str(high)
 
 
 def test_duplicates_resolve_with_move(web_client, tmp_path):
