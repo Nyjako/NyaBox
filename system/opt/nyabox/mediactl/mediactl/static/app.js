@@ -525,7 +525,7 @@ views.duplicates = async () => {
     <h2 style="margin:0">Duplicates</h2><span class="spacer"></span>
     <span class="muted small">${d.last_scan ? "last checked " + ago(d.last_scan) : "not checked yet"}</span>
   </div>
-  <div class="help" style="margin-top:8px">Runs automatically across all library folders on its own schedule (Settings → Library). Byte-identical copies and same-name/duration matches across folders are flagged; comparing frames for re-encodes with unrecognizable names is planned next - nothing here is ever deleted without you picking which copy to keep.</div>
+  <div class="help" style="margin-top:8px">Runs automatically across all library folders on its own schedule (Settings → Library): byte-identical copies, same-name/duration matches across folders, and - for anything left with no name in common - a handful of sampled frames compared directly. Nothing here is ever deleted without you picking which copy to keep.</div>
   </div>
   ${d.groups.length ? d.groups.map((g) => `<div class="card">
     <div class="row" style="margin-bottom:10px"><b>${g.files.length} copies</b>

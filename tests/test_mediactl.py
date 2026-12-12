@@ -1043,7 +1043,7 @@ def test_run_dedup_scan_disabled_at_zero_interval(env):
     assert db.get_state("last_dedup_scan") == stats["finished"]
 
 
-def test_run_dedup_scan_runs_both_passes_when_enabled(env):
+def test_run_dedup_scan_runs_all_three_passes_when_enabled(env):
     from mediactl import db, dedup
     a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
     b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
@@ -1052,6 +1052,7 @@ def test_run_dedup_scan_runs_both_passes_when_enabled(env):
 
     stats = dedup.run_dedup_scan(db.get_settings())
     assert stats["exact"] == 1 and stats["name"] == 0  # byte-identical already covers this pair
+    assert stats["visual"] == 0  # no duration on these rows, so nothing for it to even cluster
 
 
 def test_normalize_name_strips_noise_keeps_episode_and_year():
@@ -1112,6 +1113,59 @@ def test_find_name_duplicates_skips_signature_already_found_exact(env):
 
     assert dedup.find_exact_duplicates() == 1
     assert dedup.find_name_duplicates() == 0  # identical pair already covered - no redundant group
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_frame_similarity_identifies_same_source_reencoded(tmp_path):
+    from mediactl import dedup
+    a = tmp_path / "a.mkv"
+    _make(a, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    b = tmp_path / "b.mkv"
+    _make(b, ["-i", str(a), "-vf", "scale=640:480", "-r", "30", "-c:v", "libx264", "-crf", "30"])
+
+    score = dedup.frame_similarity(str(a), 2.0, str(b), 2.0)
+    assert score is not None and score >= dedup.VISUAL_SIMILARITY_THRESHOLD
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_frame_similarity_low_for_different_content(tmp_path):
+    from mediactl import dedup
+    a = tmp_path / "a.mkv"
+    _make(a, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
+    b = tmp_path / "b.mkv"
+    _make(b, ["-f", "lavfi", "-i", "smptebars=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
+
+    score = dedup.frame_similarity(str(a), 2.0, str(b), 2.0)
+    assert score is not None and score < dedup.VISUAL_SIMILARITY_THRESHOLD
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_find_visual_duplicates_matches_unnamed_reencodes(env):
+    from mediactl import db, dedup
+    a = env / "video1.mkv"
+    _make(a, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    b = env / "video2.mkv"
+    _make(b, ["-i", str(a), "-vf", "scale=640:480", "-r", "30", "-c:v", "libx264", "-crf", "30"])
+    for p in (a, b):
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,?,2.0)", (str(p), str(env), p.stat().st_size))
+
+    assert dedup.find_name_duplicates() == 0  # names share nothing in common
+    assert dedup.find_visual_duplicates() == 1
+    groups = db.q("SELECT * FROM dup_groups WHERE kind='visual'")
+    assert len(groups) == 1 and groups[0]["confidence"] >= dedup.VISUAL_SIMILARITY_THRESHOLD
+    members = {r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (groups[0]["id"],))}
+    assert members == {str(a), str(b)}
+
+
+def test_find_visual_duplicates_respects_exclude(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"a")
+    b = env / "b.mkv"; b.write_bytes(b"b")
+    db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,10.0)", (str(a), str(env)))
+    db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,10.0)", (str(b), str(env)))
+
+    # both excluded - never even reaches ffmpeg, so this doesn't need a real video or ffmpeg installed
+    assert dedup.find_visual_duplicates(exclude={str(a), str(b)}) == 0
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")

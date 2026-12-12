@@ -28,13 +28,14 @@
   for anything under /srv or /mnt with rename/move/delete (including moving across drives) - plus a
   list of folders Jellyfin couldn't identify, so you can rename them by hand (online metadata
   auto-suggestion is a planned feature)
-- **Duplicate detection**: finds byte-identical copies, and different-quality copies of the same
-  episode/movie by name across every library folder (even across different folders/drives) and
-  close duration, on its own weekly schedule (Settings → Library). Pick which copy to keep -
-  optionally moving it to a different copy's location, e.g. keep the better encode but leave it at
-  the name/location you already use - with the loser going through the same originals-kept safety
-  net as an encode, and a best-quality suggestion based on resolution/bitrate. Comparing sampled
-  frames to catch re-encodes with unrecognizable names is planned on top of this.
+- **Duplicate detection**: finds byte-identical copies, different-quality copies of the same
+  episode/movie by name (even across different folders/drives) and close duration, and - for
+  anything left with no name in common - the same source re-encoded under an unrecognizable name,
+  by comparing a handful of sampled frames directly. Runs on its own weekly schedule (Settings →
+  Library). Pick which copy to keep - optionally moving it to a different copy's location, e.g.
+  keep the better encode but leave it at the name/location you already use - with the loser going
+  through the same originals-kept safety net as an encode, and a best-quality suggestion based on
+  resolution/bitrate.
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **File sharing**: re-share any combination of local/mounted folders as one SMB share for other devices on the LAN, from the dashboard's Settings page
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.

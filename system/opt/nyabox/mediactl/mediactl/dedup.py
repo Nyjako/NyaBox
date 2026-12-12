@@ -1,15 +1,14 @@
 """Finds duplicate copies of the same video across all library folders.
 
-Two signals so far:
+Three signals:
   * exact: byte-identical files (hash files that collide on size, flag the ones that collide on
     hash too)
   * name: same normalized title + close enough duration, anywhere in the library (different
     folders, different library roots) - catches re-encodes/different-quality copies that aren't
     byte-identical
-
-Frame-similarity comparison for re-encodes that don't even share a recognizable name is layered on
-top of this same scan in later work - it'll record its findings the same way, as rows in
-dup_groups/dup_members, so the review/resolve API and UI don't need to change when it lands.
+  * visual: files with no usable name match but a close enough duration get a handful of sampled
+    frames compared with ffmpeg's own SSIM filter - the slowest, most expensive check, so it only
+    runs on whatever's left after the cheaper two have already claimed their matches
 
 Runs on its own schedule (dedup_scan_interval_hours), separate from the regular library scan:
 hashing/comparing a whole NAS library is much heavier than probing codec/bitrate, so it needs a
@@ -21,6 +20,7 @@ import hashlib
 import logging
 import os
 import re
+import subprocess
 import time
 
 from . import db
@@ -28,6 +28,7 @@ from .scanner import normalized_kbps
 
 log = logging.getLogger("mediactl.dedup")
 
+FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 _HASH_CHUNK = 4 * 1024 * 1024
 
 # Scene/release noise stripped before comparing names - deliberately conservative (an unrecognized
@@ -178,6 +179,108 @@ def find_name_duplicates() -> int:
     return found
 
 
+VISUAL_SIMILARITY_THRESHOLD = 90.0  # average SSIM %, below which two files are treated as unrelated
+_SAMPLE_FRACTIONS = (0.15, 0.3, 0.5, 0.7, 0.85)  # proportional timestamps - works regardless of
+                                                  # the two files' durations/frame rates differing
+_SSIM_RE = re.compile(r"All:([\d.]+)")
+
+
+def _frame_ssim(path_a: str, t_a: float, path_b: str, t_b: float, timeout: int = 30) -> float | None:
+    """SSIM (0-1) between one frame of each file at its own given timestamp - scaled down and
+    grayscaled first so resolution/color differences between encodes don't skew the comparison."""
+    # Deliberately not "-v error": the ssim filter prints its "All:" score at info level, which
+    # that would silently swallow.
+    cmd = [FFMPEG, "-nostdin", "-hide_banner",
+           "-ss", f"{t_a:.2f}", "-i", path_a, "-ss", f"{t_b:.2f}", "-i", path_b,
+           "-lavfi", "[0:v]scale=160:90,format=gray[a];[1:v]scale=160:90,format=gray[b];[a][b]ssim",
+           "-f", "null", "-frames:v", "1", "-"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        log.warning("ssim compare of %s vs %s failed: %s", path_a, path_b, e)
+        return None
+    m = _SSIM_RE.search(out.stderr)
+    return float(m.group(1)) if m else None
+
+
+def frame_similarity(path_a: str, duration_a: float, path_b: str, duration_b: float) -> float | None:
+    """Average SSIM across a handful of sample points, as a 0-100 percentage - or None if ffmpeg
+    couldn't produce a score at any sample point (unreadable file, timeout, ...)."""
+    scores = []
+    for frac in _SAMPLE_FRACTIONS:
+        s = _frame_ssim(path_a, duration_a * frac, path_b, duration_b * frac)
+        if s is not None:
+            scores.append(s)
+    return sum(scores) / len(scores) * 100 if scores else None
+
+
+def _match_cluster_visually(cluster: list[dict]) -> int:
+    """Pairwise-compares every file in a duration cluster, unions pairs over the similarity
+    threshold into connected components (a transitive match: A~B and B~C groups all three even if
+    A and C weren't compared directly... they will have been, since every pair in a cluster is
+    compared, but this also tolerates one borderline pair that individually just missed), and
+    records each resulting component of 2+ files as one group."""
+    n = len(cluster)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    scores: dict[tuple[int, int], float] = {}
+    for a in range(n):
+        for b in range(a + 1, n):
+            s = frame_similarity(cluster[a]["path"], cluster[a]["duration"], cluster[b]["path"], cluster[b]["duration"])
+            if s is None:
+                continue
+            scores[(a, b)] = s
+            if s >= VISUAL_SIMILARITY_THRESHOLD:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[ra] = rb
+
+    components: dict[int, list[int]] = {}
+    for idx in range(n):
+        components.setdefault(find(idx), []).append(idx)
+
+    found = 0
+    for members in components.values():
+        if len(members) < 2:
+            continue
+        pair_scores = [scores[(a, b)] for a in members for b in members if a < b and (a, b) in scores]
+        confidence = sum(pair_scores) / len(pair_scores) if pair_scores else None
+        if _record_group("visual", [cluster[i]["path"] for i in members], confidence):
+            found += 1
+    return found
+
+
+def find_visual_duplicates(exclude: set[str] | None = None) -> int:
+    """Frame-similarity comparison for files with no usable name match. `exclude` is normally
+    every path the exact/name passes already matched this scan - no point running the slowest
+    check on files already resolved by a cheaper one."""
+    busy = _busy_paths()
+    exclude = exclude or set()
+    rows = [r for r in db.q("SELECT path, duration FROM files")
+            if r["path"] not in busy and r["path"] not in exclude and r["duration"]]
+    rows.sort(key=lambda r: r["duration"])
+
+    found = 0
+    cluster: list[dict] = []
+    for r in rows:
+        if cluster:
+            tol = max(_DURATION_TOLERANCE_FLOOR_S, cluster[-1]["duration"] * _DURATION_TOLERANCE_PCT)
+            if r["duration"] - cluster[-1]["duration"] > tol:
+                if len(cluster) > 1:
+                    found += _match_cluster_visually(cluster)
+                cluster = []
+        cluster.append(r)
+    if len(cluster) > 1:
+        found += _match_cluster_visually(cluster)
+    return found
+
+
 def run_dedup_scan(settings: dict | None = None) -> dict:
     """Clears out the previous run's (unresolved, non-dismissed) groups and rebuilds them fresh -
     simpler and safer than trying to reconcile incremental changes, and cheap enough at a weekly
@@ -189,6 +292,8 @@ def run_dedup_scan(settings: dict | None = None) -> dict:
         db.ex("DELETE FROM dup_groups")
         stats["exact"] = find_exact_duplicates()
         stats["name"] = find_name_duplicates()
+        covered = {r["path"] for r in db.q("SELECT path FROM dup_members")}
+        stats["visual"] = find_visual_duplicates(exclude=covered)
     stats["finished"] = time.time()
     db.set_state("last_dedup_scan", stats["finished"])
     log.info("dedup scan done: %s", stats)
