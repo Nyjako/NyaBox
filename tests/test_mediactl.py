@@ -1294,6 +1294,65 @@ def test_duplicates_resolve_with_move(web_client, tmp_path):
     assert web.db.q1("SELECT * FROM files WHERE path=?", (str(v1),)) is not None
 
 
+def test_resolve_folder_group_keeps_best_quality_at_target_dir(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    dir_a = tmp_path / "dirA"; dir_a.mkdir()
+    dir_b = tmp_path / "dirB"; dir_b.mkdir()
+    a1 = dir_a / "ep1.mkv"; a1.write_bytes(b"A-good-ep1")
+    b1 = dir_b / "ep1.mkv"; b1.write_bytes(b"B-bad-ep1")
+    a2 = dir_a / "ep2.mkv"; a2.write_bytes(b"A-bad-ep2")
+    b2 = dir_b / "ep2.mkv"; b2.write_bytes(b"B-good-ep2")
+
+    def ins(p, w, h):
+        web.db.ex("INSERT INTO files(path, root, size, width, height, bitrate, fps, codec) VALUES(?,?,?,?,?,?,?,?)",
+                  (str(p), str(tmp_path), p.stat().st_size, w, h, 4_000_000, 24, "h264"))
+    ins(a1, 1920, 1080); ins(b1, 1280, 720)   # ep1: dirA already has the better copy
+    ins(a2, 1280, 720); ins(b2, 1920, 1080)   # ep2: dirB has the better copy
+
+    g1 = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('name', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (g1, str(a1)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (g1, str(b1)))
+    g2 = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('name', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (g2, str(a2)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (g2, str(b2)))
+
+    r = client.post("/api/duplicates/folder-group/resolve", json={"group_ids": [g1, g2], "target_dir": str(dir_a)})
+    assert r.status_code == 200 and r.json() == {"resolved": 2, "failed": []}
+
+    assert a1.read_bytes() == b"A-good-ep1" and not b1.exists()  # already best in dirA - untouched
+    assert a2.read_bytes() == b"B-good-ep2" and not b2.exists()  # better copy moved in, same filename
+    assert web.db.q("SELECT * FROM dup_groups") == []
+
+
+def test_resolve_folder_group_fails_gracefully_for_unknown_group(web_client, tmp_path):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/duplicates/folder-group/resolve", json={"group_ids": [9999], "target_dir": str(tmp_path)})
+    assert r.status_code == 200
+    assert r.json() == {"resolved": 0, "failed": [{"id": 9999, "error": "group not found"}]}
+
+
+def test_resolve_folder_group_fails_when_target_dir_not_in_group(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    dir_a = tmp_path / "dirA"; dir_a.mkdir()
+    dir_b = tmp_path / "dirB"; dir_b.mkdir()
+    a = dir_a / "x.mkv"; a.write_bytes(b"x")
+    b = dir_b / "x.mkv"; b.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(tmp_path), 1))
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(a)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(b)))
+
+    r = client.post("/api/duplicates/folder-group/resolve", json={"group_ids": [gid], "target_dir": str(tmp_path / "dirC")})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["resolved"] == 0 and body["failed"][0]["id"] == gid
+    assert a.exists() and b.exists()  # nothing touched on failure
+
+
 def test_duplicates_resolve_rejects_path_outside_group(web_client, tmp_path):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})

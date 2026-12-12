@@ -586,7 +586,7 @@ views.duplicates = async () => {
     }
   }
 
-  function wireHandlers() {
+  function wireHandlers(clusters) {
     $("#dupScanBtn") && ($("#dupScanBtn").onclick = () => {
       act(() => api("/api/duplicates/scan", { method: "POST" }), "Scan requested - runs in the background");
       pollScan();
@@ -595,6 +595,17 @@ views.duplicates = async () => {
       if (dupFolderExpanded.has(el.dataset.dupfolder)) dupFolderExpanded.delete(el.dataset.dupfolder);
       else dupFolderExpanded.add(el.dataset.dupfolder);
       loadDuplicates();
+    }));
+    $$("[data-dupresolveall]").forEach((b) => (b.onclick = async () => {
+      const key = b.dataset.dupresolveall;
+      const cluster = clusters.find((c) => c.key === key);
+      const targetDir = $(`input[name="dupdir-${key}"]:checked`)?.value;
+      if (!cluster || !targetDir) return;
+      if (!confirm(`Keep all ${cluster.groups.length} file(s) at:\n${targetDir}\n\nThe better-quality copy of each (or whichever already needs no move) ends up there; everything else goes to Kept originals. Continue?`)) return;
+      const r = await act(() => api("/api/duplicates/folder-group/resolve", {
+        method: "POST", body: { group_ids: cluster.groups.map((g) => g.id), target_dir: targetDir },
+      }));
+      if (r) { toast(`${r.resolved} resolved${r.failed.length ? `, ${r.failed.length} failed` : ""}`, !!r.failed.length); loadDuplicates(); }
     }));
     $$("[data-resolve]").forEach((b) => (b.onclick = async () => {
       const gid = b.dataset.resolve;
@@ -631,11 +642,14 @@ views.duplicates = async () => {
       <div class="row" style="cursor:pointer" data-dupfolder="${esc(c.key)}">
         <span class="ficon">📁</span><b style="flex:1">${c.groups.length} duplicate files between these folders</b>
         <button class="link">${dupFolderExpanded.has(c.key) ? "hide" : "show"}</button></div>
-      <div class="muted small" style="margin:6px 0 0 28px">${esc(c.dirs[0])}<br>${esc(c.dirs[1])}</div>
+      <div class="muted small" style="margin:8px 0 10px 28px">Keep everything at:<br>
+        ${c.dirs.map((dir, i) => `<label style="display:block;margin-top:4px"><input type="radio" name="dupdir-${esc(c.key)}" value="${esc(dir)}" ${i === 0 ? "checked" : ""}> ${esc(dir)}</label>`).join("")}
+      </div>
+      <div class="row" style="margin:0 0 4px 28px"><button class="primary" data-dupresolveall="${esc(c.key)}">Resolve all ${c.groups.length} as a group</button></div>
       ${dupFolderExpanded.has(c.key) ? `<div style="margin-top:12px;display:grid;gap:14px">${c.groups.map(dupGroupHtml).join("")}</div>` : ""}
     </div>`).join("")}
     ${solo.map(dupGroupHtml).join("")}`;
-    wireHandlers();
+    wireHandlers(clusters);
     const st = await api("/api/duplicates/scan-status").catch(() => ({}));
     renderScanStatus(st);
     if (st.running) pollScan();

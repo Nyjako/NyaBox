@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from . import db, logs, logsetup, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
-from .dedup import group_signature, recommend_best
+from .dedup import group_signature, quality_score, recommend_best
 from .encoder import EncodeError, move_to_trash, restore_from_trash
 from .scanner import is_already_efficient, is_candidate, queue_paths, savings_ratio
 
@@ -591,6 +591,72 @@ def duplicate_scan_status():
     return db.get_state("dedup_scan", {})
 
 
+def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
+    """Keeps `keep_path`'s content at `target_path` (moving it there first if they differ) and
+    trashes every other member of the group. Shared by the single-group and group-of-groups
+    (folder-pair) resolve endpoints below."""
+    members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (group_id,))]
+    if not members:
+        raise HTTPException(404)
+    if keep_path not in members:
+        raise HTTPException(400, "keep_path isn't a member of this group")
+    if target_path not in members:
+        raise HTTPException(400, "target_path isn't a member of this group")
+
+    settings = db.get_settings()
+    for p in members:
+        if p == keep_path:
+            continue
+        if os.path.exists(p):
+            move_to_trash(p, settings)
+        db.ex("DELETE FROM files WHERE path=?", (p,))
+    if target_path != keep_path:
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        shutil.move(keep_path, target_path)
+        db.ex("UPDATE files SET path=? WHERE path=?", (target_path, keep_path))
+    db.ex("DELETE FROM dup_members WHERE group_id=?", (group_id,))
+    db.ex("DELETE FROM dup_groups WHERE id=?", (group_id,))
+
+
+class ResolveFolderGroupReq(BaseModel):
+    group_ids: list[int]
+    target_dir: str  # which of the (exactly two, per group) parent folders to keep everything at
+
+
+# Registered before the parameterized /api/duplicates/{group_id}/resolve below: Starlette matches
+# routes by position, and {group_id} (typed int) would otherwise swallow this literal path first,
+# failing path-param validation (422) instead of ever reaching this handler.
+@app.post("/api/duplicates/folder-group/resolve", dependencies=[Depends(auth)])
+def resolve_folder_group(req: ResolveFolderGroupReq):
+    """Resolves every listed group in one go, all toward the same destination folder: for each,
+    the member already in target_dir is kept in place unless the OTHER member is strictly better
+    quality, in which case that one is moved in instead (replacing it) - "keep whichever's better,
+    or whichever needs no move if they're a tie" is exactly what a human clicking through each pair
+    individually would do, just without the clicking."""
+    target_dir = os.path.normpath(req.target_dir)
+    resolved, failed = 0, []
+    for gid in req.group_ids:
+        try:
+            members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (gid,))]
+            if not members:
+                raise ValueError("group not found")
+            target_member = next((p for p in members if os.path.dirname(p) == target_dir), None)
+            if not target_member:
+                raise ValueError("no member of this group is in that folder")
+            files = [f for p in members if (f := db.q1("SELECT * FROM files WHERE path=?", (p,)))]
+            if len(files) < 2:
+                raise ValueError("a member is missing from the library")
+            target_file = next(f for f in files if f["path"] == target_member)
+            best_score = max(quality_score(f) for f in files)
+            keep = target_member if quality_score(target_file) == best_score else next(
+                f["path"] for f in files if quality_score(f) == best_score)
+            _resolve_group(gid, keep, target_member)
+            resolved += 1
+        except Exception as e:  # noqa: BLE001 - one group's failure shouldn't abort the rest
+            failed.append({"id": gid, "error": getattr(e, "detail", None) or str(e)})
+    return {"resolved": resolved, "failed": failed}
+
+
 class ResolveDupReq(BaseModel):
     keep_path: str
     target_path: str | None = None  # defaults to keep_path (no move) if omitted
@@ -598,28 +664,7 @@ class ResolveDupReq(BaseModel):
 
 @app.post("/api/duplicates/{group_id}/resolve", dependencies=[Depends(auth)])
 def resolve_duplicate(group_id: int, req: ResolveDupReq):
-    members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (group_id,))]
-    if not members:
-        raise HTTPException(404)
-    if req.keep_path not in members:
-        raise HTTPException(400, "keep_path isn't a member of this group")
-    target = req.target_path or req.keep_path
-    if target not in members:
-        raise HTTPException(400, "target_path isn't a member of this group")
-
-    settings = db.get_settings()
-    for p in members:
-        if p == req.keep_path:
-            continue
-        if os.path.exists(p):
-            move_to_trash(p, settings)
-        db.ex("DELETE FROM files WHERE path=?", (p,))
-    if target != req.keep_path:
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        shutil.move(req.keep_path, target)
-        db.ex("UPDATE files SET path=? WHERE path=?", (target, req.keep_path))
-    db.ex("DELETE FROM dup_members WHERE group_id=?", (group_id,))
-    db.ex("DELETE FROM dup_groups WHERE id=?", (group_id,))
+    _resolve_group(group_id, req.keep_path, req.target_path or req.keep_path)
     return {"ok": True}
 
 

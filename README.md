@@ -38,7 +38,9 @@
   the name/location you already use - with the loser going through the same originals-kept safety
   net as an encode, and a best-quality suggestion based on resolution/bitrate. Many duplicate files
   found between the same two folders (e.g. a whole show backed up elsewhere) collapse into one
-  entry instead of flooding the page.
+  entry, with a single "resolve all as a group" action: pick which of the two folders to keep
+  everything at, and each file ends up there with whichever copy is actually better quality (or
+  whichever one needed no move, if they're the same) - no need to click through every episode.
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **File sharing**: re-share any combination of local/mounted folders as one SMB share for other devices on the LAN, from the dashboard's Settings page
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.

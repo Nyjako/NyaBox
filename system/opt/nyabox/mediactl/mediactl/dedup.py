@@ -73,16 +73,19 @@ def normalize_name(path: str) -> str:
     return " ".join(words)
 
 
+def quality_score(f: dict) -> tuple[int, float]:
+    """Comparable quality key for one file: resolution first, then normalized bitrate (same scale
+    the Library view and encoder use) as a tiebreak. Higher is better."""
+    pixels = (f.get("width") or 0) * (f.get("height") or 0)
+    kbps = normalized_kbps(f.get("bitrate") or 0, f.get("width") or 1, f.get("height") or 1,
+                            f.get("fps"), f.get("codec"))
+    return (pixels, kbps)
+
+
 def recommend_best(files: list[dict]) -> str | None:
-    """Which member of a duplicate group looks like the best quality to keep, by resolution first
-    and normalized bitrate (same scale the Library view and encoder use) as a tiebreak. Only a
-    suggestion - the UI always has the user pick, nothing acts on this by itself."""
-    def score(f: dict) -> tuple[int, float]:
-        pixels = (f.get("width") or 0) * (f.get("height") or 0)
-        kbps = normalized_kbps(f.get("bitrate") or 0, f.get("width") or 1, f.get("height") or 1,
-                                f.get("fps"), f.get("codec"))
-        return (pixels, kbps)
-    return max(files, key=score)["path"] if files else None
+    """Which member of a duplicate group looks like the best quality to keep. Only a suggestion -
+    the UI always has the user pick, nothing acts on this by itself."""
+    return max(files, key=quality_score)["path"] if files else None
 
 
 def _busy_paths() -> set[str]:
