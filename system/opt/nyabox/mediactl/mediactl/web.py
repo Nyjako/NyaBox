@@ -580,6 +580,17 @@ def duplicates():
     return {"groups": out, "last_scan": db.get_state("last_dedup_scan", 0)}
 
 
+@app.post("/api/duplicates/scan", dependencies=[Depends(auth)])
+def request_duplicate_scan():
+    db.set_state("dedup_scan_requested", True)
+    return {"ok": True}
+
+
+@app.get("/api/duplicates/scan-status", dependencies=[Depends(auth)])
+def duplicate_scan_status():
+    return db.get_state("dedup_scan", {})
+
+
 class ResolveDupReq(BaseModel):
     keep_path: str
     target_path: str | None = None  # defaults to keep_path (no move) if omitted

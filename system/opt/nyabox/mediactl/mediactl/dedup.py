@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import time
+from typing import Callable
 
 from . import db
 from .scanner import normalized_kbps
@@ -113,14 +114,17 @@ def _record_group(kind: str, paths: list[str], confidence: float | None = None) 
     return True
 
 
-def find_exact_duplicates() -> int:
-    """Group files by size (cheap), hash the ones that collide, and record any that come out
-    byte-identical. Returns how many groups were found."""
+def find_exact_duplicates(progress: Callable[[int, int], None] | None = None) -> int:
+    """Group files already in the library (the regular scan's results - this never walks the
+    filesystem or re-probes anything itself) by size (cheap), hash the ones that collide, and
+    record any that come out byte-identical. Returns how many groups were found."""
     busy = _busy_paths()
     rows = [r for r in db.q("SELECT path, size, content_hash FROM files") if r["path"] not in busy and r["size"]]
     by_size: dict[int, list[dict]] = {}
     for r in rows:
         by_size.setdefault(r["size"], []).append(r)
+    total = sum(len(g) for g in by_size.values() if len(g) > 1)
+    done = 0
 
     found = 0
     for group in by_size.values():
@@ -134,12 +138,18 @@ def find_exact_duplicates() -> int:
                     h = file_hash(r["path"])
                 except OSError as e:
                     log.warning("could not hash %s: %s", r["path"], e)
+                    done += 1
                     continue
                 db.ex("UPDATE files SET content_hash=? WHERE path=?", (h, r["path"]))
             by_hash.setdefault(h, []).append(r["path"])
+            done += 1
+            if progress and done % 5 == 0:
+                progress(done, total)
         for paths in by_hash.values():
             if len(paths) > 1 and _record_group("exact", paths):
                 found += 1
+    if progress:
+        progress(done, total)
     return found
 
 
@@ -147,13 +157,16 @@ _DURATION_TOLERANCE_PCT = 0.02
 _DURATION_TOLERANCE_FLOOR_S = 3.0
 
 
-def find_name_duplicates() -> int:
+def find_name_duplicates(progress: Callable[[int, int], None] | None = None) -> int:
     """Group files with the same normalized name anywhere in the library, split into clusters
     whose durations are all close to their neighbour's (catches different-quality copies of the
     same episode/movie; requiring duration closeness on top of the name match is what keeps two
-    unrelated files that happen to share a generic title from being flagged)."""
+    unrelated files that happen to share a generic title from being flagged). Pure in-memory over
+    what the regular scan already found - no filesystem access of its own."""
     busy = _busy_paths()
     rows = [r for r in db.q("SELECT path, duration FROM files") if r["path"] not in busy and r["duration"]]
+    if progress:
+        progress(0, len(rows))
     by_key: dict[str, list[dict]] = {}
     for r in rows:
         key = normalize_name(r["path"])
@@ -176,6 +189,8 @@ def find_name_duplicates() -> int:
             cluster = [r]
         if len(cluster) > 1 and _record_group("name", [c["path"] for c in cluster]):
             found += 1
+    if progress:
+        progress(len(rows), len(rows))
     return found
 
 
@@ -214,7 +229,8 @@ def frame_similarity(path_a: str, duration_a: float, path_b: str, duration_b: fl
     return sum(scores) / len(scores) * 100 if scores else None
 
 
-def _match_cluster_visually(cluster: list[dict]) -> int:
+def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMILARITY_THRESHOLD,
+                             on_pair: Callable[[], None] | None = None) -> int:
     """Pairwise-compares every file in a duration cluster, unions pairs over the similarity
     threshold into connected components (a transitive match: A~B and B~C groups all three even if
     A and C weren't compared directly... they will have been, since every pair in a cluster is
@@ -233,10 +249,12 @@ def _match_cluster_visually(cluster: list[dict]) -> int:
     for a in range(n):
         for b in range(a + 1, n):
             s = frame_similarity(cluster[a]["path"], cluster[a]["duration"], cluster[b]["path"], cluster[b]["duration"])
+            if on_pair:
+                on_pair()
             if s is None:
                 continue
             scores[(a, b)] = s
-            if s >= VISUAL_SIMILARITY_THRESHOLD:
+            if s >= threshold:
                 ra, rb = find(a), find(b)
                 if ra != rb:
                     parent[ra] = rb
@@ -256,45 +274,73 @@ def _match_cluster_visually(cluster: list[dict]) -> int:
     return found
 
 
-def find_visual_duplicates(exclude: set[str] | None = None) -> int:
+def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = VISUAL_SIMILARITY_THRESHOLD,
+                            progress: Callable[[int, int], None] | None = None) -> int:
     """Frame-similarity comparison for files with no usable name match. `exclude` is normally
-    every path the exact/name passes already matched this scan - no point running the slowest
-    check on files already resolved by a cheaper one."""
+    every path the exact/name passes already matched this scan - no point running the slowest,
+    most expensive check on files already resolved by a cheaper one. Pairs scoring below
+    `threshold` are simply never grouped - never shown, never acted on."""
     busy = _busy_paths()
     exclude = exclude or set()
     rows = [r for r in db.q("SELECT path, duration FROM files")
             if r["path"] not in busy and r["path"] not in exclude and r["duration"]]
     rows.sort(key=lambda r: r["duration"])
 
-    found = 0
+    clusters: list[list[dict]] = []
     cluster: list[dict] = []
     for r in rows:
         if cluster:
             tol = max(_DURATION_TOLERANCE_FLOOR_S, cluster[-1]["duration"] * _DURATION_TOLERANCE_PCT)
             if r["duration"] - cluster[-1]["duration"] > tol:
                 if len(cluster) > 1:
-                    found += _match_cluster_visually(cluster)
+                    clusters.append(cluster)
                 cluster = []
         cluster.append(r)
     if len(cluster) > 1:
-        found += _match_cluster_visually(cluster)
+        clusters.append(cluster)
+
+    total_pairs = sum(len(c) * (len(c) - 1) // 2 for c in clusters)
+    done = 0
+
+    def on_pair() -> None:
+        nonlocal done
+        done += 1
+        if progress:
+            progress(done, total_pairs)
+
+    if progress:
+        progress(0, total_pairs)
+    found = 0
+    for c in clusters:
+        found += _match_cluster_visually(c, threshold=threshold, on_pair=on_pair)
     return found
 
 
-def run_dedup_scan(settings: dict | None = None) -> dict:
+def run_dedup_scan(settings: dict | None = None, force: bool = False) -> dict:
     """Clears out the previous run's (unresolved, non-dismissed) groups and rebuilds them fresh -
     simpler and safer than trying to reconcile incremental changes, and cheap enough at a weekly
-    cadence. Dismissed groups stay dismissed via dup_ignored regardless."""
+    cadence. Dismissed groups stay dismissed via dup_ignored regardless.
+
+    `force` runs the scan even if dedup_scan_interval_hours is 0 (automatic scanning off) - set by
+    the dashboard's manual "Scan now" button, as opposed to the worker's own periodic check."""
     settings = settings or db.get_settings()
     stats = {"started": time.time()}
-    if settings.get("dedup_scan_interval_hours", 0) > 0:
+    if force or settings.get("dedup_scan_interval_hours", 0) > 0:
         db.ex("DELETE FROM dup_members")
         db.ex("DELETE FROM dup_groups")
-        stats["exact"] = find_exact_duplicates()
-        stats["name"] = find_name_duplicates()
+
+        def report(stage: str, checked: int, total: int) -> None:
+            db.set_state("dedup_scan", {"running": True, "stage": stage, "checked": checked, "total": total})
+
+        db.set_state("dedup_scan", {"running": True, "stage": "exact", "checked": 0, "total": 0})
+        stats["exact"] = find_exact_duplicates(lambda c, t: report("exact", c, t))
+        stats["name"] = find_name_duplicates(lambda c, t: report("name", c, t))
         covered = {r["path"] for r in db.q("SELECT path FROM dup_members")}
-        stats["visual"] = find_visual_duplicates(exclude=covered)
+        threshold = settings.get("dedup_similarity_threshold", VISUAL_SIMILARITY_THRESHOLD)
+        stats["visual"] = find_visual_duplicates(exclude=covered, threshold=threshold,
+                                                 progress=lambda c, t: report("visual", c, t))
     stats["finished"] = time.time()
     db.set_state("last_dedup_scan", stats["finished"])
+    db.set_state("dedup_scan", {"running": False, **stats})
     log.info("dedup scan done: %s", stats)
     return stats

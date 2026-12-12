@@ -1055,6 +1055,57 @@ def test_run_dedup_scan_runs_all_three_passes_when_enabled(env):
     assert stats["visual"] == 0  # no duration on these rows, so nothing for it to even cluster
 
 
+def test_run_dedup_scan_force_ignores_zero_interval(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
+    b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(env), 1000))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(env), 1000))
+    settings = db.set_settings({"dedup_scan_interval_hours": 0})
+
+    stats = dedup.run_dedup_scan(settings, force=True)
+    assert stats["exact"] == 1
+    assert db.get_state("dedup_scan")["running"] is False
+
+
+def test_run_dedup_scan_tracks_progress_state(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
+    b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(env), 1000))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(env), 1000))
+
+    dedup.run_dedup_scan(db.get_settings())
+    final = db.get_state("dedup_scan")
+    assert final["running"] is False and final["exact"] == 1
+
+
+def test_find_exact_duplicates_reports_progress(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
+    b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(env), 1000))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(env), 1000))
+    calls = []
+
+    dedup.find_exact_duplicates(progress=lambda c, t: calls.append((c, t)))
+    assert calls  # at least a final call
+    assert calls[-1] == (2, 2)
+
+
+def test_find_visual_duplicates_configurable_threshold(env, monkeypatch):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"a")
+    b = env / "b.mkv"; b.write_bytes(b"b")
+    db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,10.0)", (str(a), str(env)))
+    db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,10.0)", (str(b), str(env)))
+
+    # fake out frame_similarity to avoid needing real video/ffmpeg - just prove the threshold wires through
+    monkeypatch.setattr(dedup, "frame_similarity", lambda *a, **k: 80.0)
+    assert dedup.find_visual_duplicates(threshold=95.0) == 0  # 80% < 95% threshold - discarded
+    assert dedup.find_visual_duplicates(threshold=70.0) == 1  # 80% >= 70% threshold - grouped
+
+
 def test_normalize_name_strips_noise_keeps_episode_and_year():
     from mediactl import dedup
     a = dedup.normalize_name("/mnt/nas/Show (2020)/Show.S01E01.1080p.WEB-DL.mkv")
@@ -1278,6 +1329,26 @@ def test_duplicates_dismiss(web_client, tmp_path):
     assert web.db.q("SELECT * FROM dup_groups") == []
     assert web.db.q1("SELECT * FROM dup_ignored") is not None
     assert a.exists() and b.exists()  # dismissing never touches the files themselves
+
+
+def test_duplicates_scan_request_sets_state_flag(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert web.db.get_state("dedup_scan_requested", False) is False
+
+    r = client.post("/api/duplicates/scan")
+    assert r.status_code == 200
+    assert web.db.get_state("dedup_scan_requested") is True
+
+
+def test_duplicates_scan_status_reflects_state(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.get("/api/duplicates/scan-status").json() == {}
+
+    web.db.set_state("dedup_scan", {"running": True, "stage": "exact", "checked": 3, "total": 10})
+    body = client.get("/api/duplicates/scan-status").json()
+    assert body == {"running": True, "stage": "exact", "checked": 3, "total": 10}
 
 
 def test_file_delete_file_and_dir(web_client, tmp_path, monkeypatch):

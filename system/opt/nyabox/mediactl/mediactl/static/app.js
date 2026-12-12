@@ -515,21 +515,14 @@ views.queue = () => every(3000, async () => {
 });
 
 // ---------------------------------------------------------------- duplicates
-views.duplicates = async () => {
-  main.innerHTML = `<div class="empty">Loading…</div>`;
-  const d = await api("/api/duplicates");
-  if (view !== "duplicates") return;
-  const kindLabel = { exact: "byte-identical", name: "same name", visual: "visually similar" };
-  main.innerHTML = `
-  <div class="card"><div class="row">
-    <h2 style="margin:0">Duplicates</h2><span class="spacer"></span>
-    <span class="muted small">${d.last_scan ? "last checked " + ago(d.last_scan) : "not checked yet"}</span>
-  </div>
-  <div class="help" style="margin-top:8px">Runs automatically across all library folders on its own schedule (Settings → Library): byte-identical copies, same-name/duration matches across folders, and - for anything left with no name in common - a handful of sampled frames compared directly. Nothing here is ever deleted without you picking which copy to keep.</div>
-  </div>
-  ${d.groups.length ? d.groups.map((g) => `<div class="card">
+let dupFolderExpanded = new Set();
+const dupKindLabel = { exact: "byte-identical", name: "same name", visual: "visually similar" };
+
+function dupGroupHtml(g) {
+  const def = g.recommended_path || g.files[0].path;
+  return `<div class="card">
     <div class="row" style="margin-bottom:10px"><b>${g.files.length} copies</b>
-      <span class="pill">${esc(kindLabel[g.kind] || g.kind)}</span>
+      <span class="pill">${esc(dupKindLabel[g.kind] || g.kind)}</span>
       ${g.confidence != null ? `<span class="pill">${g.confidence.toFixed(0)}% similar</span>` : ""}
       <span class="spacer"></span>
       <button class="link" data-dismiss="${g.id}">not a duplicate</button>
@@ -537,29 +530,118 @@ views.duplicates = async () => {
     ${g.kind === "exact" ? '<div class="muted small" style="margin-bottom:8px">Exact byte-for-byte copies - any one of these is safe to keep.</div>'
       : '<div class="muted small" style="margin-bottom:8px">Pick which copy\'s quality to keep, and optionally a different copy\'s location to move it to.</div>'}
     <div class="table-wrap"><table><tr><th>Keep</th><th>File</th><th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th><th>Use this path</th></tr>
-      ${g.files.map((f) => { const def = g.recommended_path || g.files[0].path; return `<tr>
+      ${g.files.map((f) => `<tr>
         <td><input type="radio" name="keep-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}></td>
         ${pathCell(f.path)}${f.path === g.recommended_path ? ' <span class="pill ok">recommended</span>' : ""}
         <td class="hide-sm">${f.width ? f.width + "×" + f.height : ""}</td>
         <td class="num">${bytes(f.size)}</td><td class="num hide-sm">${f.bitrate ? (f.bitrate / 1e6).toFixed(1) + " Mb/s" : ""}</td>
         <td><input type="radio" name="path-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}></td>
-      </tr>`; }).join("")}</table></div>
-  </div>`).join("") : '<div class="card"><div class="empty">No duplicates found.</div></div>'}`;
-  $$("[data-resolve]").forEach((b) => (b.onclick = async () => {
-    const gid = b.dataset.resolve;
-    const keep = $(`input[name="keep-${gid}"]:checked`)?.value;
-    const target = $(`input[name="path-${gid}"]:checked`)?.value;
-    if (!keep) return;
-    const msg = target && target !== keep
-      ? "Keep that copy's quality, move it to the other copy's location, and trash the rest (restorable from the Encoding page)?"
-      : "Keep the selected copy and move the others to Kept originals (restorable from the Encoding page)?";
-    if (!confirm(msg)) return;
-    if (await act(() => api(`/api/duplicates/${gid}/resolve`, { method: "POST", body: { keep_path: keep, target_path: target } }), "Resolved")) views.duplicates();
-  }));
-  $$("[data-dismiss]").forEach((b) => (b.onclick = async () => {
-    if (!confirm("Mark this as not a duplicate? It won't be flagged again.")) return;
-    if (await act(() => api(`/api/duplicates/${b.dataset.dismiss}`, { method: "DELETE" }), "Dismissed")) views.duplicates();
-  }));
+      </tr>`).join("")}</table></div>
+  </div>`;
+}
+
+// Many groups sharing the exact same pair of parent folders is almost always one duplicated
+// folder (a whole show backed up elsewhere) rather than N unrelated coincidences - collapse those
+// into one row instead of flooding the page with a card per file.
+function groupDuplicatesByFolder(groups) {
+  const byLoc = new Map();
+  const solo = [];
+  for (const g of groups) {
+    const dirs = [...new Set(g.files.map((f) => dirName(f.path)))].sort();
+    if (dirs.length !== 2) { solo.push(g); continue; }
+    // encodeURIComponent keeps this plain ASCII, so it survives the data-attribute round-trip
+    // intact regardless of what characters the paths themselves contain.
+    const key = encodeURIComponent(dirs.join("|"));
+    if (!byLoc.has(key)) byLoc.set(key, { key, dirs, groups: [] });
+    byLoc.get(key).groups.push(g);
+  }
+  const clusters = [];
+  for (const c of byLoc.values()) { if (c.groups.length >= 2) clusters.push(c); else solo.push(...c.groups); }
+  return { clusters, solo };
+}
+
+views.duplicates = async () => {
+  main.innerHTML = `<div class="empty">Loading…</div>`;
+
+  function renderScanStatus(st) {
+    const box = $("#dupScanStatus");
+    const btn = $("#dupScanBtn");
+    if (btn) btn.disabled = !!st.running;
+    if (!box) return;
+    box.innerHTML = st.running
+      ? `<div class="row" style="margin-top:8px"><div style="flex:1">${pctBar(st.total ? (st.checked / st.total) * 100 : 0, "ok")}</div>
+          <span class="small muted">${esc(st.stage || "")}: ${st.checked ?? 0}/${st.total || "?"}</span></div>`
+      : "";
+  }
+
+  async function pollScan() {
+    let sawRunning = false;
+    for (;;) {
+      if (view !== "duplicates") return;
+      const st = await api("/api/duplicates/scan-status");
+      renderScanStatus(st);
+      if (st.running) sawRunning = true;
+      else if (sawRunning) { loadDuplicates(); return; }
+      await new Promise((res) => setTimeout(res, 1500));
+    }
+  }
+
+  function wireHandlers() {
+    $("#dupScanBtn") && ($("#dupScanBtn").onclick = () => {
+      act(() => api("/api/duplicates/scan", { method: "POST" }), "Scan requested - runs in the background");
+      pollScan();
+    });
+    $$("[data-dupfolder]").forEach((el) => (el.onclick = () => {
+      if (dupFolderExpanded.has(el.dataset.dupfolder)) dupFolderExpanded.delete(el.dataset.dupfolder);
+      else dupFolderExpanded.add(el.dataset.dupfolder);
+      loadDuplicates();
+    }));
+    $$("[data-resolve]").forEach((b) => (b.onclick = async () => {
+      const gid = b.dataset.resolve;
+      const keep = $(`input[name="keep-${gid}"]:checked`)?.value;
+      const target = $(`input[name="path-${gid}"]:checked`)?.value;
+      if (!keep) return;
+      const msg = target && target !== keep
+        ? "Keep that copy's quality, move it to the other copy's location, and trash the rest (restorable from the Encoding page)?"
+        : "Keep the selected copy and move the others to Kept originals (restorable from the Encoding page)?";
+      if (!confirm(msg)) return;
+      if (await act(() => api(`/api/duplicates/${gid}/resolve`, { method: "POST", body: { keep_path: keep, target_path: target } }), "Resolved")) loadDuplicates();
+    }));
+    $$("[data-dismiss]").forEach((b) => (b.onclick = async () => {
+      if (!confirm("Mark this as not a duplicate? It won't be flagged again.")) return;
+      if (await act(() => api(`/api/duplicates/${b.dataset.dismiss}`, { method: "DELETE" }), "Dismissed")) loadDuplicates();
+    }));
+  }
+
+  async function loadDuplicates() {
+    const d = await api("/api/duplicates");
+    if (view !== "duplicates") return;
+    const { clusters, solo } = groupDuplicatesByFolder(d.groups);
+    main.innerHTML = `
+    <div class="card"><div class="row">
+      <h2 style="margin:0">Duplicates</h2><span class="spacer"></span>
+      <span class="muted small">${d.last_scan ? "last checked " + ago(d.last_scan) : "not checked yet"}</span>
+      <button id="dupScanBtn">Scan now</button>
+    </div>
+    <div class="help" style="margin-top:8px">Checks the files the library scan already found - no re-scanning of its own - for byte-identical copies, same-name/duration matches across folders, and (for anything left with no name in common) a handful of sampled frames compared directly. Also runs automatically on its own schedule (Settings → Library). Nothing here is ever deleted without you picking which copy to keep.</div>
+    <div id="dupScanStatus"></div>
+    </div>
+    ${!d.groups.length ? '<div class="card"><div class="empty">No duplicates found.</div></div>' : ""}
+    ${clusters.map((c) => `<div class="card">
+      <div class="row" style="cursor:pointer" data-dupfolder="${esc(c.key)}">
+        <span class="ficon">📁</span><b style="flex:1">${c.groups.length} duplicate files between these folders</b>
+        <button class="link">${dupFolderExpanded.has(c.key) ? "hide" : "show"}</button></div>
+      <div class="muted small" style="margin:6px 0 0 28px">${esc(c.dirs[0])}<br>${esc(c.dirs[1])}</div>
+      ${dupFolderExpanded.has(c.key) ? `<div style="margin-top:12px;display:grid;gap:14px">${c.groups.map(dupGroupHtml).join("")}</div>` : ""}
+    </div>`).join("")}
+    ${solo.map(dupGroupHtml).join("")}`;
+    wireHandlers();
+    const st = await api("/api/duplicates/scan-status").catch(() => ({}));
+    renderScanStatus(st);
+    if (st.running) pollScan();
+  }
+
+  await loadDuplicates();
 };
 
 // ---------------------------------------------------------------- folder suggestions for path inputs
@@ -814,7 +896,9 @@ views.settings = async () => {
       <div class="help">Local: /srv/media. Network drives appear under /mnt/&lt;name&gt; - add one below.</div></div>
     <div><label>Rescan every (hours)</label><input type="number" name="scan_interval_hours" min="1" value="${s.scan_interval_hours}"></div>
     <div><label>Check for duplicates every (hours, 0 = off)</label><input type="number" name="dedup_scan_interval_hours" min="0" value="${s.dedup_scan_interval_hours}">
-      <div class="help">Hashes whole files to find exact copies - much heavier than the regular scan, so it runs on its own, slower schedule. See <a href="#duplicates">Duplicates</a>.</div></div>
+      <div class="help">Hashes whole files to find exact copies - much heavier than the regular scan, so it runs on its own, slower schedule (or click "Scan now" on the <a href="#duplicates">Duplicates</a> page).</div></div>
+    <div><label>Duplicate frame match threshold (%)</label><input type="number" name="dedup_similarity_threshold" min="0" max="100" value="${s.dedup_similarity_threshold}">
+      <div class="help">How similar sampled frames need to be to flag two differently-named files as the same video. Lower catches more but risks false matches; nothing is ever deleted without you reviewing it either way.</div></div>
     <div><label>Ignore files smaller than (MB)</label><input type="number" name="min_size_mb" min="0" value="${s.min_size_mb}"></div>
     <div><label>Default download folder</label><input name="default_save_root" value="${esc(s.default_save_root)}"></div>
     <div class="full"><label><input type="checkbox" name="auto_queue" ${s.auto_queue ? "checked" : ""}> Automatically queue new files found by scans that are worth encoding</label>

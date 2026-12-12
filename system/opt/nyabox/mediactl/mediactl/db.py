@@ -33,6 +33,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Duplicate detection (runs on its own schedule, separate from the library scan - hashing and
     # frame comparison are much heavier than a probe, 0 = off
     "dedup_scan_interval_hours": 168,
+    "dedup_similarity_threshold": 90,  # frame-comparison similarity (%) below which a pair is left ungrouped
     # When to encode
     "schedule_mode": "always",  # always | window
     "window_start": "01:00",
@@ -175,6 +176,8 @@ def validate_settings(values: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"{k} must look like 01:30")
     if "quality" in out and not 1 <= out["quality"] <= 51:
         raise ValueError("quality must be 1-51")
+    if "dedup_similarity_threshold" in out and not 0 <= out["dedup_similarity_threshold"] <= 100:
+        raise ValueError("dedup_similarity_threshold must be 0-100")
     for k in ("library_roots",):
         if k in out:
             for p in out[k]:

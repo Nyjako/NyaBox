@@ -93,15 +93,19 @@ def main() -> None:
                 db.set_state("last_scan", time.time())
 
         # Much heavier than the regular scan (hashes whole files, eventually samples frames), so
-        # it gets its own slower cadence rather than piggybacking on scan_interval_hours.
+        # it gets its own slower cadence rather than piggybacking on scan_interval_hours - but the
+        # dashboard's "Scan now" button can still request one immediately regardless of that.
         last_dedup = db.get_state("last_dedup_scan", 0) or 0
         interval = settings["dedup_scan_interval_hours"]
-        if interval > 0 and time.time() - last_dedup > interval * 3600:
+        dedup_requested = db.get_state("dedup_scan_requested", False)
+        if dedup_requested or (interval > 0 and time.time() - last_dedup > interval * 3600):
+            db.set_state("dedup_scan_requested", False)
             try:
-                run_dedup_scan(settings)
+                run_dedup_scan(settings, force=dedup_requested)
             except Exception:  # noqa: BLE001
                 log.exception("dedup scan failed")
                 db.set_state("last_dedup_scan", time.time())
+                db.set_state("dedup_scan", {"running": False, "error": "dedup scan failed, see worker logs"})
 
         bench_path = db.get_state("benchmark_requested")
         if bench_path:
