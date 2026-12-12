@@ -514,6 +514,48 @@ views.queue = () => every(3000, async () => {
   });
 });
 
+// ---------------------------------------------------------------- duplicates
+views.duplicates = async () => {
+  main.innerHTML = `<div class="empty">Loading…</div>`;
+  const d = await api("/api/duplicates");
+  if (view !== "duplicates") return;
+  const kindLabel = { exact: "byte-identical", name: "same name", visual: "visually similar" };
+  main.innerHTML = `
+  <div class="card"><div class="row">
+    <h2 style="margin:0">Duplicates</h2><span class="spacer"></span>
+    <span class="muted small">${d.last_scan ? "last checked " + ago(d.last_scan) : "not checked yet"}</span>
+  </div>
+  <div class="help" style="margin-top:8px">Runs automatically across all library folders on its own schedule (Settings → Library). Byte-identical copies are flagged today; matching re-encodes by name and by comparing frames is planned next - nothing here is ever deleted without you picking which copy to keep.</div>
+  </div>
+  ${d.groups.length ? d.groups.map((g) => `<div class="card">
+    <div class="row" style="margin-bottom:10px"><b>${g.files.length} copies</b>
+      <span class="pill">${esc(kindLabel[g.kind] || g.kind)}</span>
+      ${g.confidence != null ? `<span class="pill">${g.confidence.toFixed(0)}% similar</span>` : ""}
+      <span class="spacer"></span>
+      <button class="link" data-dismiss="${g.id}">not a duplicate</button>
+      <button class="primary" data-resolve="${g.id}">Keep selected, trash the rest</button></div>
+    ${g.kind === "exact" ? '<div class="muted small" style="margin-bottom:8px">Exact byte-for-byte copies - any one of these is safe to keep.</div>' : ""}
+    <div class="table-wrap"><table><tr><th></th><th>File</th><th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th></tr>
+      ${g.files.map((f, i) => `<tr>
+        <td><input type="radio" name="keep-${g.id}" value="${esc(f.path)}" ${i === 0 ? "checked" : ""}></td>
+        ${pathCell(f.path)}
+        <td class="hide-sm">${f.width ? f.width + "×" + f.height : ""}</td>
+        <td class="num">${bytes(f.size)}</td><td class="num hide-sm">${f.bitrate ? (f.bitrate / 1e6).toFixed(1) + " Mb/s" : ""}</td>
+      </tr>`).join("")}</table></div>
+  </div>`).join("") : '<div class="card"><div class="empty">No duplicates found.</div></div>'}`;
+  $$("[data-resolve]").forEach((b) => (b.onclick = async () => {
+    const gid = b.dataset.resolve;
+    const keep = $(`input[name="keep-${gid}"]:checked`)?.value;
+    if (!keep) return;
+    if (!confirm("Keep the selected copy and move the others to Kept originals (restorable from the Encoding page)?")) return;
+    if (await act(() => api(`/api/duplicates/${gid}/resolve`, { method: "POST", body: { keep_path: keep } }), "Resolved")) views.duplicates();
+  }));
+  $$("[data-dismiss]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Mark this as not a duplicate? It won't be flagged again.")) return;
+    if (await act(() => api(`/api/duplicates/${b.dataset.dismiss}`, { method: "DELETE" }), "Dismissed")) views.duplicates();
+  }));
+};
+
 // ---------------------------------------------------------------- folder suggestions for path inputs
 function folderInput(input) {
   input.setAttribute("list", "dirlist");
@@ -765,6 +807,8 @@ views.settings = async () => {
     <div class="full"><label>Library folders to scan (one per line)</label><textarea name="library_roots">${esc(s.library_roots.join("\n"))}</textarea>
       <div class="help">Local: /srv/media. Network drives appear under /mnt/&lt;name&gt; - add one below.</div></div>
     <div><label>Rescan every (hours)</label><input type="number" name="scan_interval_hours" min="1" value="${s.scan_interval_hours}"></div>
+    <div><label>Check for duplicates every (hours, 0 = off)</label><input type="number" name="dedup_scan_interval_hours" min="0" value="${s.dedup_scan_interval_hours}">
+      <div class="help">Hashes whole files to find exact copies - much heavier than the regular scan, so it runs on its own, slower schedule. See <a href="#duplicates">Duplicates</a>.</div></div>
     <div><label>Ignore files smaller than (MB)</label><input type="number" name="min_size_mb" min="0" value="${s.min_size_mb}"></div>
     <div><label>Default download folder</label><input name="default_save_root" value="${esc(s.default_save_root)}"></div>
     <div class="full"><label><input type="checkbox" name="auto_queue" ${s.auto_queue ? "checked" : ""}> Automatically queue new files found by scans that are worth encoding</label>

@@ -22,11 +22,17 @@
   while someone watches, and can be paused by hand or restricted to a time window (e.g. only overnight)
   from the dashboard's Queue page.
 - **Admin dashboard** at `http://<server>/`: storage-savings stats (saved so far + estimated future
-  savings), library, a paginated encode queue (handles thousands of queued files without turning into
-  one giant scroll) with a "cancel all queued" button, RSS, downloads, qBittorrent settings, disk
-  health, live logs, power off/reboot/update, and a file browser for anything under /srv or /mnt with
-  rename/move/delete (including moving across drives) - plus a list of folders Jellyfin couldn't
-  identify, so you can rename them by hand (online metadata auto-suggestion is a planned feature)
+  savings), library, an encode queue grouped by drive (handles thousands of queued files without
+  turning into one giant scroll, and lets you prioritize one drive to free up its space first), RSS,
+  downloads, qBittorrent settings, disk health, live logs, power off/reboot/update, and a file browser
+  for anything under /srv or /mnt with rename/move/delete (including moving across drives) - plus a
+  list of folders Jellyfin couldn't identify, so you can rename them by hand (online metadata
+  auto-suggestion is a planned feature)
+- **Duplicate detection**: finds byte-identical copies of the same file across every library folder
+  on its own weekly schedule (Settings → Library), and lets you pick which copy to keep - optionally
+  moving it to a different copy's location - with the loser going through the same originals-kept
+  safety net as an encode. Matching re-encodes of the same video by name and by comparing sampled
+  frames is planned on top of this.
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **File sharing**: re-share any combination of local/mounted folders as one SMB share for other devices on the LAN, from the dashboard's Settings page
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.

@@ -30,6 +30,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "min_saving_pct": 10,      # discard result if it saves less than this
     "keep_originals_days": 7,  # originals go to <library>/.mediactl-trash; 0 = delete immediately
     "scratch_dir": "/srv/scratch",
+    # Duplicate detection (runs on its own schedule, separate from the library scan - hashing and
+    # frame comparison are much heavier than a probe, 0 = off
+    "dedup_scan_interval_hours": 168,
     # When to encode
     "schedule_mode": "always",  # always | window
     "window_start": "01:00",
@@ -46,7 +49,7 @@ CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY, root TEXT, size INTEGER, mtime REAL,
     codec TEXT, pix_fmt TEXT, bit_depth INTEGER, width INTEGER, height INTEGER,
     duration REAL, bitrate INTEGER, fps REAL, audio TEXT, subs TEXT,
-    probed_at REAL, error TEXT, note TEXT
+    probed_at REAL, error TEXT, note TEXT, content_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS files_codec ON files(codec);
 CREATE TABLE IF NOT EXISTS jobs (
@@ -61,6 +64,14 @@ CREATE TABLE IF NOT EXISTS trash (
     id INTEGER PRIMARY KEY AUTOINCREMENT, original_path TEXT, trash_path TEXT,
     size INTEGER, size_after INTEGER, created REAL
 );
+CREATE TABLE IF NOT EXISTS dup_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, confidence REAL, created REAL
+);
+CREATE TABLE IF NOT EXISTS dup_members (
+    group_id INTEGER NOT NULL REFERENCES dup_groups(id), path TEXT NOT NULL,
+    PRIMARY KEY (group_id, path)
+);
+CREATE TABLE IF NOT EXISTS dup_ignored (key TEXT PRIMARY KEY, created REAL);
 """
 
 _local = threading.local()
@@ -70,6 +81,7 @@ _local = threading.local()
 _MIGRATIONS = [
     "ALTER TABLE files ADD COLUMN fps REAL",
     "ALTER TABLE trash ADD COLUMN size_after INTEGER",
+    "ALTER TABLE files ADD COLUMN content_hash TEXT",
 ]
 
 

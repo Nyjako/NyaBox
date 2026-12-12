@@ -11,6 +11,7 @@ import time
 from . import db, logsetup
 from .bench import BenchmarkError, compare as bench_compare
 from .clients import Jellyfin
+from .dedup import run_dedup_scan
 from .encoder import clean_scratch, purge_trash, run_job
 from .scanner import scan
 
@@ -90,6 +91,17 @@ def main() -> None:
                 log.exception("scan failed")
                 db.set_state("scan", {"running": False, "error": "scan failed, see worker logs"})
                 db.set_state("last_scan", time.time())
+
+        # Much heavier than the regular scan (hashes whole files, eventually samples frames), so
+        # it gets its own slower cadence rather than piggybacking on scan_interval_hours.
+        last_dedup = db.get_state("last_dedup_scan", 0) or 0
+        interval = settings["dedup_scan_interval_hours"]
+        if interval > 0 and time.time() - last_dedup > interval * 3600:
+            try:
+                run_dedup_scan(settings)
+            except Exception:  # noqa: BLE001
+                log.exception("dedup scan failed")
+                db.set_state("last_dedup_scan", time.time())
 
         bench_path = db.get_state("benchmark_requested")
         if bench_path:

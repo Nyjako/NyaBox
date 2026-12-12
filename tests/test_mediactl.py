@@ -988,6 +988,155 @@ def test_trash_restore_batch_reports_successes_and_failures(web_client, monkeypa
     assert body["failed"] == [{"id": 2, "error": "boom"}]
 
 
+def test_find_exact_duplicates_flags_byte_identical_files(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"same content" * 100)
+    (env / "sub").mkdir()
+    b = env / "sub" / "b.mkv"; b.write_bytes(b"same content" * 100)
+    c = env / "c.mkv"; c.write_bytes(b"different content entirely, not a match")
+    for p in (a, b, c):
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(env), p.stat().st_size))
+
+    assert dedup.find_exact_duplicates() == 1
+    groups = db.q("SELECT * FROM dup_groups")
+    assert len(groups) == 1 and groups[0]["kind"] == "exact"
+    members = {r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (groups[0]["id"],))}
+    assert members == {str(a), str(b)}
+    hashes = {r["path"]: r["content_hash"] for r in db.q("SELECT path, content_hash FROM files")}
+    assert hashes[str(a)] == hashes[str(b)] and hashes[str(a)]
+    assert hashes[str(c)] is None  # never collided on size, so never hashed
+
+
+def test_find_exact_duplicates_ignores_busy_files(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
+    b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(env), 1000))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(env), 1000))
+    db.ex("INSERT INTO jobs(path, status, priority, created) VALUES(?, 'queued', 0, 0)", (str(a),))
+
+    assert dedup.find_exact_duplicates() == 0
+
+
+def test_dismissed_duplicate_group_not_resurfaced(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
+    b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(env), 1000))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(env), 1000))
+    db.ex("INSERT INTO dup_ignored(key, created) VALUES(?, 0)", (dedup.group_signature([str(a), str(b)]),))
+
+    assert dedup.find_exact_duplicates() == 0
+
+
+def test_run_dedup_scan_disabled_at_zero_interval(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
+    b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(env), 1000))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(env), 1000))
+    settings = db.set_settings({"dedup_scan_interval_hours": 0})
+
+    stats = dedup.run_dedup_scan(settings)
+    assert "exact" not in stats
+    assert db.q("SELECT * FROM dup_groups") == []
+    assert db.get_state("last_dedup_scan") == stats["finished"]
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_upsert_file_clears_stale_content_hash(env):
+    from mediactl import db, scanner
+    p = env / "a.mkv"
+    _make(p, ["-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24", "-t", "1", "-c:v", "libx264"])
+    scanner.upsert_file(str(p), str(env), os.stat(p))
+    db.ex("UPDATE files SET content_hash='deadbeef' WHERE path=?", (str(p),))
+    _make(p, ["-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24", "-t", "2", "-c:v", "libx264"])
+    scanner.upsert_file(str(p), str(env), os.stat(p))
+    assert db.q1("SELECT content_hash FROM files WHERE path=?", (str(p),))["content_hash"] is None
+
+
+def test_duplicates_list_and_resolve(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    a = tmp_path / "a.mkv"; a.write_bytes(b"x" * 1000)
+    b = tmp_path / "b.mkv"; b.write_bytes(b"x" * 1000)
+    for p in (a, b):
+        web.db.ex("INSERT INTO files(path, root, size, width, height, bitrate) VALUES(?,?,?,?,?,?)",
+                  (str(p), str(tmp_path), 1000, 1920, 1080, 5_000_000))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(a)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(b)))
+
+    body = client.get("/api/duplicates").json()
+    assert len(body["groups"]) == 1
+    g = body["groups"][0]
+    assert g["kind"] == "exact" and {f["path"] for f in g["files"]} == {str(a), str(b)}
+
+    r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(a)})
+    assert r.status_code == 200
+    assert a.exists() and not b.exists()
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(b),)) is None
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(a),)) is not None
+    assert web.db.q("SELECT * FROM dup_groups") == []
+    trash = web.db.q1("SELECT * FROM trash")
+    assert trash and trash["original_path"] == str(b)  # moved to trash, not just deleted
+
+
+def test_duplicates_resolve_with_move(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    v1 = tmp_path / "Show S01E01.mkv"; v1.write_bytes(b"old quality")
+    v2 = tmp_path / "Show S01E01 1080p.mkv"; v2.write_bytes(b"new quality")
+    for p in (v1, v2):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), p.stat().st_size))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('name', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(v1)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(v2)))
+
+    r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(v2), "target_path": str(v1)})
+    assert r.status_code == 200
+    assert v1.read_bytes() == b"new quality" and not v2.exists()
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(v2),)) is None
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(v1),)) is not None
+
+
+def test_duplicates_resolve_rejects_path_outside_group(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    a = tmp_path / "a.mkv"; a.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(a)))
+
+    r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": "/not/in/group.mkv"})
+    assert r.status_code == 400
+
+
+def test_duplicates_resolve_404_for_unknown_group(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/duplicates/9999/resolve", json={"keep_path": "/x"})
+    assert r.status_code == 404
+
+
+def test_duplicates_dismiss(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    a = tmp_path / "a.mkv"; a.write_bytes(b"x")
+    b = tmp_path / "b.mkv"; b.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(tmp_path), 1))
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(a)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(b)))
+
+    r = client.delete(f"/api/duplicates/{gid}")
+    assert r.status_code == 200
+    assert web.db.q("SELECT * FROM dup_groups") == []
+    assert web.db.q1("SELECT * FROM dup_ignored") is not None
+    assert a.exists() and b.exists()  # dismissing never touches the files themselves
+
+
 def test_file_delete_file_and_dir(web_client, tmp_path, monkeypatch):
     client, web, *_ = web_client
     monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))

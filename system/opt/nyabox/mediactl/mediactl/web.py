@@ -19,7 +19,8 @@ from pydantic import BaseModel
 
 from . import db, logs, logsetup, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
-from .encoder import EncodeError, restore_from_trash
+from .dedup import group_signature
+from .encoder import EncodeError, move_to_trash, restore_from_trash
 from .scanner import is_already_efficient, is_candidate, queue_paths, savings_ratio
 
 logsetup.configure()
@@ -559,6 +560,63 @@ def trash_delete_batch(req: TrashBatchReq):
         except OSError as e:
             failed.append({"id": tid, "error": str(e)})
     return {"deleted": deleted, "failed": failed}
+
+
+# ------------------------------------------------------------------ duplicates
+@app.get("/api/duplicates", dependencies=[Depends(auth)])
+def duplicates():
+    groups = db.q("SELECT * FROM dup_groups ORDER BY id")
+    out = []
+    for g in groups:
+        members = db.q("SELECT path FROM dup_members WHERE group_id=? ORDER BY path", (g["id"],))
+        files = [f for m in members if (f := db.q1("SELECT * FROM files WHERE path=?", (m["path"],)))]
+        if len(files) < 2:
+            continue  # a member vanished since the scan (moved/deleted outside the dashboard)
+        out.append({"id": g["id"], "kind": g["kind"], "confidence": g["confidence"], "files": files})
+    return {"groups": out, "last_scan": db.get_state("last_dedup_scan", 0)}
+
+
+class ResolveDupReq(BaseModel):
+    keep_path: str
+    target_path: str | None = None  # defaults to keep_path (no move) if omitted
+
+
+@app.post("/api/duplicates/{group_id}/resolve", dependencies=[Depends(auth)])
+def resolve_duplicate(group_id: int, req: ResolveDupReq):
+    members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (group_id,))]
+    if not members:
+        raise HTTPException(404)
+    if req.keep_path not in members:
+        raise HTTPException(400, "keep_path isn't a member of this group")
+    target = req.target_path or req.keep_path
+    if target not in members:
+        raise HTTPException(400, "target_path isn't a member of this group")
+
+    settings = db.get_settings()
+    for p in members:
+        if p == req.keep_path:
+            continue
+        if os.path.exists(p):
+            move_to_trash(p, settings)
+        db.ex("DELETE FROM files WHERE path=?", (p,))
+    if target != req.keep_path:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.move(req.keep_path, target)
+        db.ex("UPDATE files SET path=? WHERE path=?", (target, req.keep_path))
+    db.ex("DELETE FROM dup_members WHERE group_id=?", (group_id,))
+    db.ex("DELETE FROM dup_groups WHERE id=?", (group_id,))
+    return {"ok": True}
+
+
+@app.delete("/api/duplicates/{group_id}", dependencies=[Depends(auth)])
+def dismiss_duplicate(group_id: int):
+    members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (group_id,))]
+    if not members:
+        raise HTTPException(404)
+    db.ex("INSERT OR IGNORE INTO dup_ignored(key, created) VALUES(?,?)", (group_signature(members), time.time()))
+    db.ex("DELETE FROM dup_members WHERE group_id=?", (group_id,))
+    db.ex("DELETE FROM dup_groups WHERE id=?", (group_id,))
+    return {"ok": True}
 
 
 # ------------------------------------------------------------------ RSS (stored in qBittorrent)
