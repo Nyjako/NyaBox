@@ -24,6 +24,15 @@ const ago = (t) => t ? dur(Date.now() / 1000 - t) + " ago" : "never";
 const pctBar = (p, cls = "") => `<div class="bar ${cls || (p > 90 ? "bad" : p > 75 ? "warn" : "")}"><i style="width:${Math.min(100, p || 0)}%"></i></div>`;
 const fileName = (p) => p.split("/").pop();
 const dirName = (p) => p.split("/").slice(0, -1).join("/");
+// Which configured library root/drive a path falls under - mirrors encoder.library_root_for().
+function rootFor(path, roots) {
+  let best = "";
+  for (const r of roots || []) {
+    const rr = r.replace(/\/$/, "");
+    if (path.startsWith(rr + "/") && rr.length > best.length) best = rr;
+  }
+  return best || dirName(path);
+}
 function pathCell(p) { return `<td class="path">${esc(fileName(p))}<div class="dir">${esc(dirName(p))}</div></td>`; }
 
 function toast(msg, bad = false) {
@@ -355,13 +364,13 @@ views.library = async () => {
 };
 
 // ---------------------------------------------------------------- queue / encoding
-let queueState = { offset: 0, limit: 100 };
+let queueState = { offset: 0, limit: 100, root: null };
 let trashSelected = new Set();
-let historyShown = false;
+let historyExpanded = new Set();
 views.queue = () => every(3000, async () => {
-  const [d, tr] = await Promise.all([
-    api(`/api/jobs?queued_offset=${queueState.offset}&queued_limit=${queueState.limit}`), api("/api/trash"),
-  ]);
+  const q = new URLSearchParams({ queued_offset: queueState.offset, queued_limit: queueState.limit });
+  if (queueState.root) q.set("root", queueState.root);
+  const [d, tr] = await Promise.all([api(`/api/jobs?${q}`), api("/api/trash")]);
   if (view !== "queue") return;
   const trashIds = new Set(tr.rows.map((t) => t.id));
   trashSelected = new Set([...trashSelected].filter((id) => trashIds.has(id)));
@@ -385,7 +394,16 @@ views.queue = () => every(3000, async () => {
     <h2 style="margin:0">Queued <span class="muted small">${d.queued_total}</span></h2><span class="spacer"></span>
     ${d.queued_total ? `<button class="danger" id="cancelAllQueued">Cancel all queued</button>` : ""}
   </div>
-  ${d.queued.length ? `<div class="table-wrap"><table><tr><th>File</th><th></th></tr>
+  ${!d.queued_total ? '<div class="empty">Queue is empty. Pick files in <a href="#library">Library</a>.</div>' : !queueState.root ? `
+    <div class="filelist">
+    ${d.queued_by_root.map((r) => `<div class="fitem">
+      <span class="ficon">📁</span><span class="fname" ${r.root ? `data-droot="${esc(r.root)}" style="cursor:pointer"` : ""}>${esc(r.root || "Other")}</span>
+      <span class="spacer"></span><span class="muted small">${r.count} queued</span>
+      ${r.root ? `<button class="link" data-prioritize="${esc(r.root)}">prioritize</button>` : ""}</div>`).join("")}
+    </div>` : `
+    <div class="row" style="margin-bottom:8px"><button class="link" id="qback">← All drives</button>
+      <b>${esc(queueState.root)}</b></div>
+    <div class="table-wrap"><table><tr><th>File</th><th></th></tr>
     ${d.queued.map((j) => `<tr>${pathCell(j.path)}<td style="white-space:nowrap">
       <button class="link" data-top="${j.id}">↑ top</button>
       <button class="link danger" data-cancel="${j.id}">cancel</button></td></tr>`).join("")}</table></div>
@@ -393,19 +411,34 @@ views.queue = () => every(3000, async () => {
       <button id="qprev" ${queueState.offset === 0 ? "disabled" : ""}>← Prev</button>
       <span class="muted small">${queueState.offset + 1}–${Math.min(queueState.offset + queueState.limit, d.queued_total)} of ${d.queued_total}</span>
       <button id="qnext" ${queueState.offset + queueState.limit >= d.queued_total ? "disabled" : ""}>Next →</button>
-    </div>` : '<div class="empty">Queue is empty. Pick files in <a href="#library">Library</a>.</div>'}
+    </div>`}
   </div>
   <div class="card"><div class="row" style="margin-bottom:8px">
     <h2 style="margin:0">History <span class="muted small">${d.history.length}</span></h2><span class="spacer"></span>
-    ${d.history.length ? `<button class="link" id="histToggle">${historyShown ? "hide" : "show"}</button>` : ""}
-    ${historyShown && d.history.length ? '<button class="link" id="clr">clear</button>' : ""}</div>
-    ${!d.history.length ? '<div class="muted">Nothing encoded yet.</div>'
-      : !historyShown ? "" : `<div class="table-wrap"><table><tr><th>File</th><th>Result</th><th class="num">Before</th><th class="num">After</th><th class="hide-sm">Finished</th><th></th></tr>
-    ${d.history.map((j) => `<tr>${pathCell(j.output_path || j.path)}
-      <td><span class="pill ${statusPill[j.status] || ""}">${esc(j.status)}</span> <span class="muted small">${esc(j.message || "")}</span></td>
-      <td class="num">${bytes(j.size_before)}</td><td class="num">${j.size_after ? bytes(j.size_after) : "–"}</td>
-      <td class="muted small hide-sm">${ago(j.finished)}</td>
-      <td>${j.status !== "done" ? `<button class="link" data-retry="${j.id}">retry</button>` : ""}</td></tr>`).join("")}</table></div>`}
+    ${d.history.length ? '<button class="link" id="clr">clear</button>' : ""}</div>
+    ${!d.history.length ? '<div class="muted">Nothing encoded yet.</div>' : (() => {
+      const groups = new Map();
+      for (const j of d.history) {
+        const r = rootFor(j.output_path || j.path, d.library_roots);
+        if (!groups.has(r)) groups.set(r, []);
+        groups.get(r).push(j);
+      }
+      return [...groups.entries()].map(([r, jobs]) => {
+        const saved = jobs.reduce((s, j) => s + (j.size_before && j.size_after ? j.size_before - j.size_after : 0), 0);
+        const open = historyExpanded.has(r);
+        return `<div class="job"><div class="row" style="cursor:pointer" data-hgroup="${esc(r)}">
+          <span class="ficon">📁</span><b style="flex:1">${esc(r)}</b>
+          <span class="muted small">${jobs.length} · saved ${bytes(saved)}</span>
+          <button class="link">${open ? "hide" : "show"}</button></div>
+          ${open ? `<div class="table-wrap" style="margin-top:8px"><table><tr><th>File</th><th>Result</th><th class="num">Before</th><th class="num">After</th><th class="hide-sm">Finished</th><th></th></tr>
+          ${jobs.map((j) => `<tr>${pathCell(j.output_path || j.path)}
+            <td><span class="pill ${statusPill[j.status] || ""}">${esc(j.status)}</span> <span class="muted small">${esc(j.message || "")}</span></td>
+            <td class="num">${bytes(j.size_before)}</td><td class="num">${j.size_after ? bytes(j.size_after) : "–"}</td>
+            <td class="muted small hide-sm">${ago(j.finished)}</td>
+            <td>${j.status !== "done" ? `<button class="link" data-retry="${j.id}">retry</button>` : ""}</td></tr>`).join("")}</table></div>` : ""}
+        </div>`;
+      }).join("");
+    })()}
   </div>
   <div class="card"><div class="row" style="margin-bottom:8px">
     <h2 style="margin:0">Kept originals <span class="muted small">${tr.rows.length} files · ${bytes(tr.size)}</span></h2>
@@ -422,7 +455,15 @@ views.queue = () => every(3000, async () => {
   </div>`;
   $("#pz").onclick = () => act(() => api("/api/encoding/pause", { method: "POST", body: { paused: !d.encoding_paused } })).then(views.queue);
   $("#clr") && ($("#clr").onclick = () => act(() => api("/api/jobs/history", { method: "DELETE" })).then(views.queue));
-  $("#histToggle") && ($("#histToggle").onclick = () => { historyShown = !historyShown; views.queue(); });
+  $$("[data-hgroup]").forEach((el) => (el.onclick = () => {
+    const r = el.dataset.hgroup;
+    if (historyExpanded.has(r)) historyExpanded.delete(r); else historyExpanded.add(r);
+    views.queue();
+  }));
+  $("#qback") && ($("#qback").onclick = () => { queueState.root = null; queueState.offset = 0; views.queue(); });
+  $$("[data-droot]").forEach((el) => (el.onclick = () => { queueState.root = el.dataset.droot; queueState.offset = 0; views.queue(); }));
+  $$("[data-prioritize]").forEach((b) => (b.onclick = (e) => { e.stopPropagation();
+    act(() => api("/api/jobs/queued/prioritize-root", { method: "POST", body: { root: b.dataset.prioritize } }), "Prioritized").then(views.queue); }));
   $("#qprev") && ($("#qprev").onclick = () => { queueState.offset = Math.max(0, queueState.offset - queueState.limit); views.queue(); });
   $("#qnext") && ($("#qnext").onclick = () => { queueState.offset += queueState.limit; views.queue(); });
   $("#cancelAllQueued") && ($("#cancelAllQueued").onclick = () => confirm(`Cancel all ${d.queued_total} queued jobs? They'll stay in the library to queue again later.`) &&

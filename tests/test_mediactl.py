@@ -869,6 +869,58 @@ def test_jobs_paginates_queued_and_keeps_running_full(web_client):
     assert [j["path"] for j in page2["queued"]] == ["/srv/media/q2.mkv", "/srv/media/q1.mkv"]
 
 
+def test_jobs_groups_queued_by_root(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"library_roots": ["/srv/media", "/mnt/nas"]})
+    for i in range(3):
+        web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES(?,'queued',0,0)", (f"/srv/media/q{i}.mkv",))
+    for i in range(2):
+        web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES(?,'queued',0,0)", (f"/mnt/nas/q{i}.mkv",))
+    web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/srv/other/q.mkv','queued',0,0)")
+
+    body = client.get("/api/jobs").json()
+    by_root = {r["root"]: r["count"] for r in body["queued_by_root"]}
+    assert by_root == {"/srv/media": 3, "/mnt/nas": 2, None: 1}
+    assert body["library_roots"] == ["/srv/media", "/mnt/nas"]
+
+
+def test_jobs_root_filter_scopes_queued_list(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"library_roots": ["/srv/media", "/mnt/nas"]})
+    for i in range(3):
+        web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES(?,'queued',0,0)", (f"/srv/media/q{i}.mkv",))
+    for i in range(2):
+        web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES(?,'queued',0,0)", (f"/mnt/nas/q{i}.mkv",))
+
+    body = client.get("/api/jobs?root=/mnt/nas").json()
+    assert body["queued_total"] == 2
+    assert {j["path"] for j in body["queued"]} == {"/mnt/nas/q0.mkv", "/mnt/nas/q1.mkv"}
+
+
+def test_prioritize_root_bumps_only_that_drive(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"library_roots": ["/srv/media", "/mnt/nas"]})
+    web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/srv/media/a.mkv','queued',5,0)")
+    web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/mnt/nas/b.mkv','queued',0,0)")
+    web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/mnt/nas/c.mkv','queued',0,0)")
+
+    r = client.post("/api/jobs/queued/prioritize-root", json={"root": "/mnt/nas"})
+    assert r.status_code == 200 and r.json()["prioritized"] == 2
+    rows = {row["path"]: row["priority"] for row in web.db.q("SELECT path, priority FROM jobs")}
+    assert rows["/mnt/nas/b.mkv"] == rows["/mnt/nas/c.mkv"] == 6
+    assert rows["/srv/media/a.mkv"] == 5
+
+
+def test_prioritize_root_rejects_unknown_root(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/jobs/queued/prioritize-root", json={"root": "/not/a/real/root"})
+    assert r.status_code == 400
+
+
 def test_cancel_all_queued(web_client):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})

@@ -348,17 +348,37 @@ def queue(req: QueueReq):
 
 # ------------------------------------------------------------------ jobs
 @app.get("/api/jobs", dependencies=[Depends(auth)])
-def jobs(queued_offset: int = 0, queued_limit: int = 100):
+def jobs(queued_offset: int = 0, queued_limit: int = 100, root: str | None = None):
     # running/paused/canceling is normally at most one job (the worker does them one at a time) -
     # always return it in full. "queued" can be thousands long though, so that part is paginated;
-    # rendering all of them as one giant list is what made the dashboard painful to scroll.
+    # rendering all of them as one giant list is what made the dashboard painful to scroll. `root`
+    # optionally scopes the paginated list to one library root/drive (see queued_by_root below).
     running = db.q("SELECT * FROM jobs WHERE status IN ('running','paused','canceling') ORDER BY priority DESC, id")
-    queued_total = db.q1("SELECT COUNT(*) n FROM jobs WHERE status='queued'")["n"]
-    queued = db.q("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, id LIMIT ? OFFSET ?",
-                  (queued_limit, queued_offset))
+    where, params = "status='queued'", []
+    if root:
+        where += " AND path LIKE ? || '/%'"
+        params.append(root.rstrip("/"))
+    queued_total = db.q1(f"SELECT COUNT(*) n FROM jobs WHERE {where}", params)["n"]
+    queued = db.q(f"SELECT * FROM jobs WHERE {where} ORDER BY priority DESC, id LIMIT ? OFFSET ?",
+                  (*params, queued_limit, queued_offset))
+
+    # Per-drive breakdown so the queue can be grouped/collapsed instead of one long list, and so a
+    # single drive's jobs can be bulk-prioritized (e.g. to free up space on it).
+    roots = db.get_settings()["library_roots"]
+    queued_by_root, accounted = [], 0
+    for r in roots:
+        n = db.q1("SELECT COUNT(*) n FROM jobs WHERE status='queued' AND path LIKE ? || '/%'", (r.rstrip("/"),))["n"]
+        if n:
+            queued_by_root.append({"root": r, "count": n})
+            accounted += n
+    all_queued = db.q1("SELECT COUNT(*) n FROM jobs WHERE status='queued'")["n"]
+    if all_queued > accounted:
+        queued_by_root.append({"root": None, "count": all_queued - accounted})
+
     history = db.q("SELECT * FROM jobs WHERE status IN ('done','failed','canceled','skipped') ORDER BY finished DESC LIMIT 100")
     worker = db.get_state("worker", {}) or {}
-    return {"running": running, "queued": queued, "queued_total": queued_total, "history": history,
+    return {"running": running, "queued": queued, "queued_total": queued_total, "queued_by_root": queued_by_root,
+            "history": history, "library_roots": roots,
             "blocked": worker.get("blocked"), "encoding_paused": db.get_state("encoding_paused", False)}
 
 
@@ -398,6 +418,23 @@ def top_job(jid: int):
     top = db.q1("SELECT COALESCE(MAX(priority),0) p FROM jobs WHERE status='queued'")["p"]
     db.ex("UPDATE jobs SET priority=? WHERE id=? AND status='queued'", (top + 1, jid))
     return {"ok": True}
+
+
+class PrioritizeRootReq(BaseModel):
+    root: str
+
+
+@app.post("/api/jobs/queued/prioritize-root", dependencies=[Depends(auth)])
+def prioritize_root(req: PrioritizeRootReq):
+    """Bump every queued job under one library root/drive above everything else - e.g. to free up
+    space on that drive first - by giving them all one shared priority above the current max."""
+    if req.root not in db.get_settings()["library_roots"]:
+        raise HTTPException(400, "unknown library root")
+    root = req.root.rstrip("/")
+    top = db.q1("SELECT COALESCE(MAX(priority),0) p FROM jobs WHERE status='queued'")["p"]
+    n = db.q1("SELECT COUNT(*) n FROM jobs WHERE status='queued' AND path LIKE ? || '/%'", (root,))["n"]
+    db.ex("UPDATE jobs SET priority=? WHERE status='queued' AND path LIKE ? || '/%'", (top + 1, root))
+    return {"prioritized": n}
 
 
 @app.delete("/api/jobs/history", dependencies=[Depends(auth)])
