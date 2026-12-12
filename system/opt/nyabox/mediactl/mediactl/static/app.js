@@ -394,13 +394,17 @@ views.queue = () => every(3000, async () => {
     <h2 style="margin:0">Queued <span class="muted small">${d.queued_total}</span></h2><span class="spacer"></span>
     ${d.queued_total ? `<button class="danger" id="cancelAllQueued">Cancel all queued</button>` : ""}
   </div>
-  ${!d.queued_total ? '<div class="empty">Queue is empty. Pick files in <a href="#library">Library</a>.</div>' : !queueState.root ? `
-    <div class="filelist">
-    ${d.queued_by_root.map((r) => `<div class="fitem">
+  ${!d.queued_total ? '<div class="empty">Queue is empty. Pick files in <a href="#library">Library</a>.</div>' : !queueState.root ? (() => {
+    const topPriority = Math.max(0, ...d.queued_by_root.map((r) => r.priority));
+    const sorted = [...d.queued_by_root].sort((a, b) => b.priority - a.priority);
+    return `<div class="filelist">
+    ${sorted.map((r) => `<div class="fitem">
       <span class="ficon">📁</span><span class="fname" ${r.root ? `data-droot="${esc(r.root)}" style="cursor:pointer"` : ""}>${esc(r.root || "Other")}</span>
+      ${topPriority > 0 && r.priority === topPriority ? '<span class="pill ok">processing next</span>' : r.priority > 0 ? `<span class="pill">priority ${r.priority}</span>` : ""}
       <span class="spacer"></span><span class="muted small">${r.count} queued</span>
       ${r.root ? `<button class="link" data-prioritize="${esc(r.root)}">prioritize</button>` : ""}</div>`).join("")}
-    </div>` : `
+    </div>`;
+  })() : `
     <div class="row" style="margin-bottom:8px"><button class="link" id="qback">← All drives</button>
       <b>${esc(queueState.root)}</b></div>
     <div class="table-wrap"><table><tr><th>File</th><th></th></tr>
@@ -531,8 +535,8 @@ function dupGroupHtml(g) {
       : '<div class="muted small" style="margin-bottom:8px">Pick which copy\'s quality to keep, and optionally a different copy\'s location to move it to.</div>'}
     <div class="table-wrap"><table><tr><th>Keep</th><th>File</th><th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th><th>Use this path</th></tr>
       ${g.files.map((f) => `<tr>
-        <td><input type="radio" name="keep-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}></td>
-        ${pathCell(f.path)}${f.path === g.recommended_path ? ' <span class="pill ok">recommended</span>' : ""}
+        <td><input type="radio" name="keep-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}>${f.path === g.recommended_path ? ' <span class="pill ok">best</span>' : ""}</td>
+        ${pathCell(f.path)}
         <td class="hide-sm">${f.width ? f.width + "×" + f.height : ""}</td>
         <td class="num">${bytes(f.size)}</td><td class="num hide-sm">${f.bitrate ? (f.bitrate / 1e6).toFixed(1) + " Mb/s" : ""}</td>
         <td><input type="radio" name="path-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}></td>

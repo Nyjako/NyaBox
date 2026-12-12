@@ -364,17 +364,20 @@ def jobs(queued_offset: int = 0, queued_limit: int = 100, root: str | None = Non
                   (*params, queued_limit, queued_offset))
 
     # Per-drive breakdown so the queue can be grouped/collapsed instead of one long list, and so a
-    # single drive's jobs can be bulk-prioritized (e.g. to free up space on it).
+    # single drive's jobs can be bulk-prioritized (e.g. to free up space on it). `priority` is the
+    # highest priority among that drive's queued jobs - whichever drive has the overall highest is
+    # what the worker (ORDER BY priority DESC, id) will actually pick from next.
     roots = db.get_settings()["library_roots"]
     queued_by_root, accounted = [], 0
     for r in roots:
-        n = db.q1("SELECT COUNT(*) n FROM jobs WHERE status='queued' AND path LIKE ? || '/%'", (r.rstrip("/"),))["n"]
-        if n:
-            queued_by_root.append({"root": r, "count": n})
-            accounted += n
+        row = db.q1("SELECT COUNT(*) n, COALESCE(MAX(priority),0) p FROM jobs WHERE status='queued' AND path LIKE ? || '/%'",
+                    (r.rstrip("/"),))
+        if row["n"]:
+            queued_by_root.append({"root": r, "count": row["n"], "priority": row["p"]})
+            accounted += row["n"]
     all_queued = db.q1("SELECT COUNT(*) n FROM jobs WHERE status='queued'")["n"]
     if all_queued > accounted:
-        queued_by_root.append({"root": None, "count": all_queued - accounted})
+        queued_by_root.append({"root": None, "count": all_queued - accounted, "priority": 0})
 
     history = db.q("SELECT * FROM jobs WHERE status IN ('done','failed','canceled','skipped') ORDER BY finished DESC LIMIT 100")
     worker = db.get_state("worker", {}) or {}

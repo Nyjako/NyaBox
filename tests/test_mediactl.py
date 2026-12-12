@@ -876,13 +876,15 @@ def test_jobs_groups_queued_by_root(web_client):
     for i in range(3):
         web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES(?,'queued',0,0)", (f"/srv/media/q{i}.mkv",))
     for i in range(2):
-        web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES(?,'queued',0,0)", (f"/mnt/nas/q{i}.mkv",))
+        web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES(?,'queued',5,0)", (f"/mnt/nas/q{i}.mkv",))
     web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/srv/other/q.mkv','queued',0,0)")
 
     body = client.get("/api/jobs").json()
     by_root = {r["root"]: r["count"] for r in body["queued_by_root"]}
     assert by_root == {"/srv/media": 3, "/mnt/nas": 2, None: 1}
     assert body["library_roots"] == ["/srv/media", "/mnt/nas"]
+    priorities = {r["root"]: r["priority"] for r in body["queued_by_root"]}
+    assert priorities == {"/srv/media": 0, "/mnt/nas": 5, None: 0}
 
 
 def test_jobs_root_filter_scopes_queued_list(web_client):
@@ -912,6 +914,9 @@ def test_prioritize_root_bumps_only_that_drive(web_client):
     rows = {row["path"]: row["priority"] for row in web.db.q("SELECT path, priority FROM jobs")}
     assert rows["/mnt/nas/b.mkv"] == rows["/mnt/nas/c.mkv"] == 6
     assert rows["/srv/media/a.mkv"] == 5
+
+    priorities = {r["root"]: r["priority"] for r in client.get("/api/jobs").json()["queued_by_root"]}
+    assert priorities == {"/srv/media": 5, "/mnt/nas": 6}
 
 
 def test_prioritize_root_rejects_unknown_root(web_client):
