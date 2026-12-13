@@ -1386,6 +1386,27 @@ def test_find_name_duplicates_skips_signature_already_found_exact(env):
     assert dedup.find_name_duplicates() == 0  # identical pair already covered - no redundant group
 
 
+def test_find_name_duplicates_duration_window_does_not_drift(env):
+    from mediactl import db, dedup
+    # Same name, six copies each 2.5s apart from its neighbour (under the 3s tolerance floor) but
+    # 12.5s apart end to end - a chain anchored off the previous member instead of the first would
+    # wrongly merge all six into one cluster.
+    paths = []
+    for i, dur in enumerate([150.0, 152.5, 155.0, 157.5, 160.0, 162.5]):
+        p = env / f"sub{i}" / "Show.S01E01.mkv"
+        p.parent.mkdir()
+        p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,?)", (str(p), str(env), dur))
+        paths.append(p)
+
+    assert dedup.find_name_duplicates() == 3  # three 2-file clusters, not one 6-file chain
+    sizes = sorted(
+        len(db.q("SELECT path FROM dup_members WHERE group_id=?", (g["id"],)))
+        for g in db.q("SELECT id FROM dup_groups WHERE kind='name'")
+    )
+    assert sizes == [2, 2, 2]
+
+
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
 def test_frame_similarity_identifies_same_source_reencoded(tmp_path):
     from mediactl import dedup
@@ -1455,6 +1476,36 @@ def test_find_visual_duplicates_respects_exclude(env):
 
     # both excluded - never even reaches ffmpeg, so this doesn't need a real video or ffmpeg installed
     assert dedup.find_visual_duplicates(exclude={str(a), str(b)}) == 0
+
+
+def test_find_visual_duplicates_duration_window_does_not_drift(env, monkeypatch):
+    from mediactl import db, dedup
+    calls = []
+    monkeypatch.setattr(dedup, "frame_similarity", lambda *a, **k: (calls.append(1), 0.0)[1])
+    # Six unrelated files, each 2.5s apart from its neighbour but 12.5s apart end to end - a chain
+    # anchored off the previous member instead of the first would merge all six into one cluster
+    # and pairwise-compare all 15 pairs instead of 3.
+    for i, dur in enumerate([150.0, 152.5, 155.0, 157.5, 160.0, 162.5]):
+        p = env / f"clip{i}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,?)", (str(p), str(env), dur))
+
+    assert dedup.find_visual_duplicates() == 0  # frame_similarity always says "no match" here
+    assert len(calls) == 3
+
+
+def test_find_visual_duplicates_skips_oversized_duration_cluster(env, monkeypatch):
+    from mediactl import db, dedup
+    calls = []
+    monkeypatch.setattr(dedup, "frame_similarity", lambda *a, **k: (calls.append(1), 0.0)[1])
+    monkeypatch.setattr(dedup, "_MAX_VISUAL_CLUSTER", 5)
+    # Ten unrelated files that all happen to share the same duration (a common episode length
+    # coincidence) - above the cap, so skipped entirely rather than pairwise-compared.
+    for i in range(10):
+        p = env / f"clip{i}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,100.0)", (str(p), str(env)))
+
+    assert dedup.find_visual_duplicates() == 0
+    assert calls == []
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")

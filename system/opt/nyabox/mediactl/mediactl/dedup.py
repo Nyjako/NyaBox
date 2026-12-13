@@ -8,7 +8,8 @@ Three signals:
     byte-identical
   * visual: files with no usable name match but a close enough duration get a handful of sampled
     frames compared with ffmpeg's own SSIM filter - the slowest, most expensive check, so it only
-    runs on whatever's left after the cheaper two have already claimed their matches
+    runs on whatever's left after the cheaper two have already claimed their matches, and skips
+    any duration cluster too large to be worth comparing pairwise (see _MAX_VISUAL_CLUSTER)
 
 Runs on its own schedule (dedup_scan_interval_hours), separate from the regular library scan:
 hashing/comparing a whole NAS library is much heavier than probing codec/bitrate, so it needs a
@@ -183,8 +184,12 @@ def find_name_duplicates(progress: Callable[[int, int], None] | None = None) -> 
         group.sort(key=lambda r: r["duration"])
         cluster = [group[0]]
         for r in group[1:]:
-            tol = max(_DURATION_TOLERANCE_FLOOR_S, cluster[-1]["duration"] * _DURATION_TOLERANCE_PCT)
-            if abs(r["duration"] - cluster[-1]["duration"]) <= tol:
+            # Tolerance is measured from the cluster's first (anchor) member, not its last - a
+            # chain of durations each one tolerance-step apart from its neighbour (common with
+            # many near-identical episode lengths) would otherwise drift the cluster's effective
+            # duration window arbitrarily far from where it started, one small step at a time.
+            tol = max(_DURATION_TOLERANCE_FLOOR_S, cluster[0]["duration"] * _DURATION_TOLERANCE_PCT)
+            if abs(r["duration"] - cluster[0]["duration"]) <= tol:
                 cluster.append(r)
                 continue
             if len(cluster) > 1 and _record_group("name", [c["path"] for c in cluster]):
@@ -198,6 +203,11 @@ def find_name_duplicates(progress: Callable[[int, int], None] | None = None) -> 
 
 
 VISUAL_SIMILARITY_THRESHOLD = 90.0  # average SSIM %, below which two files are treated as unrelated
+# A same-duration cluster this big is almost certainly a generic episode-length coincidence (lots
+# of unrelated ~24-minute anime episodes land within a few seconds of each other) rather than real
+# duplicates - comparing every pair would be a few hundred ffmpeg calls at best, tens of millions at
+# worst, for a group that was never going to turn out to be duplicates anyway.
+_MAX_VISUAL_CLUSTER = 60
 # Proportional timestamps - work regardless of the two files' durations/frame rates differing.
 # Split in two: a couple of cheap QUICK points are always sampled first, and the pricier EXTRA
 # points only get probed when those already look like a plausible match - most pairs in a library
@@ -310,14 +320,23 @@ def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = V
     cluster: list[dict] = []
     for r in rows:
         if cluster:
-            tol = max(_DURATION_TOLERANCE_FLOOR_S, cluster[-1]["duration"] * _DURATION_TOLERANCE_PCT)
-            if r["duration"] - cluster[-1]["duration"] > tol:
+            # Measured from the cluster's first (anchor) member - see find_name_duplicates for
+            # why chaining off the last member instead lets duration drift unboundedly and can
+            # merge most of a large library into one cluster.
+            tol = max(_DURATION_TOLERANCE_FLOOR_S, cluster[0]["duration"] * _DURATION_TOLERANCE_PCT)
+            if r["duration"] - cluster[0]["duration"] > tol:
                 if len(cluster) > 1:
                     clusters.append(cluster)
                 cluster = []
         cluster.append(r)
     if len(cluster) > 1:
         clusters.append(cluster)
+
+    for c in clusters:
+        if len(c) > _MAX_VISUAL_CLUSTER:
+            log.warning("dedup: skipping a duration cluster of %d files around %.0fs - too generic to "
+                        "visually compare pairwise", len(c), c[0]["duration"])
+    clusters = [c for c in clusters if len(c) <= _MAX_VISUAL_CLUSTER]
 
     total_pairs = sum(len(c) * (len(c) - 1) // 2 for c in clusters)
     done = 0
