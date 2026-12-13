@@ -561,6 +561,13 @@ function dupGroupHtml(g) {
 // not by comparing folder name strings - so a folder whose name is spelled slightly differently
 // (or a third copy that only matches some of the files) still joins the same cluster as long as at
 // least one of its files matched something already in it.
+//
+// A directory that's an ancestor of another directory in the SAME group is excluded from that -
+// it's almost always a generic staging folder (a new episode lands there loose, then gets filed
+// into a proper per-show subfolder) rather than a real second copy location. Left in, one such
+// folder shared by many unrelated shows (anything dropped straight into it before being sorted)
+// transitively bridges every one of those shows into a single giant cluster, since union-find
+// only needs one shared directory to link two groups together.
 function groupDuplicatesByFolder(groups) {
   const parent = new Map();
   const find = (x) => {
@@ -569,8 +576,12 @@ function groupDuplicatesByFolder(groups) {
     return x;
   };
   const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb); };
+  const isAncestorOrSame = (a, b) => b === a || b.startsWith(a + "/");
 
-  const groupDirs = groups.map((g) => [...new Set(g.files.map((f) => dirName(f.path)))]);
+  const groupDirs = groups.map((g) => {
+    const dirs = [...new Set(g.files.map((f) => dirName(f.path)))];
+    return dirs.filter((d) => !dirs.some((other) => other !== d && isAncestorOrSame(d, other)));
+  });
   groupDirs.forEach((dirs) => { for (let i = 1; i < dirs.length; i++) union(dirs[0], dirs[i]); });
 
   const byRoot = new Map();
@@ -986,7 +997,8 @@ views.settings = async () => {
   <div class="card" id="sec-remote"><h2>Remote encode workers</h2><div class="form">
     <div class="full"><label><input type="checkbox" name="remote_workers_enabled" ${s.remote_workers_enabled ? "checked" : ""}> Let another computer on this network help with encoding</label>
       <div class="help">On that computer (needs Python 3 and ffmpeg), run:<br><code>python3 nyaworker.py --server ${esc(location.hostname)}</code><br>
-      and enter this dashboard's password when it asks - no separate account to set up. It picks up queued encode jobs whenever it's running, over the same SMB share as above (shared automatically once this is on). You can stop it any time; its current job just goes back in the queue.</div></div>
+      and enter this dashboard's password when it asks - no separate account to set up. It picks up queued encode jobs whenever it's running, over the same SMB share as above (shared automatically once this is on). You can stop it any time; its current job just goes back in the queue.
+      <br>Got a GPU on that computer (AMD or Intel, Linux only)? Add <code>--encoder vaapi</code> to use it instead of software encoding.</div></div>
   </div></div>
   <div class="card" id="sec-services"><h2>Jellyfin & qBittorrent</h2><div class="form">
     <div class="full"><label>Jellyfin API key</label><input name="jellyfin_api_key" value="${esc(s.jellyfin_api_key)}" placeholder="Jellyfin → Dashboard → API Keys → +">
