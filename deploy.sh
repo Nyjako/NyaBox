@@ -8,7 +8,6 @@
 #
 # Never touches your configuration (/etc/nyabox) or data (/srv).
 set -euo pipefail
-[[ -n ${NYABOX_DEBUG_TRACE:-} ]] && set -x
 REPO=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 ROOT=${1:?usage: deploy.sh ROOT [--with-src]}
 ROOT=${ROOT%/}
@@ -58,12 +57,14 @@ find "$ROOT/opt/nyabox/mediactl" -name __pycache__ -prune -exec rm -rf {} +
 if [[ $WITH_SRC == 1 ]]; then
     rm -rf "$ROOT/opt/nyabox/src"
     install -d "$ROOT/opt/nyabox/src"
-    if [[ -n ${NYABOX_DEBUG_TRACE:-} ]]; then
-        echo "DEBUG: REPO=$REPO"; ls -la "$REPO" | head -20; ls -la "$REPO/.git" 2>&1 | head -5
-    fi
+    # --no-same-owner: without it, root's tar restores the *source* checkout's recorded uid/gid
+    # (whatever incidental user owns $REPO - e.g. a CI runner's unprivileged UID) onto the copy
+    # instead of leaving it owned by whoever's actually running this script. That then makes the
+    # copy's owner disagree with id -u, which git treats as "dubious ownership" and refuses to
+    # touch at all (as of git's CVE-2022-24765 fix) - the git config two lines down would fail
+    # with "fatal: not in a git directory" otherwise, not a clearer ownership-specific message.
     tar -C "$REPO" --exclude=./out --exclude=./.vm --exclude=./site --exclude='__pycache__' \
-        --exclude='.pytest_cache' -cf - . | tar -C "$ROOT/opt/nyabox/src" -xf -
-    [[ -n ${NYABOX_DEBUG_TRACE:-} ]] && { echo "DEBUG: after copy:"; ls -la "$ROOT/opt/nyabox/src" | head -20; }
+        --exclude='.pytest_cache' -cf - . | tar -C "$ROOT/opt/nyabox/src" --no-same-owner -xf -
     # mkarchiso resets the executable bit on every file not explicitly listed in build.sh's
     # file_permissions (which only covers the *deployed* copies, not this whole source tree) -
     # without this, `git pull`/self-update refuses to fast-forward past any commit that touches
