@@ -14,10 +14,11 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, logs, logsetup, share, storage, system
+from . import db, logs, logsetup, remote, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .dedup import group_signature, quality_score, recommend_best
 from .encoder import EncodeError, move_to_trash, restore_from_trash
@@ -137,6 +138,25 @@ def auth(request: Request) -> None:
 
 def must_change_password() -> bool:
     return DEFAULT_PASSWORD in (ADMIN_PASSWORD, qbit.password, jellyfin.password)
+
+
+# A remote encode worker authenticates with the same admin password as the dashboard and the SMB
+# share (see remote.py) rather than a separate credential - HTTP Basic, username is just the
+# worker's self-chosen name (used to tell its claimed jobs apart from everyone else's).
+worker_basic = HTTPBasic(auto_error=False)
+
+
+def worker_auth(creds: HTTPBasicCredentials | None = Depends(worker_basic)) -> str:
+    # Credentials checked before the feature flag, not after: an unauthenticated caller shouldn't
+    # be able to learn whether remote workers are even turned on.
+    if not ADMIN_PASSWORD:
+        raise HTTPException(400, "set a dashboard password first - remote workers reuse it")
+    if not creds or not hmac.compare_digest(creds.password, ADMIN_PASSWORD):
+        time.sleep(1.5)
+        raise HTTPException(401, "wrong password")
+    if not db.get_settings()["remote_workers_enabled"]:
+        raise HTTPException(403, "remote workers are turned off in Settings")
+    return creds.username.strip() or "worker"
 
 
 def _env_write(**kv: str) -> None:
@@ -945,6 +965,51 @@ def share_set(req: ShareReq):
         return share.set_settings(req.enabled, req.paths)
     except share.ShareError as e:
         raise HTTPException(400, str(e)) from e
+
+
+# ------------------------------------------------------------------ remote encode workers
+# See remote.py for the actual claim/lease/finalize logic - these just expose it over HTTP,
+# authenticated with the same admin password as everything else (worker_auth above).
+@app.get("/api/remote/jobs/next")
+def remote_next_job(worker: str = Depends(worker_auth)):
+    try:
+        return {"job": remote.claim_next_job(worker)}
+    except remote.RemoteError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+class RemoteHeartbeat(BaseModel):
+    progress: float | None = None
+    speed: str | None = None
+    eta: float | None = None
+
+
+@app.post("/api/remote/jobs/{jid}/heartbeat")
+def remote_heartbeat(jid: int, req: RemoteHeartbeat, worker: str = Depends(worker_auth)):
+    try:
+        remote.heartbeat(jid, worker, req.progress, req.speed, req.eta)
+    except remote.RemoteError as e:
+        raise HTTPException(409, str(e)) from e
+    return {"ok": True}
+
+
+@app.post("/api/remote/jobs/{jid}/done")
+def remote_done(jid: int, worker: str = Depends(worker_auth)):
+    try:
+        remote.mark_done(jid, worker)
+    except remote.RemoteError as e:
+        raise HTTPException(409, str(e)) from e
+    return {"ok": True}
+
+
+class RemoteFailed(BaseModel):
+    message: str = "failed"
+
+
+@app.post("/api/remote/jobs/{jid}/failed")
+def remote_failed(jid: int, req: RemoteFailed, worker: str = Depends(worker_auth)):
+    remote.mark_failed(jid, worker, req.message)
+    return {"ok": True}
 
 
 # ------------------------------------------------------------------ folders + settings

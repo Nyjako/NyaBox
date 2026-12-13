@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -66,6 +67,27 @@ def env(tmp_path, monkeypatch):
     db.ex("INSERT INTO settings(key,value) VALUES('library_roots', ?)", (f'["{lib}"]',))
     db.set_settings({"scratch_dir": str(tmp_path / "scratch"), "encoder": "x265", "preset": "veryfast",
                      "quality": 30, "min_size_mb": 0, "min_saving_pct": 1})
+    return lib
+
+
+@pytest.fixture()
+def remote_env(tmp_path, monkeypatch):
+    """Like `env`, but also wired up for remote.py: its own share.conf (share.py needs
+    NYABOX_SHARE_CONF set before mediactl.share is imported) and remote workers turned on."""
+    monkeypatch.setenv("MEDIACTL_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("NYABOX_SHARE_CONF", str(tmp_path / "share.conf"))
+    for m in [m for m in sys.modules if m.startswith("mediactl")]:
+        del sys.modules[m]
+    from mediactl import db, share
+    # share.py only allows sharing folders under /srv or /mnt (same as the file browser) - widen
+    # that just for this test run so tmp_path (pytest's own tempdir) qualifies too.
+    monkeypatch.setattr(share, "SHARE_ROOTS", (*share.SHARE_ROOTS, str(tmp_path)))
+    db._local.__dict__.clear()
+    lib = tmp_path / "srv" / "media"
+    lib.mkdir(parents=True)
+    db.ex("INSERT INTO settings(key,value) VALUES('library_roots', ?)", (f'["{lib}"]',))
+    db.set_settings({"scratch_dir": str(tmp_path / "scratch"), "encoder": "x265", "preset": "veryfast",
+                     "quality": 30, "min_size_mb": 0, "min_saving_pct": 1, "remote_workers_enabled": True})
     return lib
 
 
@@ -325,6 +347,187 @@ def test_install_output_cleans_up_partial_on_cross_fs_copy_failure(tmp_path, mon
 
     assert src.read_bytes() == b"original content"  # untouched
     assert not Path(f"{src}.mediactl-partial").exists()  # no stray partial left behind
+
+
+# ------------------------------------------------------------------ remote encode workers
+def test_share_relative_translates_paths_under_shared_folders():
+    from mediactl.remote import _share_relative
+    shared = ["/mnt/nas_kacper_anime", "/srv/scratch"]
+    assert _share_relative("/mnt/nas_kacper_anime/show/ep01.mkv", shared) == "nas_kacper_anime/show/ep01.mkv"
+    assert _share_relative("/srv/scratch", shared) == "scratch"
+    assert _share_relative("/mnt/other/ep01.mkv", shared) is None
+    assert _share_relative("/mnt/nas_kacper_anime2/ep01.mkv", shared) is None  # not a real prefix match
+
+
+def test_ensure_shared_adds_library_roots_and_scratch_dir(remote_env):
+    from mediactl import db, remote, share
+    assert share.get_settings() == {"enabled": False, "paths": []}
+    result = remote.ensure_shared(db.get_settings())
+    assert result["enabled"] is True
+    assert str(remote_env) in result["paths"]
+    assert db.get_settings()["scratch_dir"] in result["paths"]
+    # Idempotent: calling it again with nothing new to add doesn't re-touch an already-correct config.
+    assert remote.ensure_shared(db.get_settings()) == result
+
+
+def _queue_one_file(lib_dir):
+    from mediactl import db, scanner
+    src = lib_dir / "ep01.mkv"
+    src.write_bytes(b"fake video bytes")
+    db.ex("""INSERT INTO files(path, root, size, codec) VALUES (?, ?, ?, 'h264')""",
+          (str(src), str(lib_dir), src.stat().st_size))
+    scanner.queue_paths([str(src)])
+    return src
+
+
+def test_claim_next_job_assigns_worker_and_lease(remote_env):
+    from mediactl import db, remote
+    src = _queue_one_file(remote_env)
+    claimed = remote.claim_next_job("my-pc")
+    assert claimed["source_rel"] == f"{remote_env.name}/ep01.mkv"
+    assert claimed["output_rel"] == f"scratch/job{claimed['job_id']}.mkv"
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (claimed["job_id"],))
+    assert row["status"] == "running" and row["worker"] == "my-pc" and row["lease_expires"] > time.time()
+    assert row["path"] == str(src)
+    # already claimed - nothing left to hand to a second worker
+    assert remote.claim_next_job("another-pc") is None
+
+
+def test_claim_next_job_returns_none_when_nothing_queued(remote_env):
+    from mediactl import remote
+    assert remote.claim_next_job("my-pc") is None
+
+
+def test_heartbeat_renews_lease_and_updates_progress(remote_env):
+    from mediactl import db, remote
+    _queue_one_file(remote_env)
+    jid = remote.claim_next_job("my-pc")["job_id"]
+    first_lease = db.q1("SELECT lease_expires FROM jobs WHERE id=?", (jid,))["lease_expires"]
+    time.sleep(0.01)
+    remote.heartbeat(jid, "my-pc", 42.5, "1.8x", 120.0)
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["progress"] == 42.5 and row["speed"] == "1.8x" and row["eta"] == 120.0
+    assert row["lease_expires"] > first_lease
+
+
+def test_heartbeat_rejects_a_worker_that_does_not_own_the_job(remote_env):
+    from mediactl import remote
+    _queue_one_file(remote_env)
+    jid = remote.claim_next_job("my-pc")["job_id"]
+    with pytest.raises(remote.RemoteError):
+        remote.heartbeat(jid, "someone-else", 10.0, None, None)
+
+
+def test_release_expired_leases_requeues_abandoned_job(remote_env):
+    from mediactl import db, remote
+    _queue_one_file(remote_env)
+    jid = remote.claim_next_job("my-pc")["job_id"]
+    db.ex("UPDATE jobs SET lease_expires=? WHERE id=?", (time.time() - 1, jid))
+    remote.release_expired_leases()
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "queued" and row["worker"] is None and row["lease_expires"] is None
+
+
+def test_mark_failed_updates_job_and_cleans_scratch_file(remote_env):
+    from mediactl import db, remote
+    _queue_one_file(remote_env)
+    jid = remote.claim_next_job("my-pc")["job_id"]
+    scratch = Path(db.get_settings()["scratch_dir"]); scratch.mkdir(parents=True, exist_ok=True)
+    leftover = scratch / f"job{jid}.mkv"; leftover.write_bytes(b"partial")
+    remote.mark_failed(jid, "my-pc", "ffmpeg crashed")
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "failed" and row["message"] == "ffmpeg crashed"
+    assert not leftover.exists()
+
+
+def test_mark_failed_from_the_wrong_worker_only_cleans_up(remote_env):
+    from mediactl import db, remote
+    _queue_one_file(remote_env)
+    jid = remote.claim_next_job("my-pc")["job_id"]
+    remote.mark_failed(jid, "someone-else", "nope")
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "running"  # not this worker's job to fail - left alone
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_mark_done_finalizes_exactly_like_a_local_job(remote_env):
+    from mediactl import db, remote
+    src = remote_env / "ep01.mp4"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    db.ex("""INSERT INTO files(path, root, size) VALUES (?, ?, ?)""",
+          (str(src), str(remote_env), src.stat().st_size))
+    db.set_settings({"min_saving_pct": 1})
+    jid = db.ex("""INSERT INTO jobs(path, status, priority, created) VALUES (?, 'queued', 0, ?)""",
+                (str(src), time.time()))
+    claimed = remote.claim_next_job("my-pc")
+    assert claimed["job_id"] == jid
+    scratch = Path(db.get_settings()["scratch_dir"]); scratch.mkdir(parents=True, exist_ok=True)
+    out = scratch / f"job{jid}.mkv"
+    _make(out, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2",
+                "-c:v", "libx265", "-crf", "35", "-x265-params", "log-level=error"])
+
+    remote.mark_done(jid, "my-pc")
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "done"
+    final = Path(src).with_suffix(".mkv")
+    assert final.exists() and not src.exists()
+    assert not out.exists()  # moved into place, not left behind in scratch
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_mark_done_reports_skipped_for_too_small_a_gain(remote_env):
+    from mediactl import db, remote
+    src = remote_env / "ep01.mp4"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx265",
+                "-crf", "40", "-x265-params", "log-level=error"])
+    db.ex("""INSERT INTO files(path, root, size) VALUES (?, ?, ?)""",
+          (str(src), str(remote_env), src.stat().st_size))
+    db.set_settings({"min_saving_pct": 99})
+    jid = db.ex("""INSERT INTO jobs(path, status, priority, created) VALUES (?, 'queued', 0, ?)""",
+                (str(src), time.time()))
+    remote.claim_next_job("my-pc")
+    scratch = Path(db.get_settings()["scratch_dir"]); scratch.mkdir(parents=True, exist_ok=True)
+    out = scratch / f"job{jid}.mkv"
+    shutil.copyfile(src, out)
+
+    remote.mark_done(jid, "my-pc")
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "skipped"
+    assert src.exists()  # original kept
+
+
+def test_mark_done_fails_cleanly_when_the_upload_never_arrived(remote_env):
+    from mediactl import db, remote
+    src = remote_env / "ep01.mkv"; src.write_bytes(b"x")
+    db.ex("""INSERT INTO files(path, root, size) VALUES (?, ?, ?)""", (str(src), str(remote_env), 1))
+    jid = db.ex("""INSERT INTO jobs(path, status, priority, created) VALUES (?, 'queued', 0, ?)""",
+                (str(src), time.time()))
+    remote.claim_next_job("my-pc")
+    remote.mark_done(jid, "my-pc")
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "failed"
+    assert "upload incomplete" in row["message"]
+
+
+# ------------------------------------------------------------------ /api/remote/* over HTTP
+def test_remote_api_needs_the_right_password_and_the_feature_on(web_client):
+    client, web, _env_file, _rij = web_client
+    r = client.get("/api/remote/jobs/next")
+    assert r.status_code == 401  # no credentials at all
+
+    import base64
+    def basic(user, pw):
+        return {"Authorization": "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode()}
+
+    r = client.get("/api/remote/jobs/next", headers=basic("pc1", "wrong"))
+    assert r.status_code == 401
+
+    r = client.get("/api/remote/jobs/next", headers=basic("pc1", "changeme"))
+    assert r.status_code == 403  # remote_workers_enabled defaults to False
+
+    web.db.set_settings({"remote_workers_enabled": True})
+    r = client.get("/api/remote/jobs/next", headers=basic("pc1", "changeme"))
+    assert r.status_code == 200 and r.json() == {"job": None}  # nothing queued yet
 
 
 # ------------------------------------------------------------------ dashboard auth / credentials

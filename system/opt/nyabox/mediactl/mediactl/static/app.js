@@ -392,6 +392,7 @@ views.queue = () => every(3000, async () => {
   </div>
   ${d.running.length ? d.running.map((j) => `<div class="job">
       <div class="row"><div class="name" style="flex:1">${esc(fileName(j.path))}<div class="muted small">${esc(dirName(j.path))}</div></div>
+        ${j.worker ? `<span class="pill" title="encoding on a remote worker">remote: ${esc(j.worker)}</span>` : ""}
         <span class="pill ${j.status === "running" ? "ok" : j.status === "paused" ? "warn" : "acc"}">${esc(j.status)}</span>
         <button class="link danger" data-cancel="${j.id}">cancel</button></div>
       <div class="row" style="margin-top:8px"><div style="flex:1">${pctBar(j.progress, "ok")}</div>
@@ -945,7 +946,7 @@ views.settings = async () => {
   const s = await api("/api/settings");
   const opt = (name, values) => values.map((v) => `<option ${s[name] === v[0] ? "selected" : ""} value="${v[0]}">${v[1]}</option>`).join("");
   const QUICK_NAV = [["sec-library", "Library"], ["sec-storage", "Storage"], ["sec-encoding", "Encoding"],
-    ["sec-services", "Services"], ["sec-system", "System"], ["af", "Account"], ["qf", "qBittorrent"]];
+    ["sec-remote", "Remote workers"], ["sec-services", "Services"], ["sec-system", "System"], ["af", "Account"], ["qf", "qBittorrent"]];
   main.innerHTML = `
   <div class="card" style="margin-bottom:14px"><div class="row small" id="setnav">
     ${QUICK_NAV.map(([id, label]) => `<button type="button" class="link" data-jump="${id}">${esc(label)}</button>`).join("")}
@@ -981,6 +982,11 @@ views.settings = async () => {
     <div><label>From</label><input name="window_start" value="${esc(s.window_start)}" placeholder="01:00"></div>
     <div><label>To</label><input name="window_end" value="${esc(s.window_end)}" placeholder="08:00"></div>
     <div class="full"><label><input type="checkbox" name="pause_while_streaming" ${s.pause_while_streaming ? "checked" : ""}> Pause encoding while someone is watching (needs the API key below)</label></div>
+  </div></div>
+  <div class="card" id="sec-remote"><h2>Remote encode workers</h2><div class="form">
+    <div class="full"><label><input type="checkbox" name="remote_workers_enabled" ${s.remote_workers_enabled ? "checked" : ""}> Let another computer on this network help with encoding</label>
+      <div class="help">On that computer (needs Python 3 and ffmpeg), run:<br><code>python3 nyaworker.py --server ${esc(location.hostname)}</code><br>
+      and enter this dashboard's password when it asks - no separate account to set up. It picks up queued encode jobs whenever it's running, over the same SMB share as above (shared automatically once this is on). You can stop it any time; its current job just goes back in the queue.</div></div>
   </div></div>
   <div class="card" id="sec-services"><h2>Jellyfin & qBittorrent</h2><div class="form">
     <div class="full"><label>Jellyfin API key</label><input name="jellyfin_api_key" value="${esc(s.jellyfin_api_key)}" placeholder="Jellyfin → Dashboard → API Keys → +">

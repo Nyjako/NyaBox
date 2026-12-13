@@ -13,6 +13,7 @@ from .bench import BenchmarkError, compare as bench_compare
 from .clients import Jellyfin
 from .dedup import run_dedup_scan
 from .encoder import clean_scratch, purge_trash, run_job
+from .remote import release_expired_leases
 from .scanner import scan
 
 log = logging.getLogger("mediactl.worker")
@@ -75,6 +76,9 @@ def main() -> None:
 
     while not _stop:
         settings = db.get_settings()
+        # Cheap enough to run every cycle rather than on the hourly housekeeping timer below - a
+        # remote worker that vanished mid-job shouldn't leave it stuck for up to an hour.
+        release_expired_leases()
 
         if time.time() - last_housekeeping > 3600:
             last_housekeeping = time.time()

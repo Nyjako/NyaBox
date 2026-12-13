@@ -196,6 +196,32 @@ def _same_fs(a: str, b: str) -> bool:
         return False
 
 
+def finalize_job(jid: int, src: str, tmp: str, info: dict, settings: dict, started: float,
+                  size_before: int | None = None) -> None:
+    """Verifies the freshly-encoded `tmp`, discards it if it didn't save enough, otherwise installs
+    it in place of `src` and updates the jobs/files tables. Shared by the local worker (run_job
+    below) and a remote one's /api/remote/jobs/{id}/done (remote.py) - same safety checks either
+    way, regardless of which machine actually ran ffmpeg. Raises Skip if discarded for too little
+    gain, EncodeError if the output doesn't check out."""
+    verify_output(tmp, info)
+    if size_before is None:
+        size_before = os.path.getsize(src)
+    size_after = os.path.getsize(tmp)
+    saving = 100 * (1 - size_after / size_before) if size_before else 0
+    if saving < settings["min_saving_pct"]:
+        os.remove(tmp)
+        db.ex("UPDATE files SET note=? WHERE path=?", (f"no gain ({saving:.0f}%)", src))
+        raise Skip(f"no gain: only {saving:.0f}% smaller, kept original")
+
+    final = install_output(tmp, src, settings)
+    db.ex("DELETE FROM files WHERE path=?", (src,))
+    upsert_file(final, library_root_for(final, settings["library_roots"]), os.stat(final))
+    db.ex("""UPDATE jobs SET status='done', progress=100, finished=?, size_after=?, output_path=?,
+             message=? WHERE id=?""",
+          (time.time(), size_after, final, f"saved {saving:.0f}% in {(time.time()-started)/60:.0f} min", jid))
+    db.set_state("library_changed", True)
+
+
 def run_job(job: dict, settings: dict, should_pause: Callable[[], bool]) -> None:
     """Runs one job to completion, updating its DB row. Raises nothing."""
     jid, src = job["id"], job["path"]
@@ -274,22 +300,8 @@ def run_job(job: dict, settings: dict, should_pause: Callable[[], bool]) -> None
             raise EncodeError("ffmpeg failed: " + " | ".join(tail)[-400:])
         errlog.unlink(missing_ok=True)
 
-        verify_output(tmp, info)
-        size_after = os.path.getsize(tmp)
-        saving = 100 * (1 - size_after / size_before) if size_before else 0
-        if saving < settings["min_saving_pct"]:
-            os.remove(tmp)
-            db.ex("UPDATE files SET note=? WHERE path=?", (f"no gain ({saving:.0f}%)", src))
-            raise Skip(f"no gain: only {saving:.0f}% smaller, kept original")
-
-        final = install_output(tmp, src, settings)
+        finalize_job(jid, src, tmp, info, settings, started, size_before)
         tmp = None
-        db.ex("DELETE FROM files WHERE path=?", (src,))
-        upsert_file(final, library_root_for(final, settings["library_roots"]), os.stat(final))
-        db.ex("""UPDATE jobs SET status='done', progress=100, finished=?, size_after=?, output_path=?,
-                 message=? WHERE id=?""",
-              (time.time(), size_after, final, f"saved {saving:.0f}% in {(time.time()-started)/60:.0f} min", jid))
-        db.set_state("library_changed", True)
     except Skip as e:
         st = "canceled" if str(e) == "canceled" else "skipped"
         db.ex("UPDATE jobs SET status=?, finished=?, message=? WHERE id=?", (st, time.time(), str(e), jid))
@@ -351,4 +363,4 @@ def restore_from_trash(trash_id: int) -> str:
     return orig
 
 
-__all__ = ["build_command", "run_job", "purge_trash", "restore_from_trash", "verify_output", "FFPROBE"]
+__all__ = ["build_command", "run_job", "finalize_job", "purge_trash", "restore_from_trash", "verify_output", "FFPROBE"]

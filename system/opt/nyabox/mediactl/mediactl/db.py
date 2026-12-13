@@ -39,6 +39,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "window_start": "01:00",
     "window_end": "08:00",
     "pause_while_streaming": True,
+    # Remote encode workers: a separate machine on the LAN can claim queued encode jobs over
+    # /api/remote/* (see remote.py), reusing the dashboard's own admin password and SMB share.
+    "remote_workers_enabled": False,
     # Integrations
     "jellyfin_api_key": "",
     "default_save_root": "/srv/media",
@@ -83,6 +86,11 @@ _MIGRATIONS = [
     "ALTER TABLE files ADD COLUMN fps REAL",
     "ALTER TABLE trash ADD COLUMN size_after INTEGER",
     "ALTER TABLE files ADD COLUMN content_hash TEXT",
+    # worker: NULL = run by the local worker; otherwise the name a remote worker claimed it with
+    # (see remote.py). lease_expires: that claim is abandoned and the job goes back to 'queued'
+    # if it isn't renewed by then - lets a remote worker disappear without a goodbye handshake.
+    "ALTER TABLE jobs ADD COLUMN worker TEXT",
+    "ALTER TABLE jobs ADD COLUMN lease_expires REAL",
 ]
 
 
