@@ -13,6 +13,10 @@ Requirements on THIS machine: Python 3.9+, ffmpeg + ffprobe on PATH, and (on Lin
 `smbclient` command (Debian/Ubuntu: `apt install smbclient`, Arch: `pacman -S smbclient`, macOS:
 `brew install samba`) to reach the server's SMB share. Windows has everything it needs built in.
 
+Software (libx265) encoding by default - add --encoder vaapi to use this machine's own GPU
+(AMD or Intel, Linux only) instead; the quality/preset numbers still come from the server either
+way, only the encoder backend is a local, per-machine choice.
+
 Before this works, turn on "Remote encode workers" in the server dashboard's Settings page.
 """
 from __future__ import annotations
@@ -37,6 +41,7 @@ SHARE_NAME = "nyabox"
 SHARE_USER = "nyabox"
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
+RENDER_DEVICE = os.environ.get("RENDER_DEVICE", "/dev/dri/renderD128")
 MKV_INCOMPATIBLE_SUBS = {"mov_text", "eia_608"}
 
 
@@ -162,12 +167,25 @@ def want_10bit(info: dict, mode: str) -> bool:
     return (info.get("bit_depth") or 8) >= 10
 
 
-def build_command(src: str, dst: str, info: dict, job: dict) -> list[str]:
+def build_command(src: str, dst: str, info: dict, job: dict, encoder: str = "cpu") -> list[str]:
+    """`job`'s quality/preset/ten_bit come straight from the server's own encode settings (same
+    numbers it'd use locally) - only the encoder BACKEND is a local choice (`encoder`), since
+    that's a property of whatever's plugged into this machine, not the server's. "vaapi" is VA-API
+    hardware encode (works for either an AMD or an Intel GPU on Linux, unlike QSV which is
+    Intel-only); there's no well-defined mapping from libx265's named presets to VA-API's own
+    speed/quality knob, so preset is only applied for the "cpu" (libx265) backend."""
     ten = want_10bit(info, job["ten_bit"])
-    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
-           "-i", src, "-map", f"0:{info.get('video_index', 0)}", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?",
-           "-c:v", "libx265", "-preset", job["preset"], "-crf", str(job["quality"]),
-           "-pix_fmt", "yuv420p10le" if ten else "yuv420p", "-x265-params", "log-level=error"]
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
+    if encoder == "vaapi":
+        cmd += ["-vaapi_device", RENDER_DEVICE]
+    cmd += ["-i", src, "-map", f"0:{info.get('video_index', 0)}", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?"]
+    if encoder == "vaapi":
+        pix = "p010" if ten else "nv12"
+        cmd += ["-vf", f"format={pix},hwupload",
+                "-c:v", "hevc_vaapi", "-qp", str(job["quality"]), "-profile:v", "main10" if ten else "main"]
+    else:
+        cmd += ["-c:v", "libx265", "-preset", job["preset"], "-crf", str(job["quality"]),
+                "-pix_fmt", "yuv420p10le" if ten else "yuv420p", "-x265-params", "log-level=error"]
     if info.get("color_transfer") in ("smpte2084", "arib-std-b67"):
         cmd += ["-color_primaries", "bt2020", "-color_trc", info["color_transfer"], "-colorspace", "bt2020nc"]
     cmd += ["-c:a", "copy", "-c:t", "copy"]
@@ -213,7 +231,7 @@ def run_encode(cmd: list[str], duration: float, on_progress) -> None:
 
 
 # ---------------------------------------------------------------------- main loop
-def run_job(api: Api, server: str, password: str, job: dict) -> None:
+def run_job(api: Api, server: str, password: str, job: dict, encoder: str = "cpu") -> None:
     jid = job["job_id"]
     print(f"[{jid}] claimed {job['source_rel']}")
     with tempfile.TemporaryDirectory(prefix="nyaworker-") as tmp:
@@ -226,7 +244,7 @@ def run_job(api: Api, server: str, password: str, job: dict) -> None:
         if info["codec"] in job["skip_codecs"]:
             api.failed(jid, f"already {info['codec']}")
             return
-        cmd = build_command(src, out, info, job)
+        cmd = build_command(src, out, info, job, encoder)
 
         def on_progress(pct, speed, eta):
             print(f"[{jid}] {pct:.1f}%  {speed}  eta {eta}" if pct is not None else f"[{jid}] encoding…")
@@ -246,6 +264,11 @@ def main() -> None:
     ap.add_argument("--name", default=socket.gethostname(), help="label shown on the dashboard (default: this hostname)")
     ap.add_argument("--password", help="dashboard password (omit to be prompted - not saved anywhere)")
     ap.add_argument("--poll-interval", type=float, default=5, help="seconds between checks when idle")
+    ap.add_argument("--encoder", choices=["cpu", "vaapi"], default="cpu",
+                    help="cpu = libx265 software encode (default, works anywhere); vaapi = this "
+                         "machine's own GPU over VA-API (AMD or Intel, Linux only - needs "
+                         "ffmpeg built with vaapi support and read/write access to the render "
+                         "node, usually /dev/dri/renderD128 - override with $RENDER_DEVICE)")
     args = ap.parse_args()
 
     password = args.password or getpass.getpass(f"Dashboard password for {args.server}: ")
@@ -263,7 +286,7 @@ def main() -> None:
             time.sleep(args.poll_interval)
             continue
         try:
-            run_job(api, args.server, password, job)
+            run_job(api, args.server, password, job, args.encoder)
         except WorkerError as e:
             print(f"[{job['job_id']}] failed: {e}")
             try:
