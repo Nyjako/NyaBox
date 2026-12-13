@@ -1407,6 +1407,138 @@ def test_duplicates_resolve_404_for_unknown_group(web_client):
     assert r.status_code == 404
 
 
+# ------------------------------------------------------------- subtitle handling on resolve
+
+def test_sidecar_subtitles_matches_plain_and_language_tagged(tmp_path):
+    from mediactl import subtitles
+    v = tmp_path / "Show S01E01.mkv"; v.write_bytes(b"v")
+    (tmp_path / "Show S01E01.srt").write_text("a")
+    (tmp_path / "Show S01E01.en.srt").write_text("b")
+    (tmp_path / "Show S01E01.ass").write_text("c")
+    (tmp_path / "Other Show.srt").write_text("unrelated")
+    found = {os.path.basename(p) for p in subtitles.sidecar_subtitles(str(v))}
+    assert found == {"Show S01E01.srt", "Show S01E01.en.srt", "Show S01E01.ass"}
+
+
+def test_relocate_subtitles_moves_and_renames(tmp_path):
+    from mediactl import subtitles
+    old_dir = tmp_path / "old"; old_dir.mkdir()
+    new_dir = tmp_path / "new"; new_dir.mkdir()
+    old = old_dir / "A.mkv"; old.write_bytes(b"v")
+    (old_dir / "A.en.srt").write_text("subtitle text")
+    new = new_dir / "B.mkv"; new.write_bytes(b"v2")
+
+    moved = subtitles.relocate_subtitles(str(old), str(new))
+    assert moved == 1
+    assert not (old_dir / "A.en.srt").exists()
+    assert (new_dir / "B.en.srt").read_text() == "subtitle text"
+
+
+def test_relocate_subtitles_drops_identical_duplicate_at_destination(tmp_path):
+    from mediactl import subtitles
+    old_dir = tmp_path / "old"; old_dir.mkdir()
+    new_dir = tmp_path / "new"; new_dir.mkdir()
+    old = old_dir / "A.mkv"; old.write_bytes(b"v")
+    (old_dir / "A.srt").write_text("same text")
+    new = new_dir / "B.mkv"; new.write_bytes(b"v2")
+    (new_dir / "B.srt").write_text("same text")
+
+    moved = subtitles.relocate_subtitles(str(old), str(new))
+    assert moved == 0
+    assert not (old_dir / "A.srt").exists()  # already accounted for at the destination
+    assert (new_dir / "B.srt").read_text() == "same text"
+    assert len(list(new_dir.iterdir())) == 2  # no stray extra file
+
+
+def test_relocate_subtitles_renames_instead_of_losing_a_different_one(tmp_path):
+    from mediactl import subtitles
+    old_dir = tmp_path / "old"; old_dir.mkdir()
+    new_dir = tmp_path / "new"; new_dir.mkdir()
+    old = old_dir / "A.mkv"; old.write_bytes(b"v")
+    (old_dir / "A.srt").write_text("translation one")
+    new = new_dir / "B.mkv"; new.write_bytes(b"v2")
+    (new_dir / "B.srt").write_text("translation two")
+
+    moved = subtitles.relocate_subtitles(str(old), str(new))
+    assert moved == 1
+    assert not (old_dir / "A.srt").exists()  # nothing left stranded next to the trashed video
+    assert (new_dir / "B.srt").read_text() == "translation two"
+    assert (new_dir / "B.1.srt").read_text() == "translation one"
+
+
+def _make_mkv_with_subtitle(path, sub_text: str):
+    srt = path.with_suffix(".srt")
+    srt.write_text(f"1\n00:00:00,000 --> 00:00:01,000\n{sub_text}\n")
+    # -t before the FIRST -i, not the second: testsrc2 is an infinite generated source, and a -t
+    # placed between the two -i's limits the srt input instead, leaving the video unbounded.
+    _make(path, ["-f", "lavfi", "-t", "1", "-i", "testsrc2=size=160x120:rate=24",
+                 "-i", str(srt), "-c:v", "libx264", "-c:s", "srt", "-shortest"])
+    srt.unlink()
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_merge_missing_subtitles_adds_new_track_once(tmp_path):
+    from mediactl import subtitles
+    keep = tmp_path / "keep.mkv"
+    _make(keep, ["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24", "-t", "1", "-c:v", "libx264"])
+    donor = tmp_path / "donor.mkv"
+    _make_mkv_with_subtitle(donor, "hello from donor")
+
+    assert subtitles.probe_subtitle_streams(str(keep)) == []
+    added = subtitles.merge_missing_subtitles(str(keep), str(donor))
+    assert added == 1
+    assert len(subtitles.probe_subtitle_streams(str(keep))) == 1
+
+    # merging the same donor again finds nothing new - already identical, not re-added
+    added_again = subtitles.merge_missing_subtitles(str(keep), str(donor))
+    assert added_again == 0
+    assert len(subtitles.probe_subtitle_streams(str(keep))) == 1
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_merge_missing_subtitles_keeps_different_translation(tmp_path):
+    from mediactl import subtitles
+    keep = tmp_path / "keep.mkv"
+    _make_mkv_with_subtitle(keep, "english track")
+    donor = tmp_path / "donor.mkv"
+    _make_mkv_with_subtitle(donor, "a completely different translation")
+
+    added = subtitles.merge_missing_subtitles(str(keep), str(donor))
+    assert added == 1
+    assert len(subtitles.probe_subtitle_streams(str(keep))) == 2
+
+
+def test_merge_missing_subtitles_skips_non_mkv_keep_file(tmp_path):
+    from mediactl import subtitles
+    keep = tmp_path / "keep.mp4"; keep.write_bytes(b"x")
+    donor = tmp_path / "donor.mkv"; donor.write_bytes(b"y")
+    assert subtitles.merge_missing_subtitles(str(keep), str(donor)) == 0
+
+
+def test_resolve_moves_sidecar_subtitles_to_wherever_the_kept_content_ends_up(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    dir_a = tmp_path / "dirA"; dir_a.mkdir()
+    dir_b = tmp_path / "dirB"; dir_b.mkdir()
+    a = dir_a / "ep1.mkv"; a.write_bytes(b"A")
+    (dir_a / "ep1.srt").write_text("dirA's subtitle")
+    b = dir_b / "ep1.mkv"; b.write_bytes(b"B-better")
+    (dir_b / "ep1.srt").write_text("dirB's different subtitle")
+    for p in (a, b):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), p.stat().st_size))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('name', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(a)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(b)))
+
+    # keep dirB's (better) video content, but placed at dirA's path/filename
+    r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(b), "target_path": str(a)})
+    assert r.status_code == 200
+    assert a.read_bytes() == b"B-better"
+    assert (dir_a / "ep1.srt").read_text() == "dirA's subtitle"  # already there - untouched
+    assert (dir_a / "ep1.1.srt").read_text() == "dirB's different subtitle"  # not lost either
+    assert not (dir_b / "ep1.srt").exists()
+
+
 def test_duplicates_dismiss(web_client, tmp_path):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})

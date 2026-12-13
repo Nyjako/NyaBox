@@ -21,6 +21,7 @@ from . import db, logs, logsetup, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .dedup import group_signature, quality_score, recommend_best
 from .encoder import EncodeError, move_to_trash, restore_from_trash
+from .subtitles import merge_missing_subtitles, relocate_subtitles
 from .scanner import is_already_efficient, is_candidate, queue_paths, savings_ratio
 
 logsetup.configure()
@@ -599,8 +600,11 @@ def duplicate_scan_status():
 
 def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
     """Keeps `keep_path`'s content at `target_path` (moving it there first if they differ) and
-    trashes every other member of the group. Shared by the single-group and group-of-groups
-    (folder-pair) resolve endpoints below."""
+    trashes every other member of the group - carrying subtitles along rather than leaving them
+    behind: each discarded member's embedded MKV subtitle tracks are merged into the kept file
+    first (skipping any that are already there, byte-for-byte), and every member's external
+    sidecar subtitle file follows its content to wherever it ends up. Shared by the single-group
+    and group-of-groups (folder-pair) resolve endpoints below."""
     members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (group_id,))]
     if not members:
         raise HTTPException(404)
@@ -610,16 +614,31 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
         raise HTTPException(400, "target_path isn't a member of this group")
 
     settings = db.get_settings()
-    for p in members:
-        if p == keep_path:
-            continue
-        if os.path.exists(p):
-            move_to_trash(p, settings)
-        db.ex("DELETE FROM files WHERE path=?", (p,))
     if target_path != keep_path:
+        # Whatever currently sits AT target_path is itself a member being discarded in favor of
+        # keep_path's content - fold its embedded subtitle tracks in and trash it like any other
+        # duplicate first. Doing this after the move instead (as a plain "other member") would mean
+        # shutil.move has already overwritten it with keep_path's content, so move_to_trash would
+        # trash the file we just moved in rather than the one actually being discarded, and the
+        # UPDATE below would collide with target_path's still-live files row (UNIQUE constraint on
+        # path). Its own sidecar subtitle, unlike keep_path's, needs no relocating: target_path's
+        # directory IS the final destination, so it's already exactly where it belongs.
+        merge_missing_subtitles(keep_path, target_path)
+        move_to_trash(target_path, settings)
+        db.ex("DELETE FROM files WHERE path=?", (target_path,))
+
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        relocate_subtitles(keep_path, target_path)
         shutil.move(keep_path, target_path)
         db.ex("UPDATE files SET path=? WHERE path=?", (target_path, keep_path))
+    for p in members:
+        if p in (keep_path, target_path):
+            continue
+        if os.path.exists(p):
+            merge_missing_subtitles(target_path, p)
+            relocate_subtitles(p, target_path)
+            move_to_trash(p, settings)
+        db.ex("DELETE FROM files WHERE path=?", (p,))
     db.ex("DELETE FROM dup_members WHERE group_id=?", (group_id,))
     db.ex("DELETE FROM dup_groups WHERE id=?", (group_id,))
 
