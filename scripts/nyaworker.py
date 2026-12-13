@@ -237,6 +237,13 @@ def run_job(api: Api, server: str, password: str, job: dict, encoder: str = "cpu
     with tempfile.TemporaryDirectory(prefix="nyaworker-") as tmp:
         src = os.path.join(tmp, "source" + os.path.splitext(job["source_rel"])[1])
         out = os.path.join(tmp, f"job{jid}.mkv")
+        # The downloaded source and the encoded output sit side by side in the same tmp dir at
+        # once - checked here, before touching the network, so a job that can't possibly fit
+        # fails instantly instead of burning a long download+encode only to fail at upload time.
+        # Nothing has been created yet at this point, so failing here deletes nothing.
+        size = job.get("source_size")
+        if size is not None and shutil.disk_usage(tmp).free < size * 2.2:
+            raise WorkerError(f"not enough free space here for this job ({size / 1e9:.1f} GB source)")
         print(f"[{jid}] downloading…")
         smb_get(server, password, job["source_rel"], src)
         api.heartbeat(jid, 0.0, None, None)  # renew the lease - the download alone can take a while

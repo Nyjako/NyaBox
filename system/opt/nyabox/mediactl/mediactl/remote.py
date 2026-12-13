@@ -86,6 +86,13 @@ def claim_next_job(worker_name: str) -> dict | None:
     scratch_rel = _share_relative(settings["scratch_dir"], shared)
     if source_rel is None or scratch_rel is None:
         return None
+    try:
+        # Lets the worker check it has room to even download the file before it starts - it has
+        # no other way to know this size (unlike the local worker, which just calls
+        # os.path.getsize on the file it's already sitting next to).
+        source_size = os.path.getsize(job["path"])
+    except OSError:
+        return None  # vanished since being queued - leave it for the local worker to skip cleanly
 
     lease = time.time() + LEASE_SECONDS
     db.ex("""UPDATE jobs SET status='running', worker=?, lease_expires=?, started=?, progress=0,
@@ -94,6 +101,7 @@ def claim_next_job(worker_name: str) -> dict | None:
         "job_id": job["id"],
         "source_rel": source_rel,
         "output_rel": f"{scratch_rel}/job{job['id']}.mkv",
+        "source_size": source_size,
         "quality": settings["quality"], "preset": settings["preset"], "ten_bit": settings["ten_bit"],
         "skip_codecs": settings["skip_codecs"], "lease_seconds": LEASE_SECONDS,
     }
