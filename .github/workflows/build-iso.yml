@@ -15,6 +15,12 @@ jobs:
       image: archlinux:latest
       options: --privileged
     steps:
+      # actions/checkout needs git on PATH to do a real clone; archlinux:latest doesn't ship with
+      # one, so without this it silently falls back to downloading a .git-less tarball over the
+      # REST API instead - which then breaks deploy.sh's `git -C .../src config core.fileMode
+      # false` below (no .git there to configure), failing the whole build in ~20s.
+      - name: Install git
+        run: pacman -Syu --noconfirm --needed git
       - uses: actions/checkout@v4
       - name: Build
         run: ./build.sh --inside
