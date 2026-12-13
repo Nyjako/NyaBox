@@ -58,8 +58,12 @@ find "$ROOT/opt/nyabox/mediactl" -name __pycache__ -prune -exec rm -rf {} +
 if [[ $WITH_SRC == 1 ]]; then
     rm -rf "$ROOT/opt/nyabox/src"
     install -d "$ROOT/opt/nyabox/src"
+    if [[ -n ${NYABOX_DEBUG_TRACE:-} ]]; then
+        echo "DEBUG: REPO=$REPO"; ls -la "$REPO" | head -20; ls -la "$REPO/.git" 2>&1 | head -5
+    fi
     tar -C "$REPO" --exclude=./out --exclude=./.vm --exclude=./site --exclude='__pycache__' \
         --exclude='.pytest_cache' -cf - . | tar -C "$ROOT/opt/nyabox/src" -xf -
+    [[ -n ${NYABOX_DEBUG_TRACE:-} ]] && { echo "DEBUG: after copy:"; ls -la "$ROOT/opt/nyabox/src" | head -20; }
     # mkarchiso resets the executable bit on every file not explicitly listed in build.sh's
     # file_permissions (which only covers the *deployed* copies, not this whole source tree) -
     # without this, `git pull`/self-update refuses to fast-forward past any commit that touches
