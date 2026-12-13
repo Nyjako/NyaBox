@@ -8,6 +8,7 @@
 #
 # Never touches your configuration (/etc/nyabox) or data (/srv).
 set -euo pipefail
+[[ -n ${NYABOX_DEBUG_TRACE:-} ]] && set -x
 REPO=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 ROOT=${1:?usage: deploy.sh ROOT [--with-src]}
 ROOT=${ROOT%/}

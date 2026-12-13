@@ -11,6 +11,7 @@
 # Optional ./site/ directory (git-ignored) is copied to /etc/nyabox on the ISO: put a
 # preconfigured nyabox.conf and storage/*.conf (+ .cred) there - see site.example/.
 set -euo pipefail
+[[ -n ${NYABOX_DEBUG_TRACE:-} ]] && set -x
 cd "$(dirname "$(readlink -f "$0")")"
 
 # shellcheck disable=SC2016  # $repo/$arch are pacman variables

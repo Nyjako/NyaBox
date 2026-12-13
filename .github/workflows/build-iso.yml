@@ -24,6 +24,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: ./build.sh --inside
+        env:
+          NYABOX_DEBUG_TRACE: "1"
       - uses: actions/upload-artifact@v4
         with:
           name: nyabox-iso
