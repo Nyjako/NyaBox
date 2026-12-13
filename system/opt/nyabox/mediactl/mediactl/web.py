@@ -278,6 +278,7 @@ def overview():
                   "up_rate": sum(t.get("upspeed", 0) for t in torrents)}
     except ServiceError:
         tstats = None
+    dup_groups = db.q1("SELECT COUNT(*) n FROM dup_groups")["n"]
     return {
         "system": snap, "services": services,
         "streams": jellyfin.sessions(s["jellyfin_api_key"]), "has_jellyfin_key": bool(s["jellyfin_api_key"]),
@@ -285,6 +286,8 @@ def overview():
         "scan": db.get_state("scan", {}), "last_scan": db.get_state("last_scan", 0),
         "encoding_paused": db.get_state("encoding_paused", False),
         "smart": db.get_state("smart", []),
+        "dedup": {"groups": dup_groups, "last_scan": db.get_state("last_dedup_scan", 0),
+                  "scan": db.get_state("dedup_scan", {})},
         "live": os.path.isdir("/run/archiso") or os.environ.get("LIVE") == "1",
         "ports": {"jellyfin": os.environ.get("JELLYFIN_PORT", "8096"),
                   "qbittorrent": os.environ.get("QBIT_WEBUI_PORT", "8080")},

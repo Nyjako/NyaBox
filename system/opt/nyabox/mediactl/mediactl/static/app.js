@@ -172,6 +172,15 @@ views.overview = () => every(3000, async () => {
           <div style="flex:1"><b>${esc(x.title)}</b><div class="muted small">${esc(x.user)} · ${esc(x.device || x.client)} · ${x.transcode ? "transcoding" + (x.hw ? " (" + esc(x.hw) + ")" : " (CPU!)") : "direct play"}</div></div></div>`).join("")
       : '<div class="muted">Nobody is watching.</div>'}
     </div>
+    <div class="card"><h3>Duplicates</h3>
+      ${d.dedup.scan.running
+        ? `<div class="row" style="margin:8px 0"><div style="flex:1">${pctBar(d.dedup.scan.total ? (d.dedup.scan.checked / d.dedup.scan.total) * 100 : 0, "ok")}</div></div>
+           <div class="muted small">scanning (${esc(d.dedup.scan.stage || "")}) · ${d.dedup.scan.checked ?? 0}/${d.dedup.scan.total || "?"}</div>`
+        : `<div class="row between"><span class="big">${d.dedup.groups}</span>
+             <span class="muted small">group${d.dedup.groups === 1 ? "" : "s"} waiting for review</span></div>
+           <div class="muted small" style="margin-top:8px">${d.dedup.last_scan ? "last checked " + ago(d.dedup.last_scan) : "not checked yet"}</div>`}
+      <div class="row" style="margin-top:12px"><a href="#duplicates">review ↗</a></div>
+    </div>
   </div>
   <div class="card"><h3>Storage</h3><div class="table-wrap"><table>
     <tr><th>Mount</th><th class="hide-sm">Device</th><th style="width:35%">Used</th><th class="num">Free</th><th class="num hide-sm">Size</th></tr>
@@ -544,23 +553,47 @@ function dupGroupHtml(g) {
   </div>`;
 }
 
-// Many groups sharing the exact same pair of parent folders is almost always one duplicated
+// Many groups whose files sit in the same couple of folders are almost always one duplicated
 // folder (a whole show backed up elsewhere) rather than N unrelated coincidences - collapse those
-// into one row instead of flooding the page with a card per file.
+// into one row instead of flooding the page with a card per file. Folders are clustered by which
+// *files* turned out to be duplicates of each other (union-find over each group's parent dirs),
+// not by comparing folder name strings - so a folder whose name is spelled slightly differently
+// (or a third copy that only matches some of the files) still joins the same cluster as long as at
+// least one of its files matched something already in it.
 function groupDuplicatesByFolder(groups) {
-  const byLoc = new Map();
-  const solo = [];
-  for (const g of groups) {
-    const dirs = [...new Set(g.files.map((f) => dirName(f.path)))].sort();
-    if (dirs.length !== 2) { solo.push(g); continue; }
+  const parent = new Map();
+  const find = (x) => {
+    if (!parent.has(x)) parent.set(x, x);
+    while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); }
+    return x;
+  };
+  const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb); };
+
+  const groupDirs = groups.map((g) => [...new Set(g.files.map((f) => dirName(f.path)))]);
+  groupDirs.forEach((dirs) => { for (let i = 1; i < dirs.length; i++) union(dirs[0], dirs[i]); });
+
+  const byRoot = new Map();
+  groups.forEach((g, i) => {
+    const dirs = groupDirs[i];
+    if (dirs.length < 2) return;
+    const root = find(dirs[0]);
+    if (!byRoot.has(root)) byRoot.set(root, { groups: [], dirs: new Set() });
+    const c = byRoot.get(root);
+    c.groups.push(g);
+    dirs.forEach((d) => c.dirs.add(d));
+  });
+
+  const clusters = [];
+  const clustered = new Set();
+  for (const c of byRoot.values()) {
+    if (c.groups.length < 2) continue;
+    const dirs = [...c.dirs].sort();
     // encodeURIComponent keeps this plain ASCII, so it survives the data-attribute round-trip
     // intact regardless of what characters the paths themselves contain.
-    const key = encodeURIComponent(dirs.join("|"));
-    if (!byLoc.has(key)) byLoc.set(key, { key, dirs, groups: [] });
-    byLoc.get(key).groups.push(g);
+    clusters.push({ key: encodeURIComponent(dirs.join("|")), dirs, groups: c.groups });
+    c.groups.forEach((g) => clustered.add(g.id));
   }
-  const clusters = [];
-  for (const c of byLoc.values()) { if (c.groups.length >= 2) clusters.push(c); else solo.push(...c.groups); }
+  const solo = groups.filter((g) => !clustered.has(g.id));
   return { clusters, solo };
 }
 
@@ -594,6 +627,15 @@ views.duplicates = async () => {
     $("#dupScanBtn") && ($("#dupScanBtn").onclick = () => {
       act(() => api("/api/duplicates/scan", { method: "POST" }), "Scan requested - runs in the background");
       pollScan();
+    });
+    // Picking a different "Keep" defaults "Use this path" to that same file (no move) - the common
+    // case by far - without stopping the user from then picking a different path by hand.
+    $$('input[type="radio"]').forEach((r) => {
+      if (!r.name.startsWith("keep-")) return;
+      r.onchange = () => {
+        const gid = r.name.slice(5);
+        $$(`input[name="path-${gid}"]`).forEach((p) => (p.checked = p.value === r.value));
+      };
     });
     $$("[data-dupfolder]").forEach((el) => (el.onclick = () => {
       if (dupFolderExpanded.has(el.dataset.dupfolder)) dupFolderExpanded.delete(el.dataset.dupfolder);

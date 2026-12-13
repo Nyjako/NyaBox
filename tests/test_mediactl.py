@@ -492,6 +492,18 @@ def test_overview_smart_defaults_to_empty(web_client):
     assert client.get("/api/overview").json()["smart"] == []
 
 
+def test_overview_includes_dedup_stats(web_client):
+    client, web, *_ = web_client
+    web.db.ex("INSERT INTO dup_groups(kind, confidence, created) VALUES('exact', NULL, 0)")
+    web.db.set_state("last_dedup_scan", 123.0)
+    web.db.set_state("dedup_scan", {"running": True, "stage": "visual", "checked": 3, "total": 10})
+    client.post("/api/login", json={"password": "changeme"})
+    dedup = client.get("/api/overview").json()["dedup"]
+    assert dedup["groups"] == 1
+    assert dedup["last_scan"] == 123.0
+    assert dedup["scan"] == {"running": True, "stage": "visual", "checked": 3, "total": 10}
+
+
 def test_storage_add_list_remove(web_client):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})
