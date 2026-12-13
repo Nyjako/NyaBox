@@ -1195,6 +1195,24 @@ def test_frame_similarity_low_for_different_content(tmp_path):
     assert score is not None and score < dedup.VISUAL_SIMILARITY_THRESHOLD
 
 
+def test_frame_similarity_skips_full_sample_when_quick_points_are_dissimilar(monkeypatch):
+    from mediactl import dedup
+    calls = []
+    monkeypatch.setattr(dedup, "_frame_ssim", lambda *a, **k: (calls.append(1), 0.1)[1])
+    score = dedup.frame_similarity("a", 2.0, "b", 2.0)
+    assert score == 10.0
+    assert len(calls) == len(dedup._QUICK_FRACTIONS)  # never bothered with the expensive extra points
+
+
+def test_frame_similarity_runs_full_sample_when_quick_points_look_promising(monkeypatch):
+    from mediactl import dedup
+    calls = []
+    monkeypatch.setattr(dedup, "_frame_ssim", lambda *a, **k: (calls.append(1), 0.95)[1])
+    score = dedup.frame_similarity("a", 2.0, "b", 2.0)
+    assert score == 95.0
+    assert len(calls) == len(dedup._QUICK_FRACTIONS) + len(dedup._EXTRA_FRACTIONS)
+
+
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
 def test_find_visual_duplicates_matches_unnamed_reencodes(env):
     from mediactl import db, dedup

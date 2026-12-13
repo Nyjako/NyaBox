@@ -198,8 +198,13 @@ def find_name_duplicates(progress: Callable[[int, int], None] | None = None) -> 
 
 
 VISUAL_SIMILARITY_THRESHOLD = 90.0  # average SSIM %, below which two files are treated as unrelated
-_SAMPLE_FRACTIONS = (0.15, 0.3, 0.5, 0.7, 0.85)  # proportional timestamps - works regardless of
-                                                  # the two files' durations/frame rates differing
+# Proportional timestamps - work regardless of the two files' durations/frame rates differing.
+# Split in two: a couple of cheap QUICK points are always sampled first, and the pricier EXTRA
+# points only get probed when those already look like a plausible match - most pairs in a library
+# are unrelated, so this turns what used to be 5 ffmpeg calls per pair into 2 for the common case.
+_QUICK_FRACTIONS = (0.3, 0.7)
+_EXTRA_FRACTIONS = (0.15, 0.5, 0.85)
+_QUICK_MARGIN = 10.0  # allowance below the real threshold before bothering with the full sample
 _SSIM_RE = re.compile(r"All:([\d.]+)")
 
 
@@ -221,11 +226,22 @@ def _frame_ssim(path_a: str, t_a: float, path_b: str, t_b: float, timeout: int =
     return float(m.group(1)) if m else None
 
 
-def frame_similarity(path_a: str, duration_a: float, path_b: str, duration_b: float) -> float | None:
+def frame_similarity(path_a: str, duration_a: float, path_b: str, duration_b: float,
+                      threshold: float = VISUAL_SIMILARITY_THRESHOLD) -> float | None:
     """Average SSIM across a handful of sample points, as a 0-100 percentage - or None if ffmpeg
-    couldn't produce a score at any sample point (unreadable file, timeout, ...)."""
+    couldn't produce a score at any sample point (unreadable file, timeout, ...).
+
+    Checks the cheap QUICK points first; only pays for the EXTRA ones when the quick points already
+    look close enough to `threshold` (minus a margin, so a pair that would end up matching isn't
+    rejected over one unlucky sample point) to be worth confirming with the full set."""
     scores = []
-    for frac in _SAMPLE_FRACTIONS:
+    for frac in _QUICK_FRACTIONS:
+        s = _frame_ssim(path_a, duration_a * frac, path_b, duration_b * frac)
+        if s is not None:
+            scores.append(s)
+    if not scores or sum(scores) / len(scores) * 100 < threshold - _QUICK_MARGIN:
+        return sum(scores) / len(scores) * 100 if scores else None
+    for frac in _EXTRA_FRACTIONS:
         s = _frame_ssim(path_a, duration_a * frac, path_b, duration_b * frac)
         if s is not None:
             scores.append(s)
@@ -251,7 +267,8 @@ def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMIL
     scores: dict[tuple[int, int], float] = {}
     for a in range(n):
         for b in range(a + 1, n):
-            s = frame_similarity(cluster[a]["path"], cluster[a]["duration"], cluster[b]["path"], cluster[b]["duration"])
+            s = frame_similarity(cluster[a]["path"], cluster[a]["duration"], cluster[b]["path"], cluster[b]["duration"],
+                                  threshold=threshold)
             if on_pair:
                 on_pair()
             if s is None:
