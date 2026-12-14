@@ -1283,6 +1283,39 @@ def test_find_folder_duplicates_ignores_unrelated_names(env):
     assert dedup.find_folder_duplicates() == 0  # same file count, but unrelated names
 
 
+def test_find_folder_duplicates_ignores_different_seasons_with_a_period_in_the_title(env):
+    from mediactl import db, dedup
+    # A title that itself contains a period (common in official Western release titles) followed
+    # by a season number - os.path.splitext would treat ". 2" as a bogus file extension and strip
+    # it, wrongly merging season 2 into season 1's key.
+    s1 = env / "Komi-san wa, Komyushou Desu"
+    s2 = env / "Komi-san wa, Komyushou Desu. 2"
+    s1.mkdir(); s2.mkdir()
+    for i in (1, 2):
+        a = s1 / f"ep{i:02d}.mkv"; a.write_bytes(b"a")
+        b = s2 / f"ep{i:02d}.mkv"; b.write_bytes(b"b")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(a), str(env)))
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(b), str(env)))
+
+    assert dedup.find_folder_duplicates() == 0  # same episode count, but different seasons
+
+
+def test_find_folder_duplicates_ignores_different_translator_variants(env):
+    from mediactl import db, dedup
+    # Same show, two different translation groups kept side by side on purpose - the bracketed
+    # suffix is a meaningful distinction here, not release-group noise to strip.
+    t1 = env / "Show - (Tlumacz 1)"
+    t2 = env / "Show - (Tlumacz 2)"
+    t1.mkdir(); t2.mkdir()
+    for i in (1, 2):
+        a = t1 / f"ep{i:02d}.mkv"; a.write_bytes(b"a")
+        b = t2 / f"ep{i:02d}.mkv"; b.write_bytes(b"b")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(a), str(env)))
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(b), str(env)))
+
+    assert dedup.find_folder_duplicates() == 0
+
+
 def test_find_folder_duplicates_ignores_ancestor_subfolder(env):
     from mediactl import db, dedup
     show = env / "Show A"

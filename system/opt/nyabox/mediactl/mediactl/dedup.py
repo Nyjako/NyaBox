@@ -125,15 +125,33 @@ def _is_ancestor_or_same(a: str, b: str) -> bool:
     return a == b or b.startswith(a + "/") or a.startswith(b + "/")
 
 
+def _normalize_folder_name(path: str) -> str:
+    """Folder-name key for find_folder_duplicates - deliberately lighter-touch than
+    normalize_name(): a folder stands for a whole show, so stripping bracketed suffixes or
+    quality/release noise words (fine for one episode's filename) risks erasing a distinction a
+    human gave it on purpose - a season number, a translator/release variant - rather than actual
+    noise. Only case and separator differences are treated as insignificant.
+
+    Also, unlike normalize_name(), this never runs os.path.splitext: a folder has no real
+    extension, but plenty of anime titles contain a literal period as part of the title itself
+    (e.g. "Komi-san wa, Komyushou Desu."), and splitext would treat whatever comes after that
+    period - including a trailing season number - as a bogus "extension" and silently drop it,
+    merging two different seasons' folders into the same key."""
+    stem = os.path.basename(path.rstrip("/"))
+    stem = re.sub(r"[._]+", " ", stem)
+    return re.sub(r"\s+", " ", stem).strip().lower()
+
+
 def find_folder_duplicates(progress: Callable[[int, int], None] | None = None) -> int:
     """Whole-folder duplicates: two folders anywhere in the library with the same normalized name
-    and exactly the same number of files are presumed to be the same show backed up in a second
-    (or third) place - cheaper and far more robust than per-episode name/duration/visual matching
-    for a library organized as one folder per show, and runs first so the slower per-file passes
-    can skip everything it already covers (see run_dedup_scan). Like every other pass here, this
-    only ever produces a suggestion a human reviews before anything is moved or deleted - a
-    same-named folder that happens to have the same episode count by coincidence just means one
-    unnecessary group to dismiss, never a wrong file silently acted on."""
+    (see _normalize_folder_name) and exactly the same number of files are presumed to be the same
+    show backed up in a second (or third) place - cheaper and far more robust than per-episode
+    name/duration/visual matching for a library organized as one folder per show, and runs first
+    so the slower per-file passes can skip everything it already covers (see run_dedup_scan).
+    Like every other pass here, this only ever produces a suggestion a human reviews before
+    anything is moved or deleted - a same-named folder that happens to have the same episode
+    count by coincidence just means one unnecessary group to dismiss, never a wrong file silently
+    acted on."""
     busy = _busy_paths()
     by_dir: dict[str, list[str]] = {}
     for r in db.q("SELECT path FROM files"):
@@ -143,7 +161,7 @@ def find_folder_duplicates(progress: Callable[[int, int], None] | None = None) -
 
     by_name: dict[str, list[str]] = {}
     for d in by_dir:
-        key = normalize_name(d)
+        key = _normalize_folder_name(d)
         if len(key) >= 3:
             by_name.setdefault(key, []).append(d)
 
