@@ -1,4 +1,5 @@
-"""Finds duplicate copies of the same video across all library folders.
+"""Finds duplicate copies of the same video across all library folders, and single misplaced files
+that don't belong to any duplicate at all (see find_stray_episodes).
 
 Four signals, cheapest first - each later one only looks at files the earlier ones didn't already
 cover (see run_dedup_scan):
@@ -204,6 +205,75 @@ def find_folder_duplicates(progress: Callable[[int, int], None] | None = None) -
                 found += 1
     if progress:
         progress(len(by_name), len(by_name))
+    return found
+
+
+def _title_prefix_match(file_key: str, folder_key: str) -> bool:
+    """True if `file_key` (a normalized file name) starts with `folder_key` (a normalized folder
+    name) at a word boundary - not just a character prefix, which would wrongly match e.g. a file
+    for "Yurucamp" against a folder named "Yuru" just because one string starts with the other."""
+    return file_key == folder_key or file_key.startswith(folder_key + " ")
+
+
+def find_stray_episodes(progress: Callable[[int, int], None] | None = None) -> int:
+    """A single loose file whose name matches a show that otherwise lives together in one other
+    folder - normally because it was downloaded straight into a staging/"to watch" folder (or
+    anywhere else) and never got filed away with the rest of its show. Judged purely by path and
+    file name, the same cheap signal as find_folder_duplicates, so this is one of the fast passes.
+    Unlike the dup_* tables, a stray isn't a duplicate of anything to pick between - it's presumed
+    simply misplaced, so it gets its own stray_files table and a plain "move it home" action (see
+    web.py) rather than the trash-the-rest semantics duplicate groups have."""
+    busy = _busy_paths()
+    by_dir: dict[str, list[str]] = {}
+    for r in db.q("SELECT path FROM files"):
+        if r["path"] in busy:
+            continue
+        by_dir.setdefault(os.path.dirname(r["path"]), []).append(r["path"])
+
+    # A folder only counts as a believable "home" for a show once it holds more than one of its
+    # episodes - a lone file's own folder is never itself a home (there's nothing there to compare
+    # it against), which conveniently also keeps a folder from ever nominating itself as the
+    # destination for its own lone file.
+    homes: dict[str, list[str]] = {}
+    for d, paths in by_dir.items():
+        if len(paths) < 2:
+            continue
+        key = _normalize_folder_name(d)
+        if len(key) >= 3:
+            homes.setdefault(key, []).append(d)
+
+    if progress:
+        progress(0, len(by_dir))
+    found = 0
+    for checked, (d, paths) in enumerate(by_dir.items(), 1):
+        if progress and checked % 5 == 0:
+            progress(checked, len(by_dir))
+        for p in paths:
+            if db.q1("SELECT 1 FROM stray_ignored WHERE key=?", (p,)):
+                continue
+            file_key = normalize_name(p)
+            if len(file_key) < 3:
+                continue
+            # The longest (most specific) matching home wins - a short, generic folder name could
+            # otherwise coincidentally prefix-match a file that has nothing to do with it.
+            matched_key = max((key for key in homes if _title_prefix_match(file_key, key)),
+                               key=len, default=None)
+            if matched_key is None:
+                continue
+            candidate_homes = [home for home in homes[matched_key]
+                                if home != d and not _is_ancestor_or_same(d, home)]
+            if not candidate_homes:
+                continue
+            # Another file in this SAME folder also matching this show means a second copy living
+            # here together, not a lone straggler - that's find_folder_duplicates' or find_name_
+            # duplicates' territory, not a simple "move it home".
+            if any(other != p and _title_prefix_match(normalize_name(other), matched_key) for other in paths):
+                continue
+            home_dir = max(candidate_homes, key=lambda h: len(by_dir[h]))  # the most established copy
+            db.ex("INSERT INTO stray_files(path, home_dir, created) VALUES(?,?,?)", (p, home_dir, time.time()))
+            found += 1
+    if progress:
+        progress(len(by_dir), len(by_dir))
     return found
 
 
@@ -654,6 +724,13 @@ def run_dedup_scan(settings: dict | None = None, force: bool = False,
         db.set_state("dedup_scan", {"running": True, "stage": "folder", "checked": 0, "total": 0})
         stats["folder"] = find_folder_duplicates(lambda c, t: report("folder", c, t))
         covered = {r["path"] for r in db.q("SELECT path FROM dup_members")}
+
+        # Cheap (no ffmpeg) like the folder pass, and unrelated to duplicate-matching, so it's
+        # always rebuilt fresh regardless of resuming - nothing here needs preserving across a
+        # yielded visual pass. Dismissals persist via stray_ignored, same idea as dup_ignored.
+        db.ex("DELETE FROM stray_files")
+        db.set_state("dedup_scan", {"running": True, "stage": "stray", "checked": 0, "total": 0})
+        stats["stray"] = find_stray_episodes(lambda c, t: report("stray", c, t))
 
         db.set_state("dedup_scan", {"running": True, "stage": "exact", "checked": 0, "total": 0})
         stats["exact"] = find_exact_duplicates(lambda c, t: report("exact", c, t), exclude=covered)

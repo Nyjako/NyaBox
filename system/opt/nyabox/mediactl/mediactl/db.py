@@ -82,6 +82,10 @@ CREATE TABLE IF NOT EXISTS resolve_jobs (
     message TEXT, created REAL, started REAL, finished REAL
 );
 CREATE INDEX IF NOT EXISTS resolve_jobs_status ON resolve_jobs(status);
+CREATE TABLE IF NOT EXISTS stray_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, home_dir TEXT NOT NULL, created REAL
+);
+CREATE TABLE IF NOT EXISTS stray_ignored (key TEXT PRIMARY KEY, created REAL);
 """
 
 _local = threading.local()

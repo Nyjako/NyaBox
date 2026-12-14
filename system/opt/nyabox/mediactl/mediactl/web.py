@@ -677,6 +677,26 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
     db.ex("DELETE FROM dup_groups WHERE id=?", (group_id,))
 
 
+def _move_stray(path: str, home_dir: str) -> None:
+    """Moves a single misplaced file into its established home folder. Simpler than
+    _resolve_group: there's nothing at the destination to compare quality against or merge
+    subtitles with, since a stray isn't a duplicate of anything - just its own sidecar subtitle
+    (if any) following it to the new folder."""
+    dest = os.path.join(home_dir, os.path.basename(path))
+    if os.path.exists(path):
+        if os.path.exists(dest):
+            raise ValueError(f"{os.path.basename(path)} already exists at the destination")
+        os.makedirs(home_dir, exist_ok=True)
+        relocate_subtitles(path, dest)
+        shutil.move(path, dest)
+    elif not os.path.exists(dest):
+        raise ValueError(f"{path} no longer exists")
+    # else: already moved by a previous, interrupted attempt at this same job - just finish the
+    # bookkeeping below rather than trying to re-move a file that isn't there anymore.
+    db.ex("UPDATE files SET path=? WHERE path=?", (dest, path))
+    db.ex("DELETE FROM stray_files WHERE path=?", (path,))
+
+
 def _enqueue_resolve(kind: str, payload: dict) -> int:
     return db.ex("INSERT INTO resolve_jobs(kind, payload, status, created) VALUES(?,?,'queued',?)",
                  (kind, json.dumps(payload), time.time()))
@@ -686,6 +706,8 @@ def _run_resolve_job(job: dict) -> None:
     payload = json.loads(job["payload"])
     if job["kind"] == "group":
         _resolve_group(payload["group_id"], payload["keep_path"], payload["target_path"])
+    elif job["kind"] == "stray":
+        _move_stray(payload["path"], payload["home_dir"])
     else:
         raise ValueError(f"unknown resolve job kind {job['kind']!r}")
 
@@ -732,6 +754,37 @@ def resolve_job_detail(job_id: int):
     if not job:
         raise HTTPException(404)
     return job
+
+
+# ------------------------------------------------------------------ stray (misplaced) episodes
+@app.get("/api/strays", dependencies=[Depends(auth)])
+def strays():
+    out = []
+    for r in db.q("SELECT * FROM stray_files ORDER BY id"):
+        f = db.q1("SELECT * FROM files WHERE path=?", (r["path"],))
+        if not f:
+            continue  # vanished since the scan (moved/deleted outside the dashboard)
+        out.append({"id": r["id"], "file": f, "home_dir": r["home_dir"]})
+    return {"strays": out}
+
+
+@app.post("/api/strays/{stray_id}/move", dependencies=[Depends(auth)])
+def move_stray(stray_id: int):
+    row = db.q1("SELECT * FROM stray_files WHERE id=?", (stray_id,))
+    if not row:
+        raise HTTPException(404)
+    job_id = _enqueue_resolve("stray", {"path": row["path"], "home_dir": row["home_dir"]})
+    return {"job_id": job_id}
+
+
+@app.delete("/api/strays/{stray_id}", dependencies=[Depends(auth)])
+def dismiss_stray(stray_id: int):
+    row = db.q1("SELECT * FROM stray_files WHERE id=?", (stray_id,))
+    if not row:
+        raise HTTPException(404)
+    db.ex("INSERT OR IGNORE INTO stray_ignored(key, created) VALUES(?,?)", (row["path"], time.time()))
+    db.ex("DELETE FROM stray_files WHERE id=?", (stray_id,))
+    return {"ok": True}
 
 
 class ResolveFolderGroupReq(BaseModel):

@@ -558,6 +558,17 @@ function dupGroupHtml(g) {
   </div>`;
 }
 
+function strayRowHtml(s) {
+  return `<div class="row" style="margin-top:10px">
+    <div style="flex:1">
+      <div>${esc(fileName(s.file.path))}</div>
+      <div class="muted small">${esc(dirName(s.file.path))} → ${esc(s.home_dir)}</div>
+    </div>
+    <button class="link" data-straydismiss="${s.id}">not misplaced</button>
+    <button class="primary" data-straymove="${s.id}">Move</button>
+  </div>`;
+}
+
 // Many groups whose files sit in the same couple of folders are almost always one duplicated
 // folder (a whole show backed up elsewhere) rather than N unrelated coincidences - collapse those
 // into one row instead of flooding the page with a card per file. Folders are clustered by which
@@ -747,19 +758,30 @@ views.duplicates = async () => {
       if (!confirm("Mark this as not a duplicate? It won't be flagged again.")) return;
       if (await act(() => api(`/api/duplicates/${b.dataset.dismiss}`, { method: "DELETE" }), "Dismissed")) loadDuplicates();
     }));
+    $$("[data-straymove]").forEach((b) => (b.onclick = async () => {
+      if (!confirm("Move this file into the folder the rest of its show lives in?")) return;
+      // Queued, not moved yet - the same background queue duplicate-resolve jobs use (see
+      // pollResolveJobs), so this returns right away either way.
+      await act(() => api(`/api/strays/${b.dataset.straymove}/move`, { method: "POST" }), "Queued");
+    }));
+    $$("[data-straydismiss]").forEach((b) => (b.onclick = async () => {
+      if (!confirm("Mark this as not misplaced? It won't be flagged again.")) return;
+      if (await act(() => api(`/api/strays/${b.dataset.straydismiss}`, { method: "DELETE" }), "Dismissed")) loadDuplicates();
+    }));
   }
 
   async function loadDuplicates() {
-    const d = await api("/api/duplicates");
+    const [d, strayBody] = await Promise.all([api("/api/duplicates"), api("/api/strays")]);
     if (view !== "duplicates") return;
     const { clusters, solo } = groupDuplicatesByFolder(d.groups);
+    const strays = strayBody.strays;
     main.innerHTML = `
     <div class="card"><div class="row">
       <h2 style="margin:0">Duplicates</h2><span class="spacer"></span>
       <span class="muted small">${d.last_scan ? "last checked " + ago(d.last_scan) : "not checked yet"}</span>
       <button id="dupScanBtn">Scan now</button>
     </div>
-    <div class="help" style="margin-top:8px">Checks the files the library scan already found - no re-scanning of its own - for whole folders with the same name and file count, byte-identical copies, same-name/duration matches across folders, and (for anything left with no name in common) a handful of sampled frames compared directly. Also runs automatically on its own schedule (Settings → Library). Nothing here is ever deleted without you picking which copy to keep.</div>
+    <div class="help" style="margin-top:8px">Checks the files the library scan already found - no re-scanning of its own - for whole folders with the same name and file count, byte-identical copies, same-name/duration matches across folders, (for anything left with no name in common) a handful of sampled frames compared directly, and single files that look misplaced (a name matching a show that otherwise lives together elsewhere). Also runs automatically on its own schedule (Settings → Library). Nothing here is ever deleted or moved without you asking for it.</div>
     <div id="dupScanStatus"></div>
     <div id="dupResolveStatus"></div>
     </div>
@@ -774,7 +796,12 @@ views.duplicates = async () => {
       <div class="row" style="margin:0 0 4px 28px"><button class="primary" data-dupresolveall="${esc(c.key)}">Resolve all ${c.groups.length} as a group</button></div>
       ${dupFolderExpanded.has(c.key) ? `<div style="margin-top:12px;display:grid;gap:14px">${c.groups.map(dupGroupHtml).join("")}</div>` : ""}
     </div>`).join("")}
-    ${solo.map(dupGroupHtml).join("")}`;
+    ${solo.map(dupGroupHtml).join("")}
+    <div class="card">
+      <h2 style="margin:0 0 8px">Misplaced episodes</h2>
+      <div class="muted small">A file whose name matches a show that otherwise lives together in one folder - probably downloaded loose and never filed away. Not a duplicate: moving one just relocates it, nothing gets trashed.</div>
+      ${!strays.length ? '<div class="empty" style="margin-top:8px">None found.</div>' : strays.map(strayRowHtml).join("")}
+    </div>`;
     wireHandlers(clusters);
     const st = await api("/api/duplicates/scan-status").catch(() => ({}));
     renderScanStatus(st);

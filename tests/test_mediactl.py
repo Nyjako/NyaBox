@@ -1378,6 +1378,99 @@ def test_find_folder_duplicates_merges_three_matching_folders(env):
     assert members == {str(p) for d in dirs for p in d.iterdir()}
 
 
+def test_find_stray_episodes_detects_a_loose_file_matching_a_home_folder(env):
+    from mediactl import db, dedup
+    home = env / "Show A"; home.mkdir()
+    staging = env / "To Watch"; staging.mkdir()
+    for ep in (1, 2, 3):
+        p = home / f"Show A - {ep:02d}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
+    stray = staging / "Show A - 04.mkv"; stray.write_bytes(b"x")
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(stray), str(env)))
+
+    assert dedup.find_stray_episodes() == 1
+    row = db.q1("SELECT * FROM stray_files")
+    assert row["path"] == str(stray) and row["home_dir"] == str(home)
+
+
+def test_find_stray_episodes_requires_a_word_boundary_match(env):
+    from mediactl import db, dedup
+    home = env / "Yuru"; home.mkdir()
+    for ep in (1, 2):
+        p = home / f"Yuru - {ep:02d}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
+    other = env / "staging" / "Yurucamp - 01.mkv"
+    other.parent.mkdir()
+    other.write_bytes(b"x")
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(other), str(env)))
+
+    assert dedup.find_stray_episodes() == 0  # "Yurucamp" is not "Yuru" + a word boundary
+
+
+def test_find_stray_episodes_ignores_a_second_copy_sitting_together(env):
+    from mediactl import db, dedup
+    home = env / "Show A"; home.mkdir()
+    for ep in (1, 2):
+        p = home / f"Show A - {ep:02d}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
+    other_copy = env / "backup"; other_copy.mkdir()
+    for ep in (1, 2):
+        p = other_copy / f"Show A - {ep:02d}.mkv"; p.write_bytes(b"y")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
+
+    # two files of the same show sitting together in "backup" - a second copy, not a straggler
+    assert dedup.find_stray_episodes() == 0
+
+
+def test_find_stray_episodes_respects_dismissal(env):
+    from mediactl import db, dedup
+    home = env / "Show A"; home.mkdir()
+    for ep in (1, 2):
+        p = home / f"Show A - {ep:02d}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
+    stray = env / "staging" / "Show A - 03.mkv"
+    stray.parent.mkdir()
+    stray.write_bytes(b"x")
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(stray), str(env)))
+    db.ex("INSERT INTO stray_ignored(key, created) VALUES(?, 0)", (str(stray),))
+
+    assert dedup.find_stray_episodes() == 0
+
+
+def test_find_stray_episodes_prefers_the_more_established_home(env):
+    from mediactl import db, dedup
+    # Two folders sharing the show's name (the signal homes are keyed on - see
+    # _normalize_folder_name) under different parents, same as a genuine folder-duplicate pair.
+    small = env / "copy1" / "Show A"; small.mkdir(parents=True)
+    big = env / "copy2" / "Show A"; big.mkdir(parents=True)
+    for ep in (1, 2):
+        p = small / f"Show A - {ep:02d}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
+    for ep in (1, 2, 3, 4):
+        p = big / f"Show A - {ep:02d}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
+    stray = env / "staging" / "Show A - 05.mkv"
+    stray.parent.mkdir()
+    stray.write_bytes(b"x")
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(stray), str(env)))
+
+    assert dedup.find_stray_episodes() == 1
+    assert db.q1("SELECT home_dir FROM stray_files")["home_dir"] == str(big)
+
+
+def test_find_stray_episodes_ignores_ancestor_subfolder(env):
+    from mediactl import db, dedup
+    home = env / "Show A"; home.mkdir()
+    extras = home / "Extras"; extras.mkdir()
+    for ep in (1, 2):
+        p = home / f"Show A - {ep:02d}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
+    bonus = extras / "Show A - OVA.mkv"; bonus.write_bytes(b"x")
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(bonus), str(env)))
+
+    assert dedup.find_stray_episodes() == 0  # Extras is a subfolder of its own show, not misplaced
+
+
 def test_run_dedup_scan_excludes_folder_matches_from_later_passes(env, monkeypatch):
     from mediactl import db, dedup
     calls = []
@@ -1419,7 +1512,7 @@ def test_run_dedup_scan_disabled_at_zero_interval(env):
     assert db.get_state("last_dedup_scan") == stats["finished"]
 
 
-def test_run_dedup_scan_runs_all_four_passes_when_enabled(env):
+def test_run_dedup_scan_runs_all_five_passes_when_enabled(env):
     from mediactl import db, dedup
     a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
     b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
@@ -1428,6 +1521,7 @@ def test_run_dedup_scan_runs_all_four_passes_when_enabled(env):
 
     stats = dedup.run_dedup_scan(db.get_settings())
     assert stats["folder"] == 0  # both files are in the same directory - nothing for it to compare
+    assert stats["stray"] == 0  # no other folder for either of these to be misplaced relative to
     assert stats["exact"] == 1 and stats["name"] == 0  # byte-identical already covers this pair
     assert stats["visual"] == 0  # no duration on these rows, so nothing for it to even cluster
 
@@ -2294,6 +2388,59 @@ def test_duplicates_dismiss(web_client, tmp_path):
     assert web.db.q("SELECT * FROM dup_groups") == []
     assert web.db.q1("SELECT * FROM dup_ignored") is not None
     assert a.exists() and b.exists()  # dismissing never touches the files themselves
+
+
+def test_strays_list_and_move(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    home = tmp_path / "Show A"; home.mkdir()
+    stray_path = tmp_path / "staging" / "Show A - 05.mkv"
+    stray_path.parent.mkdir(); stray_path.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(stray_path), str(tmp_path), 1))
+    sid = web.db.ex("INSERT INTO stray_files(path, home_dir, created) VALUES(?,?,0)",
+                     (str(stray_path), str(home)))
+
+    body = client.get("/api/strays").json()
+    assert len(body["strays"]) == 1
+    assert body["strays"][0]["id"] == sid and body["strays"][0]["home_dir"] == str(home)
+
+    r = client.post(f"/api/strays/{sid}/move")
+    assert r.status_code == 200
+    job = _wait_for_resolve_jobs(client, [r.json()["job_id"]])[0]
+    assert job["status"] == "done"
+    moved = home / "Show A - 05.mkv"
+    assert moved.exists() and not stray_path.exists()
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(moved),)) is not None
+    assert web.db.q("SELECT * FROM stray_files") == []
+
+
+def test_strays_dismiss_is_not_resurfaced(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    home = tmp_path / "Show A"; home.mkdir()
+    for ep in (1, 2):
+        p = home / f"Show A - {ep:02d}.mkv"; p.write_bytes(b"x")
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(tmp_path)))
+    stray_path = tmp_path / "staging" / "Show A - 05.mkv"
+    stray_path.parent.mkdir(); stray_path.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(stray_path), str(tmp_path), 1))
+    sid = web.db.ex("INSERT INTO stray_files(path, home_dir, created) VALUES(?,?,0)",
+                     (str(stray_path), str(home)))
+
+    r = client.delete(f"/api/strays/{sid}")
+    assert r.status_code == 200
+    assert web.db.q("SELECT * FROM stray_files") == []
+    assert stray_path.exists()  # dismissing never touches the file itself
+
+    from mediactl import dedup
+    assert dedup.find_stray_episodes() == 0  # dismissal persists across a rescan
+
+
+def test_strays_move_404_for_unknown_id(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.post("/api/strays/9999/move").status_code == 404
+    assert client.delete("/api/strays/9999").status_code == 404
 
 
 def test_duplicates_scan_request_sets_state_flag(web_client):
