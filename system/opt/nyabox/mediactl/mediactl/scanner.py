@@ -88,7 +88,7 @@ def upsert_file(path: str, root: str, st: os.stat_result) -> dict:
                codec=excluded.codec,pix_fmt=excluded.pix_fmt,bit_depth=excluded.bit_depth,width=excluded.width,
                height=excluded.height,duration=excluded.duration,bitrate=excluded.bitrate,fps=excluded.fps,
                audio=excluded.audio,subs=excluded.subs,probed_at=excluded.probed_at,error=excluded.error,
-               content_hash=NULL""", row)  # only reached when size/mtime actually changed - old hash no longer valid
+               content_hash=NULL,phash=NULL""", row)  # only reached when size/mtime actually changed - old hashes no longer valid
     return row
 
 

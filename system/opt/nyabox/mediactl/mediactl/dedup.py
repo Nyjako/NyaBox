@@ -11,8 +11,11 @@ cover (see run_dedup_scan):
     byte-identical
   * visual: files with no usable name match but a close enough duration get a handful of sampled
     frames compared with ffmpeg's own SSIM filter - the slowest, most expensive check, so it only
-    runs on whatever's left after the cheaper three have already claimed their matches, and skips
-    any duration cluster too large to be worth comparing pairwise (see _MAX_VISUAL_CLUSTER)
+    runs on whatever's left after the cheaper three have already claimed their matches. A duration
+    cluster small enough gets every pair compared directly; a cluster too large for that (see
+    _MAX_VISUAL_CLUSTER - a single very common episode length can mean thousands of otherwise
+    unrelated files) is instead fingerprinted per file and only the resulting candidate pairs are
+    compared - see _fingerprint_candidates
 
 Runs on its own schedule (dedup_scan_interval_hours), separate from the regular library scan:
 hashing/comparing a whole NAS library is much heavier than probing codec/bitrate, so it needs a
@@ -298,10 +301,11 @@ def find_name_duplicates(progress: Callable[[int, int], None] | None = None,
 
 
 VISUAL_SIMILARITY_THRESHOLD = 90.0  # average SSIM %, below which two files are treated as unrelated
-# A same-duration cluster this big is almost certainly a generic episode-length coincidence (lots
-# of unrelated ~24-minute anime episodes land within a few seconds of each other) rather than real
-# duplicates - comparing every pair would be a few hundred ffmpeg calls at best, tens of millions at
-# worst, for a group that was never going to turn out to be duplicates anyway.
+# Above this size, a duration cluster switches from comparing every pair directly to fingerprinting
+# instead (see _match_cluster_visually_large) - comparing every pair would be a few hundred ffmpeg
+# calls at best, tens of millions at worst, for a cluster this big (often just a generic episode-
+# length coincidence: lots of unrelated ~24-minute anime episodes land within a few seconds of each
+# other).
 _MAX_VISUAL_CLUSTER = 60
 # Proportional timestamps - work regardless of the two files' durations/frame rates differing.
 # Split in two: a couple of cheap QUICK points are always sampled first, and the pricier EXTRA
@@ -353,13 +357,93 @@ def frame_similarity(path_a: str, duration_a: float, path_b: str, duration_b: fl
     return sum(scores) / len(scores) * 100 if scores else None
 
 
+_HASH_SIZE = 8  # an 8x8 grayscale downsample -> a 64-bit average hash per sample frame
+# The combined per-file fingerprint (one _HASH_SIZE**2-bit hash per _QUICK_FRACTIONS point) split
+# into this many equal bit-slices for _fingerprint_candidates - see there for why.
+_HASH_BANDS = 8
+
+
+def _frame_ahash(path: str, t: float, timeout: int = 30) -> int | None:
+    """64-bit "average hash" of one frame at `t`: downsample to an 8x8 grayscale image and set each
+    bit to whether that pixel is brighter than the image's own mean. A classic, simple perceptual
+    hash - two frames of visually similar content (the same scene re-encoded at a different
+    resolution/quality) end up with hashes close in Hamming distance, even though the frames are
+    never byte-identical."""
+    cmd = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-ss", f"{t:.2f}", "-i", path,
+           "-vf", f"scale={_HASH_SIZE}:{_HASH_SIZE}:flags=area,format=gray", "-vframes", "1",
+           "-f", "rawvideo", "-"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        log.warning("frame hash of %s failed: %s", path, e)
+        return None
+    pixels = out.stdout
+    if out.returncode != 0 or len(pixels) != _HASH_SIZE * _HASH_SIZE:
+        return None
+    if max(pixels) - min(pixels) < 4:
+        # A flat/solid frame (a black title card, a letterboxed bar, a loading screen) has no
+        # texture to hash meaningfully - every pixel ties against the mean, so it would otherwise
+        # always collapse to the same degenerate all-1s pattern regardless of the frame's actual
+        # color, falsely "matching" any other flat frame in a completely unrelated file.
+        return None
+    avg = sum(pixels) / len(pixels)
+    bits = 0
+    for p in pixels:
+        bits = (bits << 1) | (1 if p >= avg else 0)
+    return bits
+
+
+_FINGERPRINT_BITS = len(_QUICK_FRACTIONS) * _HASH_SIZE * _HASH_SIZE
+
+
+def file_fingerprint(path: str, duration: float, timeout: int = 30) -> int | None:
+    """Combined perceptual-hash fingerprint for a whole file: one _frame_ahash per
+    _QUICK_FRACTIONS sample point (the same points frame_similarity checks first), concatenated
+    into a single _FINGERPRINT_BITS-bit integer. None if any sample point couldn't be read."""
+    bits = 0
+    for frac in _QUICK_FRACTIONS:
+        h = _frame_ahash(path, duration * frac, timeout)
+        if h is None:
+            return None
+        bits = (bits << (_HASH_SIZE * _HASH_SIZE)) | h
+    return bits
+
+
+def _fingerprint_candidates(fingerprints: dict[int, int]) -> list[tuple[int, int]]:
+    """Locality-sensitive-hashing-style candidate generation: splits each fingerprint into
+    _HASH_BANDS equal bit-slices and pairs up any two files that share an EXACT band value in at
+    least one slice. A real near-duplicate pair (a handful of bits differing anywhere across the
+    whole fingerprint, from re-encoding noise) is overwhelmingly likely to still match exactly in
+    at least one of the OTHER, unaffected slices - narrow enough bands make an accidental collision
+    between two unrelated files rare, and the real SSIM check right after this filters out any that
+    slip through anyway, same as it always has. This is what turns a duration cluster of thousands
+    of files from an all-pairs O(n^2) comparison into one that's roughly linear in file count."""
+    band_width = _FINGERPRINT_BITS // _HASH_BANDS
+    band_mask = (1 << band_width) - 1
+    buckets: dict[tuple[int, int], list[int]] = {}
+    for idx, fp in fingerprints.items():
+        for band in range(_HASH_BANDS):
+            key = (band, (fp >> (band * band_width)) & band_mask)
+            buckets.setdefault(key, []).append(idx)
+    candidates: set[tuple[int, int]] = set()
+    for members in buckets.values():
+        for i in range(len(members)):
+            for j in range(i + 1, len(members)):
+                candidates.add((members[i], members[j]) if members[i] < members[j] else (members[j], members[i]))
+    return sorted(candidates)
+
+
 def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMILARITY_THRESHOLD,
-                             on_pair: Callable[[], None] | None = None) -> int:
-    """Pairwise-compares every file in a duration cluster, unions pairs over the similarity
-    threshold into connected components (a transitive match: A~B and B~C groups all three even if
-    A and C weren't compared directly... they will have been, since every pair in a cluster is
-    compared, but this also tolerates one borderline pair that individually just missed), and
-    records each resulting component of 2+ files as one group."""
+                             on_pair: Callable[[], None] | None = None,
+                             pairs: list[tuple[int, int]] | None = None) -> int:
+    """Compares pairs of files in a duration cluster, unions pairs over the similarity threshold
+    into connected components (a transitive match: A~B and B~C groups all three even if A and C
+    weren't compared directly), and records each resulting component of 2+ files as one group.
+
+    `pairs` restricts which indices actually get compared: every pair in the cluster by default,
+    or just the fingerprint-matched candidates for a cluster too large to compare exhaustively (see
+    find_visual_duplicates) - comparing fewer pairs just means a transitive match has fewer paths
+    to be found through, never a wrong one recorded."""
     n = len(cluster)
     parent = list(range(n))
 
@@ -369,20 +453,22 @@ def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMIL
             x = parent[x]
         return x
 
+    if pairs is None:
+        pairs = [(a, b) for a in range(n) for b in range(a + 1, n)]
+
     scores: dict[tuple[int, int], float] = {}
-    for a in range(n):
-        for b in range(a + 1, n):
-            s = frame_similarity(cluster[a]["path"], cluster[a]["duration"], cluster[b]["path"], cluster[b]["duration"],
-                                  threshold=threshold)
-            if on_pair:
-                on_pair()
-            if s is None:
-                continue
-            scores[(a, b)] = s
-            if s >= threshold:
-                ra, rb = find(a), find(b)
-                if ra != rb:
-                    parent[ra] = rb
+    for a, b in pairs:
+        s = frame_similarity(cluster[a]["path"], cluster[a]["duration"], cluster[b]["path"], cluster[b]["duration"],
+                              threshold=threshold)
+        if on_pair:
+            on_pair()
+        if s is None:
+            continue
+        scores[(a, b)] = s
+        if s >= threshold:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[ra] = rb
 
     components: dict[int, list[int]] = {}
     for idx in range(n):
@@ -399,6 +485,31 @@ def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMIL
     return found
 
 
+def _match_cluster_visually_large(cluster: list[dict], threshold: float,
+                                   on_pair: Callable[[], None], bump_total: Callable[[int], None]) -> int:
+    """A duration cluster too large for _match_cluster_visually's default all-pairs comparison (see
+    _MAX_VISUAL_CLUSTER): computes one fingerprint per file instead (cached in files.phash, same
+    idea as files.content_hash for the exact pass - re-hashing is only needed if the file itself
+    changes), narrows the field down to candidate pairs via _fingerprint_candidates, and runs the
+    exact same SSIM confirmation as any other cluster on just those. `on_pair` is called once per
+    fingerprint computed and again once per candidate confirmed, so progress keeps moving
+    throughout; `bump_total` grows the running total once this cluster's real candidate count is
+    known (it can't be known upfront, unlike a plain pairwise count)."""
+    fingerprints: dict[int, int] = {}
+    for i, f in enumerate(cluster):
+        fp = int(f["phash"], 16) if f.get("phash") else None
+        if fp is None:
+            fp = file_fingerprint(f["path"], f["duration"])
+            if fp is not None:
+                db.ex("UPDATE files SET phash=? WHERE path=?", (f"{fp:0{_FINGERPRINT_BITS // 4}x}", f["path"]))
+        if fp is not None:
+            fingerprints[i] = fp
+        on_pair()
+    candidates = _fingerprint_candidates(fingerprints)
+    bump_total(len(candidates))
+    return _match_cluster_visually(cluster, threshold=threshold, on_pair=on_pair, pairs=candidates)
+
+
 def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = VISUAL_SIMILARITY_THRESHOLD,
                             progress: Callable[[int, int], None] | None = None) -> int:
     """Frame-similarity comparison for files with no usable name match. `exclude` is normally
@@ -407,7 +518,7 @@ def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = V
     `threshold` are simply never grouped - never shown, never acted on."""
     busy = _busy_paths()
     exclude = exclude or set()
-    rows = [r for r in db.q("SELECT path, duration FROM files")
+    rows = [r for r in db.q("SELECT path, duration, phash FROM files")
             if r["path"] not in busy and r["path"] not in exclude and r["duration"]]
     rows.sort(key=lambda r: r["duration"])
 
@@ -427,13 +538,16 @@ def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = V
     if len(cluster) > 1:
         clusters.append(cluster)
 
-    for c in clusters:
-        if len(c) > _MAX_VISUAL_CLUSTER:
-            log.warning("dedup: skipping a duration cluster of %d files around %.0fs - too generic to "
-                        "visually compare pairwise", len(c), c[0]["duration"])
-    clusters = [c for c in clusters if len(c) <= _MAX_VISUAL_CLUSTER]
+    small_clusters = [c for c in clusters if len(c) <= _MAX_VISUAL_CLUSTER]
+    large_clusters = [c for c in clusters if len(c) > _MAX_VISUAL_CLUSTER]
+    for c in large_clusters:
+        log.info("dedup: duration cluster of %d files around %.0fs - fingerprinting instead of "
+                 "comparing every pair", len(c), c[0]["duration"])
 
-    total_pairs = sum(len(c) * (len(c) - 1) // 2 for c in clusters)
+    # A large cluster's real candidate-pair count can't be known until its files are fingerprinted,
+    # so its contribution starts as one unit per file (the fingerprinting itself) and bump_total
+    # grows the estimate once that cluster's actual candidates are known.
+    total_pairs = sum(len(c) * (len(c) - 1) // 2 for c in small_clusters) + sum(len(c) for c in large_clusters)
     done = 0
 
     def on_pair() -> None:
@@ -442,11 +556,17 @@ def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = V
         if progress:
             progress(done, total_pairs)
 
+    def bump_total(n: int) -> None:
+        nonlocal total_pairs
+        total_pairs += n
+
     if progress:
         progress(0, total_pairs)
     found = 0
-    for c in clusters:
+    for c in small_clusters:
         found += _match_cluster_visually(c, threshold=threshold, on_pair=on_pair)
+    for c in large_clusters:
+        found += _match_cluster_visually_large(c, threshold=threshold, on_pair=on_pair, bump_total=bump_total)
     return found
 
 

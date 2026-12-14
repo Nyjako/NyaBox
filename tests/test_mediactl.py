@@ -1554,6 +1554,52 @@ def test_frame_similarity_low_for_different_content(tmp_path):
     assert score is not None and score < dedup.VISUAL_SIMILARITY_THRESHOLD
 
 
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_frame_ahash_is_deterministic(tmp_path):
+    from mediactl import dedup
+    a = tmp_path / "a.mkv"
+    _make(a, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
+
+    assert dedup._frame_ahash(str(a), 1.0) == dedup._frame_ahash(str(a), 1.0)
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_frame_ahash_rejects_flat_frames_instead_of_a_degenerate_constant(tmp_path):
+    from mediactl import dedup
+    # Two different solid colors - every pixel ties its own mean, so without the flatness check
+    # both would hash to the exact same degenerate all-1s pattern and falsely "match" each other.
+    red = tmp_path / "red.mkv"
+    _make(red, ["-f", "lavfi", "-i", "color=c=red:s=64x64:r=24", "-t", "1", "-c:v", "libx264"])
+    blue = tmp_path / "blue.mkv"
+    _make(blue, ["-f", "lavfi", "-i", "color=c=blue:s=64x64:r=24", "-t", "1", "-c:v", "libx264"])
+
+    assert dedup._frame_ahash(str(red), 0.3) is None
+    assert dedup._frame_ahash(str(blue), 0.3) is None
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_file_fingerprint_is_close_for_a_reencode_and_far_for_different_content(tmp_path):
+    from mediactl import dedup
+
+    def hamming(a: int, b: int) -> int:
+        return bin(a ^ b).count("1")
+
+    src = tmp_path / "src.mkv"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    reencode = tmp_path / "reencode.mkv"
+    _make(reencode, ["-i", str(src), "-vf", "scale=640:480", "-r", "30", "-c:v", "libx264", "-crf", "30"])
+    other = tmp_path / "other.mkv"
+    _make(other, ["-f", "lavfi", "-i", "smptebars=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
+
+    fp_src = dedup.file_fingerprint(str(src), 2.0)
+    fp_reencode = dedup.file_fingerprint(str(reencode), 2.0)
+    fp_other = dedup.file_fingerprint(str(other), 2.0)
+    assert fp_src is not None and fp_reencode is not None and fp_other is not None
+    # a genuine re-encode of the same source should be close in Hamming distance, and a visually
+    # unrelated file should be far - this is what makes the banding in _fingerprint_candidates work
+    assert hamming(fp_src, fp_reencode) < hamming(fp_src, fp_other)
+
+
 def test_frame_similarity_skips_full_sample_when_quick_points_are_dissimilar(monkeypatch):
     from mediactl import dedup
     calls = []
@@ -1616,19 +1662,113 @@ def test_find_visual_duplicates_duration_window_does_not_drift(env, monkeypatch)
     assert len(calls) == 3
 
 
-def test_find_visual_duplicates_skips_oversized_duration_cluster(env, monkeypatch):
+def test_find_visual_duplicates_fingerprints_instead_of_skipping_oversized_cluster(env, monkeypatch):
     from mediactl import db, dedup
-    calls = []
-    monkeypatch.setattr(dedup, "frame_similarity", lambda *a, **k: (calls.append(1), 0.0)[1])
+    sim_calls = []
+    fp_calls = []
+    monkeypatch.setattr(dedup, "frame_similarity", lambda *a, **k: (sim_calls.append(1), 0.0)[1])
+    monkeypatch.setattr(dedup, "file_fingerprint", lambda path, duration: (fp_calls.append(path), None)[1])
     monkeypatch.setattr(dedup, "_MAX_VISUAL_CLUSTER", 5)
     # Ten unrelated files that all happen to share the same duration (a common episode length
-    # coincidence) - above the cap, so skipped entirely rather than pairwise-compared.
+    # coincidence) - above the cap, so fingerprinted (one call per file) rather than compared
+    # pairwise. None of them produce a usable fingerprint here, so no candidate pairs come out of
+    # it and frame_similarity is never reached - but every file still gets a fingerprint attempt.
     for i in range(10):
         p = env / f"clip{i}.mkv"; p.write_bytes(b"x")
         db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,100.0)", (str(p), str(env)))
 
     assert dedup.find_visual_duplicates() == 0
-    assert calls == []
+    assert len(fp_calls) == 10
+    assert sim_calls == []
+
+
+def _fp(*bands: int) -> int:
+    """Builds a fingerprint integer from eight explicit 16-bit band values (matching dedup's
+    default _HASH_BANDS=8), for tests that need control over which bands two fingerprints share -
+    see dedup._fingerprint_candidates."""
+    assert len(bands) == 8
+    return sum(b << (i * 16) for i, b in enumerate(bands))
+
+
+def test_fingerprint_candidates_pairs_identical_fingerprints():
+    from mediactl import dedup
+    a = _fp(1, 2, 3, 4, 5, 6, 7, 8)
+    b = _fp(1, 2, 3, 4, 5, 6, 7, 8)
+    assert dedup._fingerprint_candidates({0: a, 1: b}) == [(0, 1)]
+
+
+def test_fingerprint_candidates_pairs_despite_one_differing_band():
+    from mediactl import dedup
+    a = _fp(1, 2, 3, 4, 5, 6, 7, 8)
+    b = _fp(1, 2, 3, 999, 5, 6, 7, 8)  # only band 3 differs - the other 7 still match exactly
+    assert dedup._fingerprint_candidates({0: a, 1: b}) == [(0, 1)]
+
+
+def test_fingerprint_candidates_skips_fully_different_fingerprints():
+    from mediactl import dedup
+    a = _fp(1, 2, 3, 4, 5, 6, 7, 8)
+    b = _fp(11, 12, 13, 14, 15, 16, 17, 18)  # every band differs
+    assert dedup._fingerprint_candidates({0: a, 1: b}) == []
+
+
+def test_find_visual_duplicates_finds_match_in_oversized_cluster_via_fingerprint(env, monkeypatch):
+    from mediactl import db, dedup
+    sim_calls = []
+
+    def fake_similarity(path_a, dur_a, path_b, dur_b, threshold=90.0):
+        sim_calls.append((path_a, path_b))
+        return 95.0
+
+    paths = []
+    for i in range(10):
+        p = env / f"clip{i}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,100.0)", (str(p), str(env)))
+        paths.append(str(p))
+
+    # clip0 and clip1 share a fingerprint (same show, re-encoded); everyone else gets a fingerprint
+    # that shares no band with any other file's, so only the one true pair becomes a candidate.
+    shared = _fp(1, 2, 3, 4, 5, 6, 7, 8)
+    fingerprints = {paths[0]: shared, paths[1]: shared}
+    for i, p in enumerate(paths[2:], start=2):
+        fingerprints[p] = _fp(*(100 + i * 10 + j for j in range(8)))
+    monkeypatch.setattr(dedup, "file_fingerprint", lambda path, duration: fingerprints[path])
+    monkeypatch.setattr(dedup, "frame_similarity", fake_similarity)
+    monkeypatch.setattr(dedup, "_MAX_VISUAL_CLUSTER", 5)
+
+    assert dedup.find_visual_duplicates() == 1
+    assert sim_calls == [(paths[0], paths[1])]  # not all 45 pairs - just the one real candidate
+    groups = db.q("SELECT * FROM dup_groups WHERE kind='visual'")
+    members = {r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (groups[0]["id"],))}
+    assert members == {paths[0], paths[1]}
+
+
+def test_find_visual_duplicates_caches_fingerprint_in_phash_column(env, monkeypatch):
+    from mediactl import db, dedup
+    calls = []
+
+    def counting_fingerprint(path, duration):
+        calls.append(path)
+        return _fp(1, 2, 3, 4, 5, 6, 7, 8)
+
+    paths = []
+    for i in range(6):
+        p = env / f"clip{i}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,100.0)", (str(p), str(env)))
+        paths.append(str(p))
+    monkeypatch.setattr(dedup, "file_fingerprint", counting_fingerprint)
+    monkeypatch.setattr(dedup, "frame_similarity", lambda *a, **k: 0.0)
+    monkeypatch.setattr(dedup, "_MAX_VISUAL_CLUSTER", 5)
+
+    dedup.find_visual_duplicates()
+    assert len(calls) == 6
+    stored = {r["path"]: r["phash"] for r in db.q("SELECT path, phash FROM files")}
+    assert all(stored[p] for p in paths)
+
+    db.ex("DELETE FROM dup_members")
+    db.ex("DELETE FROM dup_groups")
+    calls.clear()
+    dedup.find_visual_duplicates()
+    assert calls == []  # every fingerprint was already cached in files.phash
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")

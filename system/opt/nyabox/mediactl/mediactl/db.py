@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY, root TEXT, size INTEGER, mtime REAL,
     codec TEXT, pix_fmt TEXT, bit_depth INTEGER, width INTEGER, height INTEGER,
     duration REAL, bitrate INTEGER, fps REAL, audio TEXT, subs TEXT,
-    probed_at REAL, error TEXT, note TEXT, content_hash TEXT
+    probed_at REAL, error TEXT, note TEXT, content_hash TEXT, phash TEXT
 );
 CREATE INDEX IF NOT EXISTS files_codec ON files(codec);
 CREATE TABLE IF NOT EXISTS jobs (
@@ -91,6 +91,10 @@ _MIGRATIONS = [
     # if it isn't renewed by then - lets a remote worker disappear without a goodbye handshake.
     "ALTER TABLE jobs ADD COLUMN worker TEXT",
     "ALTER TABLE jobs ADD COLUMN lease_expires REAL",
+    # Perceptual-hash fingerprint for the visual dedup pass's large-cluster path (see dedup.py's
+    # file_fingerprint/_match_cluster_visually_large) - cached the same way content_hash is, so a
+    # weekly rescan doesn't re-extract and re-hash frames for files that haven't changed.
+    "ALTER TABLE files ADD COLUMN phash TEXT",
 ]
 
 
