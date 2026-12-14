@@ -1283,11 +1283,17 @@ def test_find_folder_duplicates_matches_same_name_and_file_count(env):
         db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(a), str(env)))
         db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(b), str(env)))
 
-    assert dedup.find_folder_duplicates() == 1
+    # One group per episode, not one group for the whole folder - each episode still needs its
+    # own independent "which copy's better" choice when resolved.
+    assert dedup.find_folder_duplicates() == 3
     groups = db.q("SELECT * FROM dup_groups")
-    assert len(groups) == 1 and groups[0]["kind"] == "folder"
-    members = {r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (groups[0]["id"],))}
-    assert members == {str(p) for p in [*show.iterdir(), *backup.iterdir()]}
+    assert len(groups) == 3 and all(g["kind"] == "folder" for g in groups)
+    for i in (1, 2, 3):
+        gid = next(g["id"] for g in groups
+                   if db.q1("SELECT 1 FROM dup_members WHERE group_id=? AND path LIKE ?",
+                            (g["id"], f"%ep{i:02d}.mkv")))
+        members = {r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (gid,))}
+        assert members == {str(show / f"ep{i:02d}.mkv"), str(backup / f"ep{i:02d}.mkv")}
 
 
 def test_find_folder_duplicates_requires_same_file_count(env):
@@ -1373,9 +1379,14 @@ def test_find_folder_duplicates_merges_three_matching_folders(env):
             p = d / f"ep{ep:02d}.mkv"; p.write_bytes(b"x")
             db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
 
-    assert dedup.find_folder_duplicates() == 1
+    # One group per episode (each spanning all 3 folders), not one group for everything.
+    assert dedup.find_folder_duplicates() == 2
     members = {r["path"] for r in db.q("SELECT path FROM dup_members")}
     assert members == {str(p) for d in dirs for p in d.iterdir()}
+    groups = db.q("SELECT * FROM dup_groups")
+    assert len(groups) == 2
+    for g in groups:
+        assert len({r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (g["id"],))}) == 3
 
 
 def test_find_stray_episodes_detects_a_loose_file_matching_a_home_folder(env):

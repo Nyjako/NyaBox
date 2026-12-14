@@ -156,6 +156,15 @@ def find_folder_duplicates(progress: Callable[[int, int], None] | None = None) -
     show backed up in a second (or third) place - cheaper and far more robust than per-episode
     name/duration/visual matching for a library organized as one folder per show, and runs first
     so the slower per-file passes can skip everything it already covers (see run_dedup_scan).
+
+    Once two (or more) folders look like a match, their files are still paired up one episode at a
+    time by normalized file name (same idea as find_name_duplicates) and recorded as one group PER
+    episode - not one giant group for the whole folder. A folder match is a stack of N distinct
+    episodes that each happen to have a second copy, not N interchangeable copies of each other;
+    lumping them into a single group would mean "keep" could only ever pick one file out of all of
+    them, discarding the rest. A file with no same-named counterpart in the other folder (a rename,
+    a one-off extra) is simply left out of this pass rather than guessed at.
+
     Like every other pass here, this only ever produces a suggestion a human reviews before
     anything is moved or deleted - a same-named folder that happens to have the same episode
     count by coincidence just means one unnecessary group to dismiss, never a wrong file silently
@@ -204,9 +213,15 @@ def find_folder_duplicates(progress: Callable[[int, int], None] | None = None) -
         for members in components.values():
             if len(members) < 2:
                 continue
-            paths = [p for idx in members for p in by_dir[candidates[idx]]]
-            if _record_group("folder", paths):
-                found += 1
+            by_file_key: dict[str, list[str]] = {}
+            for idx in members:
+                for p in by_dir[candidates[idx]]:
+                    key = normalize_name(p)
+                    if key:
+                        by_file_key.setdefault(key, []).append(p)
+            for paths in by_file_key.values():
+                if len(paths) > 1 and _record_group("folder", paths):
+                    found += 1
     if progress:
         progress(len(by_name), len(by_name))
     return found
