@@ -777,6 +777,15 @@ def resolve_job_summary():
     return {"pending": pending, "running": running, "recent_failures": recent_failures}
 
 
+@app.delete("/api/duplicates/resolve-jobs", dependencies=[Depends(auth)])
+def dismiss_all_resolve_failures():
+    """Clears every failed job's row in one go - same as dismissing each one individually, just
+    for when there's a pile of them. Only ever touches status='failed' rows: a queued or running
+    job is never affected, so this can't accidentally cancel anything in progress."""
+    n = db.ex("DELETE FROM resolve_jobs WHERE status='failed'")
+    return {"dismissed": n}
+
+
 @app.get("/api/duplicates/resolve-jobs/{job_id}", dependencies=[Depends(auth)])
 def resolve_job_detail(job_id: int):
     job = db.q1("SELECT * FROM resolve_jobs WHERE id=?", (job_id,))

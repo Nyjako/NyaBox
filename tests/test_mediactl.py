@@ -2433,6 +2433,19 @@ def test_dismiss_resolve_job_404_for_unknown_id(web_client):
     assert client.delete("/api/duplicates/resolve-jobs/9999").status_code == 404
 
 
+def test_dismiss_all_resolve_failures(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    ids = [web._enqueue_resolve("group", {"group_id": 9000 + i, "keep_path": "/x", "target_path": "/x"})
+           for i in range(3)]
+    _wait_for_resolve_jobs(client, ids)
+    assert len(client.get("/api/duplicates/resolve-jobs").json()["recent_failures"]) == 3
+
+    r = client.delete("/api/duplicates/resolve-jobs")
+    assert r.status_code == 200 and r.json()["dismissed"] == 3
+    assert client.get("/api/duplicates/resolve-jobs").json()["recent_failures"] == []
+
+
 def test_resolve_group_resumes_after_an_interrupted_swap(web_client, tmp_path):
     """Simulates a crash right after the keep/target file swap but before the DB was updated to
     match - the exact gap _resolve_group's os.path.exists(keep_path) check is meant to close."""
