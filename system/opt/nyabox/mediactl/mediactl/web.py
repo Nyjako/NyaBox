@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from . import db, logs, logsetup, remote, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
-from .dedup import group_signature, quality_score, recommend_best
+from .dedup import busy_paths, group_signature, quality_score, recommend_best
 from .encoder import EncodeError, move_to_trash, restore_from_trash
 from .subtitles import merge_missing_subtitles, relocate_subtitles
 from .scanner import is_already_efficient, is_candidate, queue_paths, savings_ratio
@@ -638,6 +638,15 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
         raise HTTPException(400, "keep_path isn't a member of this group")
     if target_path not in members:
         raise HTTPException(400, "target_path isn't a member of this group")
+    # A file is only ever matched as a duplicate candidate while it's NOT queued/encoding (see
+    # dedup.busy_paths) - but this job can run well after that scan, long enough for someone to
+    # have queued one of these very files for encoding in the meantime. Re-checking right before
+    # actually touching anything closes that gap: better a clean, retryable failure here than a
+    # resolve and an encode both acting on the same file at once.
+    busy = busy_paths() & set(members)
+    if busy:
+        names = ", ".join(os.path.basename(p) for p in sorted(busy))
+        raise HTTPException(409, f"{names} queued or encoding right now - try again once that's done")
 
     settings = db.get_settings()
     if target_path != keep_path:
@@ -682,6 +691,10 @@ def _move_stray(path: str, home_dir: str) -> None:
     _resolve_group: there's nothing at the destination to compare quality against or merge
     subtitles with, since a stray isn't a duplicate of anything - just its own sidecar subtitle
     (if any) following it to the new folder."""
+    if path in busy_paths():
+        # Same reasoning as _resolve_group's own check: this file could have been queued for
+        # encoding sometime between the scan that flagged it and this job actually running.
+        raise ValueError(f"{os.path.basename(path)} is queued or encoding right now - try again once that's done")
     dest = os.path.join(home_dir, os.path.basename(path))
     if os.path.exists(path):
         if os.path.exists(dest):

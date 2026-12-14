@@ -96,9 +96,13 @@ def recommend_best(files: list[dict]) -> str | None:
     return max(files, key=quality_score)["path"] if files else None
 
 
-def _busy_paths() -> set[str]:
+def busy_paths() -> set[str]:
     """Files mid-encode or queued right now - never flagged as duplicate candidates, since
-    they're about to change (or already have a job that will handle them)."""
+    they're about to change (or already have a job that will handle them). Also re-checked by
+    web.py right before actually resolving/moving a file - it's one thing to exclude a busy file
+    when first looking for duplicates, another for it to stay excluded if it only became busy
+    (queued for encoding) sometime between that scan and a human getting around to clicking
+    Resolve."""
     return {r["path"] for r in db.q(
         "SELECT path FROM jobs WHERE status IN ('queued','running','paused','canceling')")}
 
@@ -156,7 +160,7 @@ def find_folder_duplicates(progress: Callable[[int, int], None] | None = None) -
     anything is moved or deleted - a same-named folder that happens to have the same episode
     count by coincidence just means one unnecessary group to dismiss, never a wrong file silently
     acted on."""
-    busy = _busy_paths()
+    busy = busy_paths()
     by_dir: dict[str, list[str]] = {}
     for r in db.q("SELECT path FROM files"):
         if r["path"] in busy:
@@ -223,7 +227,7 @@ def find_stray_episodes(progress: Callable[[int, int], None] | None = None) -> i
     Unlike the dup_* tables, a stray isn't a duplicate of anything to pick between - it's presumed
     simply misplaced, so it gets its own stray_files table and a plain "move it home" action (see
     web.py) rather than the trash-the-rest semantics duplicate groups have."""
-    busy = _busy_paths()
+    busy = busy_paths()
     by_dir: dict[str, list[str]] = {}
     for r in db.q("SELECT path FROM files"):
         if r["path"] in busy:
@@ -284,7 +288,7 @@ def find_exact_duplicates(progress: Callable[[int, int], None] | None = None,
     record any that come out byte-identical. Returns how many groups were found. `exclude` is
     normally whatever find_folder_duplicates already matched this scan - no point re-hashing a
     whole folder's files to confirm something a folder-level match already settled."""
-    busy = _busy_paths()
+    busy = busy_paths()
     exclude = exclude or set()
     rows = [r for r in db.q("SELECT path, size, content_hash FROM files")
             if r["path"] not in busy and r["path"] not in exclude and r["size"]]
@@ -333,7 +337,7 @@ def find_name_duplicates(progress: Callable[[int, int], None] | None = None,
     unrelated files that happen to share a generic title from being flagged). Pure in-memory over
     what the regular scan already found - no filesystem access of its own. `exclude` is normally
     whatever find_folder_duplicates already matched this scan."""
-    busy = _busy_paths()
+    busy = busy_paths()
     exclude = exclude or set()
     rows = [r for r in db.q("SELECT path, duration FROM files")
             if r["path"] not in busy and r["path"] not in exclude and r["duration"]]
@@ -616,7 +620,7 @@ def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = V
     already recorded gets undone if it does; `yield_state["yielded"]` (when `yield_state` is given)
     is set so the caller (run_dedup_scan) knows to pick up the remaining clusters on its next
     attempt instead of treating this one as a complete pass."""
-    busy = _busy_paths()
+    busy = busy_paths()
     exclude = exclude or set()
     rows = [r for r in db.q("SELECT path, duration, phash FROM files")
             if r["path"] not in busy and r["path"] not in exclude and r["duration"]]

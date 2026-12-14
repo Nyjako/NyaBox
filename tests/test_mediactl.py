@@ -2150,6 +2150,27 @@ def test_duplicates_resolve_404_for_unknown_group(web_client):
     assert r.status_code == 404
 
 
+def test_resolve_group_fails_if_a_member_becomes_busy(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    a = tmp_path / "a.mkv"; a.write_bytes(b"x")
+    b = tmp_path / "b.mkv"; b.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(a), str(tmp_path), 1))
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(a)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(b)))
+    # b got queued for encoding sometime after the scan found this group, before resolve ran
+    web.db.ex("INSERT INTO jobs(path, status, priority, created) VALUES(?, 'queued', 0, 0)", (str(b),))
+
+    r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(a)})
+    assert r.status_code == 200  # accepted - the busy check happens once the job actually runs
+    job = _wait_for_resolve_jobs(client, [r.json()["job_id"]])[0]
+    assert job["status"] == "failed" and "queued or encoding" in job["message"]
+    assert a.exists() and b.exists()  # nothing touched
+    assert web.db.q("SELECT * FROM dup_groups") != []  # still there to retry once encoding is done
+
+
 # ------------------------------------------------------------- subtitle handling on resolve
 
 def test_sidecar_subtitles_matches_plain_and_language_tagged(tmp_path):
@@ -2441,6 +2462,26 @@ def test_strays_move_404_for_unknown_id(web_client):
     client.post("/api/login", json={"password": "changeme"})
     assert client.post("/api/strays/9999/move").status_code == 404
     assert client.delete("/api/strays/9999").status_code == 404
+
+
+def test_move_stray_fails_if_file_becomes_busy(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    home = tmp_path / "Show A"; home.mkdir()
+    stray_path = tmp_path / "staging" / "Show A - 05.mkv"
+    stray_path.parent.mkdir(); stray_path.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(stray_path), str(tmp_path), 1))
+    sid = web.db.ex("INSERT INTO stray_files(path, home_dir, created) VALUES(?,?,0)",
+                     (str(stray_path), str(home)))
+    # queued for encoding sometime after the scan flagged it, before the move ran
+    web.db.ex("INSERT INTO jobs(path, status, priority, created) VALUES(?, 'running', 0, 0)", (str(stray_path),))
+
+    r = client.post(f"/api/strays/{sid}/move")
+    assert r.status_code == 200
+    job = _wait_for_resolve_jobs(client, [r.json()["job_id"]])[0]
+    assert job["status"] == "failed" and "queued or encoding" in job["message"]
+    assert stray_path.exists()
+    assert web.db.q("SELECT * FROM stray_files") != []  # still there to retry once encoding is done
 
 
 def test_duplicates_scan_request_sets_state_flag(web_client):
