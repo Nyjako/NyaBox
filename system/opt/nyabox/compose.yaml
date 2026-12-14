@@ -11,6 +11,11 @@ x-mediactl: &mediactl
   user: "${PUID}:${PGID}"
   env_file: [/etc/nyabox/.env]
   restart: unless-stopped
+  # Both web and worker spawn plenty of their own subprocesses (ffmpeg, ffprobe, smbclient) under
+  # a plain `uvicorn`/`python3` PID 1 - neither is a real init system, so an orphaned child with
+  # nothing left to reap it can wedge the whole container (Docker then can't even stop it: "zombie
+  # and can not be killed"). init: true runs a tiny real init (tini) as PID 1 instead, which does.
+  init: true
 
 services:
   jellyfin:
