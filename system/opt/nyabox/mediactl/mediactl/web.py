@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import os
 import shutil
@@ -104,8 +105,13 @@ def _init_jellyfin():
 @asynccontextmanager
 async def lifespan(_app):
     db.conn()
+    # A resolve job left 'running' means the process died mid-job (crash, restart) rather than
+    # ever finishing - back to the queue so _resolve_worker_loop picks it up again, same as
+    # worker.py does for encode jobs left 'running' by a crash.
+    db.ex("UPDATE resolve_jobs SET status='queued' WHERE status='running'")
     threading.Thread(target=_init_qbit, daemon=True).start()
     threading.Thread(target=_init_jellyfin, daemon=True).start()
+    threading.Thread(target=_resolve_worker_loop, daemon=True).start()
     yield
 
 
@@ -635,21 +641,29 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
 
     settings = db.get_settings()
     if target_path != keep_path:
-        # Whatever currently sits AT target_path is itself a member being discarded in favor of
-        # keep_path's content - fold its embedded subtitle tracks in and trash it like any other
-        # duplicate first. Doing this after the move instead (as a plain "other member") would mean
-        # shutil.move has already overwritten it with keep_path's content, so move_to_trash would
-        # trash the file we just moved in rather than the one actually being discarded, and the
-        # UPDATE below would collide with target_path's still-live files row (UNIQUE constraint on
-        # path). Its own sidecar subtitle, unlike keep_path's, needs no relocating: target_path's
-        # directory IS the final destination, so it's already exactly where it belongs.
-        merge_missing_subtitles(keep_path, target_path)
-        move_to_trash(target_path, settings)
-        db.ex("DELETE FROM files WHERE path=?", (target_path,))
+        if os.path.exists(keep_path):
+            # Whatever currently sits AT target_path is itself a member being discarded in favor
+            # of keep_path's content - fold its embedded subtitle tracks in and trash it like any
+            # other duplicate first. Doing this after the move instead (as a plain "other member")
+            # would mean shutil.move has already overwritten it with keep_path's content, so
+            # move_to_trash would trash the file we just moved in rather than the one actually
+            # being discarded, and the UPDATE below would collide with target_path's still-live
+            # files row (UNIQUE constraint on path). Its own sidecar subtitle, unlike keep_path's,
+            # needs no relocating: target_path's directory IS the final destination, so it's
+            # already exactly where it belongs.
+            merge_missing_subtitles(keep_path, target_path)
+            move_to_trash(target_path, settings)
+            db.ex("DELETE FROM files WHERE path=?", (target_path,))
 
-        os.makedirs(os.path.dirname(target_path), exist_ok=True)
-        relocate_subtitles(keep_path, target_path)
-        shutil.move(keep_path, target_path)
+            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            relocate_subtitles(keep_path, target_path)
+            shutil.move(keep_path, target_path)
+        # else: keep_path is already gone, meaning this swap already completed in a previous
+        # attempt at this same job (e.g. the process was interrupted right after the move, before
+        # it could update the files/dup_* rows below) - this job runs on a background queue
+        # precisely so an interruption never lands here mid-move, but resuming cleanly rather than
+        # trying to re-move a file that isn't there anymore costs nothing and closes the one gap
+        # that would otherwise remain.
         db.ex("UPDATE files SET path=? WHERE path=?", (target_path, keep_path))
     for p in members:
         if p in (keep_path, target_path):
@@ -663,6 +677,63 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
     db.ex("DELETE FROM dup_groups WHERE id=?", (group_id,))
 
 
+def _enqueue_resolve(kind: str, payload: dict) -> int:
+    return db.ex("INSERT INTO resolve_jobs(kind, payload, status, created) VALUES(?,?,'queued',?)",
+                 (kind, json.dumps(payload), time.time()))
+
+
+def _run_resolve_job(job: dict) -> None:
+    payload = json.loads(job["payload"])
+    if job["kind"] == "group":
+        _resolve_group(payload["group_id"], payload["keep_path"], payload["target_path"])
+    else:
+        raise ValueError(f"unknown resolve job kind {job['kind']!r}")
+
+
+def _resolve_worker_loop() -> None:
+    """Processes queued duplicate-resolve jobs one at a time, in its own thread, independent of
+    any particular dashboard request. Resolving a group (or a batch of them from the folder-group
+    endpoint) can mean real file moves and subtitle merges - run inline in the request as it used
+    to be, that (a) got silently abandoned if the tab was closed or the page reloaded before it
+    finished, and (b) made several kicked off back to back fight each other for disk I/O. The
+    request now just enqueues and returns immediately; the dashboard polls
+    /api/duplicates/resolve-jobs for progress, and reloading the page can never interrupt a job
+    that isn't tied to its request anymore."""
+    while True:
+        job = db.q1("SELECT * FROM resolve_jobs WHERE status='queued' ORDER BY id LIMIT 1")
+        if not job:
+            time.sleep(0.2)
+            continue
+        db.ex("UPDATE resolve_jobs SET status='running', started=? WHERE id=?", (time.time(), job["id"]))
+        try:
+            _run_resolve_job(job)
+            db.ex("UPDATE resolve_jobs SET status='done', finished=? WHERE id=?", (time.time(), job["id"]))
+        except Exception as e:  # noqa: BLE001 - one bad job must never kill this loop
+            log.exception("resolve job %s failed", job["id"])
+            db.ex("UPDATE resolve_jobs SET status='failed', message=?, finished=? WHERE id=?",
+                  (str(getattr(e, "detail", None) or e)[:500], time.time(), job["id"]))
+
+
+@app.get("/api/duplicates/resolve-jobs", dependencies=[Depends(auth)])
+def resolve_job_summary():
+    """Enough for the dashboard to show a persistent "resolving..." indicator without polling every
+    individual job: how many are still ahead in the queue (or running), and the most recent
+    failures so a problem is never silently invisible."""
+    pending = db.q1("SELECT COUNT(*) n FROM resolve_jobs WHERE status IN ('queued','running')")["n"]
+    running = db.q1("SELECT * FROM resolve_jobs WHERE status='running' ORDER BY id LIMIT 1")
+    recent_failures = db.q("SELECT id, message, finished FROM resolve_jobs WHERE status='failed' "
+                            "ORDER BY id DESC LIMIT 10")
+    return {"pending": pending, "running": running, "recent_failures": recent_failures}
+
+
+@app.get("/api/duplicates/resolve-jobs/{job_id}", dependencies=[Depends(auth)])
+def resolve_job_detail(job_id: int):
+    job = db.q1("SELECT * FROM resolve_jobs WHERE id=?", (job_id,))
+    if not job:
+        raise HTTPException(404)
+    return job
+
+
 class ResolveFolderGroupReq(BaseModel):
     group_ids: list[int]
     target_dir: str  # which of the (exactly two, per group) parent folders to keep everything at
@@ -673,13 +744,15 @@ class ResolveFolderGroupReq(BaseModel):
 # failing path-param validation (422) instead of ever reaching this handler.
 @app.post("/api/duplicates/folder-group/resolve", dependencies=[Depends(auth)])
 def resolve_folder_group(req: ResolveFolderGroupReq):
-    """Resolves every listed group in one go, all toward the same destination folder: for each,
-    the member already in target_dir is kept in place unless the OTHER member is strictly better
-    quality, in which case that one is moved in instead (replacing it) - "keep whichever's better,
-    or whichever needs no move if they're a tie" is exactly what a human clicking through each pair
-    individually would do, just without the clicking."""
+    """Enqueues every listed group as its own resolve job, all toward the same destination folder:
+    for each, the member already in target_dir is kept in place unless the OTHER member is
+    strictly better quality, in which case that one is moved in instead (replacing it) - "keep
+    whichever's better, or whichever needs no move if they're a tie" is exactly what a human
+    clicking through each pair individually would do, just without the clicking. The decision is
+    made here, synchronously (cheap - no file I/O); only the actual move is deferred to the
+    background queue, one group at a time."""
     target_dir = os.path.normpath(req.target_dir)
-    resolved, failed = 0, []
+    queued, failed = [], []
     for gid in req.group_ids:
         try:
             members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (gid,))]
@@ -695,11 +768,10 @@ def resolve_folder_group(req: ResolveFolderGroupReq):
             best_score = max(quality_score(f) for f in files)
             keep = target_member if quality_score(target_file) == best_score else next(
                 f["path"] for f in files if quality_score(f) == best_score)
-            _resolve_group(gid, keep, target_member)
-            resolved += 1
+            queued.append(_enqueue_resolve("group", {"group_id": gid, "keep_path": keep, "target_path": target_member}))
         except Exception as e:  # noqa: BLE001 - one group's failure shouldn't abort the rest
             failed.append({"id": gid, "error": getattr(e, "detail", None) or str(e)})
-    return {"resolved": resolved, "failed": failed}
+    return {"queued": queued, "failed": failed}
 
 
 class ResolveDupReq(BaseModel):
@@ -709,8 +781,16 @@ class ResolveDupReq(BaseModel):
 
 @app.post("/api/duplicates/{group_id}/resolve", dependencies=[Depends(auth)])
 def resolve_duplicate(group_id: int, req: ResolveDupReq):
-    _resolve_group(group_id, req.keep_path, req.target_path or req.keep_path)
-    return {"ok": True}
+    members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (group_id,))]
+    if not members:
+        raise HTTPException(404)
+    keep_path, target_path = req.keep_path, req.target_path or req.keep_path
+    if keep_path not in members:
+        raise HTTPException(400, "keep_path isn't a member of this group")
+    if target_path not in members:
+        raise HTTPException(400, "target_path isn't a member of this group")
+    job_id = _enqueue_resolve("group", {"group_id": group_id, "keep_path": keep_path, "target_path": target_path})
+    return {"job_id": job_id}
 
 
 @app.delete("/api/duplicates/{group_id}", dependencies=[Depends(auth)])

@@ -531,6 +531,10 @@ views.queue = () => every(3000, async () => {
 // ---------------------------------------------------------------- duplicates
 let dupFolderExpanded = new Set();
 const dupKindLabel = { folder: "same folder", exact: "byte-identical", name: "same name", visual: "visually similar" };
+// Resolving a group moves/trashes real files in the background (see web.py's resolve_jobs queue)
+// - this just tracks which failures have already been toasted, so re-polling the same still-failed
+// job doesn't nag about it again every second.
+let dupResolveFailuresSeen = new Set();
 
 function dupGroupHtml(g) {
   const def = g.recommended_path || g.files[0].path;
@@ -660,6 +664,40 @@ views.duplicates = async () => {
     }
   }
 
+  function renderResolveStatus(st) {
+    const box = $("#dupResolveStatus");
+    if (box) {
+      box.innerHTML = st.pending
+        ? `<div class="row" style="margin-top:8px"><span class="small muted">Resolving ${st.pending} duplicate group(s) in the background - safe to reload or navigate away, this keeps running.</span></div>`
+        : "";
+    }
+    for (const f of st.recent_failures) {
+      if (dupResolveFailuresSeen.has(f.id)) continue;
+      dupResolveFailuresSeen.add(f.id);
+      toast(`A duplicate-resolve job failed: ${f.message}`, true);
+    }
+  }
+
+  // Started unconditionally on every visit to this view (not just after clicking Resolve), so a
+  // page reload mid-resolve still shows the in-progress indicator and still picks up the result -
+  // the job itself lives on the server's queue, entirely independent of this poll loop.
+  async function pollResolveJobs() {
+    let sawPending = false;
+    for (;;) {
+      if (view !== "duplicates") return;
+      try {
+        const st = await api("/api/duplicates/resolve-jobs");
+        renderResolveStatus(st);
+        if (st.pending) sawPending = true;
+        else if (sawPending) { sawPending = false; loadDuplicates(); }
+      } catch {
+        // A blip (page navigating away, a dropped connection) shouldn't permanently stop this
+        // loop from checking again - the job itself is unaffected either way.
+      }
+      await new Promise((res) => setTimeout(res, 1000));
+    }
+  }
+
   function wireHandlers(clusters) {
     $("#dupScanBtn") && ($("#dupScanBtn").onclick = () => {
       act(() => api("/api/duplicates/scan", { method: "POST" }), "Scan requested - runs in the background");
@@ -688,7 +726,9 @@ views.duplicates = async () => {
       const r = await act(() => api("/api/duplicates/folder-group/resolve", {
         method: "POST", body: { group_ids: cluster.groups.map((g) => g.id), target_dir: targetDir },
       }));
-      if (r) { toast(`${r.resolved} resolved${r.failed.length ? `, ${r.failed.length} failed` : ""}`, !!r.failed.length); loadDuplicates(); }
+      // The actual moving happens on the server's background queue (see pollResolveJobs) - this
+      // only reports how many got queued vs. rejected outright (missing member, wrong folder, ...).
+      if (r) toast(`${r.queued.length} queued${r.failed.length ? `, ${r.failed.length} failed to queue` : ""}`, !!r.failed.length);
     }));
     $$("[data-resolve]").forEach((b) => (b.onclick = async () => {
       const gid = b.dataset.resolve;
@@ -699,7 +739,9 @@ views.duplicates = async () => {
         ? "Keep that copy's quality, move it to the other copy's location, and trash the rest (restorable from the Encoding page)?"
         : "Keep the selected copy and move the others to Kept originals (restorable from the Encoding page)?";
       if (!confirm(msg)) return;
-      if (await act(() => api(`/api/duplicates/${gid}/resolve`, { method: "POST", body: { keep_path: keep, target_path: target } }), "Resolved")) loadDuplicates();
+      // Queued, not resolved yet - web.py's background worker does the actual move (see
+      // pollResolveJobs for progress/failure reporting), so this returns right away either way.
+      await act(() => api(`/api/duplicates/${gid}/resolve`, { method: "POST", body: { keep_path: keep, target_path: target } }), "Queued");
     }));
     $$("[data-dismiss]").forEach((b) => (b.onclick = async () => {
       if (!confirm("Mark this as not a duplicate? It won't be flagged again.")) return;
@@ -719,6 +761,7 @@ views.duplicates = async () => {
     </div>
     <div class="help" style="margin-top:8px">Checks the files the library scan already found - no re-scanning of its own - for whole folders with the same name and file count, byte-identical copies, same-name/duration matches across folders, and (for anything left with no name in common) a handful of sampled frames compared directly. Also runs automatically on its own schedule (Settings → Library). Nothing here is ever deleted without you picking which copy to keep.</div>
     <div id="dupScanStatus"></div>
+    <div id="dupResolveStatus"></div>
     </div>
     ${!d.groups.length ? '<div class="card"><div class="empty">No duplicates found.</div></div>' : ""}
     ${clusters.map((c) => `<div class="card">
@@ -739,6 +782,8 @@ views.duplicates = async () => {
   }
 
   await loadDuplicates();
+  pollResolveJobs();  // unconditional and independent of loadDuplicates' own refreshes - a job
+                      // already in progress from before a page reload still needs to be found
 };
 
 // ---------------------------------------------------------------- folder suggestions for path inputs

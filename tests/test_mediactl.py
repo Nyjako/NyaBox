@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -196,6 +197,21 @@ def test_qsv_command_shape(env):
 
 def _make(path, args):
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args, str(path)], check=True)
+
+
+def _wait_for_resolve_jobs(client, job_ids, timeout=5):
+    """Duplicate-resolve jobs run on web._resolve_worker_loop's background thread (started by the
+    app's lifespan, which the web_client fixture's `with TestClient(...)` triggers), so a test must
+    wait for that real thread to pick up and finish the job instead of asserting results the
+    instant the enqueueing POST returns. Returns the finished job dicts, in the given order."""
+    deadline = time.time() + timeout
+    while True:
+        jobs = [client.get(f"/api/duplicates/resolve-jobs/{jid}").json() for jid in job_ids]
+        if all(j["status"] in ("done", "failed") for j in jobs):
+            return jobs
+        if time.time() > deadline:
+            raise AssertionError(f"resolve job(s) {job_ids} did not finish in time: {jobs}")
+        time.sleep(0.05)
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
@@ -1803,6 +1819,8 @@ def test_duplicates_list_and_resolve(web_client, tmp_path):
 
     r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(a)})
     assert r.status_code == 200
+    job = _wait_for_resolve_jobs(client, [r.json()["job_id"]])[0]
+    assert job["status"] == "done"
     assert a.exists() and not b.exists()
     assert web.db.q1("SELECT * FROM files WHERE path=?", (str(b),)) is None
     assert web.db.q1("SELECT * FROM files WHERE path=?", (str(a),)) is not None
@@ -1841,6 +1859,8 @@ def test_duplicates_resolve_with_move(web_client, tmp_path):
 
     r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(v2), "target_path": str(v1)})
     assert r.status_code == 200
+    job = _wait_for_resolve_jobs(client, [r.json()["job_id"]])[0]
+    assert job["status"] == "done"
     assert v1.read_bytes() == b"new quality" and not v2.exists()
     assert web.db.q1("SELECT * FROM files WHERE path=?", (str(v2),)) is None
     assert web.db.q1("SELECT * FROM files WHERE path=?", (str(v1),)) is not None
@@ -1870,7 +1890,11 @@ def test_resolve_folder_group_keeps_best_quality_at_target_dir(web_client, tmp_p
     web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (g2, str(b2)))
 
     r = client.post("/api/duplicates/folder-group/resolve", json={"group_ids": [g1, g2], "target_dir": str(dir_a)})
-    assert r.status_code == 200 and r.json() == {"resolved": 2, "failed": []}
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body["queued"]) == 2 and body["failed"] == []
+    jobs = _wait_for_resolve_jobs(client, body["queued"])
+    assert all(j["status"] == "done" for j in jobs)
 
     assert a1.read_bytes() == b"A-good-ep1" and not b1.exists()  # already best in dirA - untouched
     assert a2.read_bytes() == b"B-good-ep2" and not b2.exists()  # better copy moved in, same filename
@@ -1882,7 +1906,7 @@ def test_resolve_folder_group_fails_gracefully_for_unknown_group(web_client, tmp
     client.post("/api/login", json={"password": "changeme"})
     r = client.post("/api/duplicates/folder-group/resolve", json={"group_ids": [9999], "target_dir": str(tmp_path)})
     assert r.status_code == 200
-    assert r.json() == {"resolved": 0, "failed": [{"id": 9999, "error": "group not found"}]}
+    assert r.json() == {"queued": [], "failed": [{"id": 9999, "error": "group not found"}]}
 
 
 def test_resolve_folder_group_fails_when_target_dir_not_in_group(web_client, tmp_path):
@@ -1901,7 +1925,7 @@ def test_resolve_folder_group_fails_when_target_dir_not_in_group(web_client, tmp
     r = client.post("/api/duplicates/folder-group/resolve", json={"group_ids": [gid], "target_dir": str(tmp_path / "dirC")})
     assert r.status_code == 200
     body = r.json()
-    assert body["resolved"] == 0 and body["failed"][0]["id"] == gid
+    assert body["queued"] == [] and body["failed"][0]["id"] == gid
     assert a.exists() and b.exists()  # nothing touched on failure
 
 
@@ -2050,10 +2074,100 @@ def test_resolve_moves_sidecar_subtitles_to_wherever_the_kept_content_ends_up(we
     # keep dirB's (better) video content, but placed at dirA's path/filename
     r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(b), "target_path": str(a)})
     assert r.status_code == 200
+    job = _wait_for_resolve_jobs(client, [r.json()["job_id"]])[0]
+    assert job["status"] == "done"
     assert a.read_bytes() == b"B-better"
     assert (dir_a / "ep1.srt").read_text() == "dirA's subtitle"  # already there - untouched
     assert (dir_a / "ep1.1.srt").read_text() == "dirB's different subtitle"  # not lost either
     assert not (dir_b / "ep1.srt").exists()
+
+
+def test_resolve_returns_immediately_while_the_job_keeps_running(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    a = tmp_path / "a.mkv"; a.write_bytes(b"x")
+    b = tmp_path / "b.mkv"; b.write_bytes(b"x")
+    for p in (a, b):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(a)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(b)))
+
+    real_resolve = web._resolve_group
+    monkeypatch.setattr(web, "_resolve_group", lambda *a, **k: (time.sleep(0.5), real_resolve(*a, **k))[1])
+
+    started = time.time()
+    r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(a)})
+    elapsed = time.time() - started
+    assert r.status_code == 200
+    assert elapsed < 0.3  # the request didn't wait around for the (slow) actual move
+
+    job_id = r.json()["job_id"]
+    assert web.db.q1("SELECT status FROM resolve_jobs WHERE id=?", (job_id,))["status"] in ("queued", "running")
+    assert _wait_for_resolve_jobs(client, [job_id])[0]["status"] == "done"
+    assert not b.exists()  # the deferred work did actually happen
+
+
+def test_resolve_jobs_run_one_at_a_time(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    concurrent = []
+    lock = threading.Lock()
+
+    def fake_resolve(group_id, keep_path, target_path):
+        with lock:
+            concurrent.append(1)
+            peak = len(concurrent)
+        time.sleep(0.15)
+        with lock:
+            concurrent.pop()
+        assert peak == 1, "a second resolve job started before the first one finished"
+
+    monkeypatch.setattr(web, "_resolve_group", fake_resolve)
+    job_ids = [web._enqueue_resolve("group", {"group_id": i, "keep_path": "a", "target_path": "a"})
+               for i in range(4)]
+
+    jobs = _wait_for_resolve_jobs(client, job_ids, timeout=5)
+    assert all(j["status"] == "done" for j in jobs)
+
+
+def test_resolve_job_failure_is_visible_in_summary(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    # references a group that doesn't exist - _resolve_group raises, the job should land as 'failed'
+    job_id = web._enqueue_resolve("group", {"group_id": 9999, "keep_path": "/x", "target_path": "/x"})
+
+    job = _wait_for_resolve_jobs(client, [job_id])[0]
+    assert job["status"] == "failed" and job["message"]
+
+    summary = client.get("/api/duplicates/resolve-jobs").json()
+    assert any(f["id"] == job_id for f in summary["recent_failures"])
+    assert summary["pending"] == 0
+
+
+def test_resolve_group_resumes_after_an_interrupted_swap(web_client, tmp_path):
+    """Simulates a crash right after the keep/target file swap but before the DB was updated to
+    match - the exact gap _resolve_group's os.path.exists(keep_path) check is meant to close."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    keep = tmp_path / "keep.mkv"
+    target = tmp_path / "target.mkv"
+    keep.write_bytes(b"kept content")
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(keep), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('name', 0)")
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(keep)))
+    web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(target)))
+    # Simulates the state right after an interrupted first attempt: target's original content was
+    # already trashed and its files row deleted (so no files row for it here, and it never existed
+    # on disk in this test), and keep_path was already renamed to target_path - only the
+    # bookkeeping after that (updating keep_path's own files row) didn't run.
+    keep.rename(target)
+
+    web._resolve_group(gid, str(keep), str(target))  # must not crash trying to re-move keep_path
+    assert target.read_bytes() == b"kept content"
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(keep),)) is None
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(target),)) is not None
+    assert web.db.q("SELECT * FROM dup_groups") == []
 
 
 def test_duplicates_dismiss(web_client, tmp_path):

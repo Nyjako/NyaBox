@@ -76,6 +76,12 @@ CREATE TABLE IF NOT EXISTS dup_members (
     PRIMARY KEY (group_id, path)
 );
 CREATE TABLE IF NOT EXISTS dup_ignored (key TEXT PRIMARY KEY, created REAL);
+CREATE TABLE IF NOT EXISTS resolve_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',   -- queued running done failed
+    message TEXT, created REAL, started REAL, finished REAL
+);
+CREATE INDEX IF NOT EXISTS resolve_jobs_status ON resolve_jobs(status);
 """
 
 _local = threading.local()
