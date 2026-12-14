@@ -749,15 +749,31 @@ def _resolve_worker_loop() -> None:
                   (str(getattr(e, "detail", None) or e)[:500], time.time(), job["id"]))
 
 
+def _resolve_job_subject(job: dict) -> str:
+    """The one path a failure message is actually about, so the dashboard can show "this file
+    failed" instead of just an opaque job id."""
+    try:
+        payload = json.loads(job["payload"])
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return ""
+    if job["kind"] == "stray":
+        return payload.get("path", "")
+    return payload.get("keep_path", "") or payload.get("target_path", "")
+
+
 @app.get("/api/duplicates/resolve-jobs", dependencies=[Depends(auth)])
 def resolve_job_summary():
     """Enough for the dashboard to show a persistent "resolving..." indicator without polling every
     individual job: how many are still ahead in the queue (or running), and the most recent
-    failures so a problem is never silently invisible."""
+    failures so a problem is never silently invisible. A failure stays listed here until
+    explicitly dismissed (DELETE /api/duplicates/resolve-jobs/{id}) - the group/stray it was
+    trying to resolve is untouched by the failure, so it's still sitting there to retry."""
     pending = db.q1("SELECT COUNT(*) n FROM resolve_jobs WHERE status IN ('queued','running')")["n"]
     running = db.q1("SELECT * FROM resolve_jobs WHERE status='running' ORDER BY id LIMIT 1")
-    recent_failures = db.q("SELECT id, message, finished FROM resolve_jobs WHERE status='failed' "
-                            "ORDER BY id DESC LIMIT 10")
+    recent_failures = db.q("SELECT id, kind, payload, message, finished FROM resolve_jobs "
+                            "WHERE status='failed' ORDER BY id DESC LIMIT 10")
+    for f in recent_failures:
+        f["path"] = _resolve_job_subject(f)
     return {"pending": pending, "running": running, "recent_failures": recent_failures}
 
 
@@ -767,6 +783,15 @@ def resolve_job_detail(job_id: int):
     if not job:
         raise HTTPException(404)
     return job
+
+
+@app.delete("/api/duplicates/resolve-jobs/{job_id}", dependencies=[Depends(auth)])
+def dismiss_resolve_job(job_id: int):
+    """Clears one job's row - mainly for a failed one the user has seen and acted on (retried, or
+    decided to leave alone). Never touches the group/stray it was about, only the job record."""
+    if db.ex("DELETE FROM resolve_jobs WHERE id=?", (job_id,)) == 0:
+        raise HTTPException(404)
+    return {"ok": True}
 
 
 # ------------------------------------------------------------------ stray (misplaced) episodes

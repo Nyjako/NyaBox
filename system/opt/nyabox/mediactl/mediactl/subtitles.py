@@ -137,14 +137,31 @@ def _extract_subtitle_hash(path: str, stream_index: int, timeout: int = 30) -> s
     return hashlib.sha256(out.stdout).hexdigest()
 
 
-def merge_missing_subtitles(keep_path: str, donor_path: str, timeout: int = 120) -> int:
+_MIN_COPY_MBPS = 1  # see merge_missing_subtitles - deliberately pessimistic: a genuinely slow
+# NAS/external drive, not a typical one, so this doesn't time out and fail a resolve job over
+# nothing more than a slow disk.
+
+
+def merge_missing_subtitles(keep_path: str, donor_path: str, timeout: int | None = None) -> int:
     """Copies any subtitle track from `donor_path` into `keep_path` that isn't already there, by
     content rather than by language - two different translations tagged with the same language
     both get kept, only a byte-identical track is skipped. A plain stream copy, no re-encoding of
     anything. Only runs when `keep_path` is actually an MKV; a donor track whose codec can't go
     into one unchanged is skipped. Modifies `keep_path` only once ffmpeg has produced a complete
     replacement, and raises (leaving the original file untouched) rather than ever leave a
-    half-written one in its place. Returns how many tracks were added."""
+    half-written one in its place. Returns how many tracks were added.
+
+    `timeout` defaults to scaling with `keep_path`'s size: "stream copy, no re-encoding" still
+    means reading the whole file and writing an equally-sized one back out, which on a slow NAS or
+    external drive is bounded by disk/network throughput rather than CPU - a fixed timeout sized
+    for a typical drive doesn't fit a slow one, and a timeout generous enough for a slow drive
+    would make a genuinely stuck ffmpeg process hang around needlessly long on a fast one."""
+    if timeout is None:
+        try:
+            size_mb = os.path.getsize(keep_path) / 1e6
+        except OSError:
+            size_mb = 0
+        timeout = 120 + int(size_mb / _MIN_COPY_MBPS)
     if os.path.splitext(keep_path)[1].lower() != ".mkv":
         return 0
     donor_streams = [s for s in probe_subtitle_streams(donor_path)

@@ -2290,6 +2290,39 @@ def test_merge_missing_subtitles_skips_non_mkv_keep_file(tmp_path):
     assert subtitles.merge_missing_subtitles(str(keep), str(donor)) == 0
 
 
+def test_merge_missing_subtitles_scales_timeout_with_file_size(tmp_path, monkeypatch):
+    """A plain stream copy still means reading the whole keep_path and writing an equally-sized
+    file back out - on a slow NAS/external drive that's bounded by disk/network throughput, not
+    CPU, so the default timeout must scale with the file's size rather than being a fixed value
+    sized for a typical drive."""
+    from mediactl import subtitles
+    keep = tmp_path / "keep.mkv"; keep.write_bytes(b"x")
+    donor = tmp_path / "donor.mkv"; donor.write_bytes(b"y")
+
+    real_getsize = subtitles.os.path.getsize
+    monkeypatch.setattr(subtitles.os.path, "getsize",
+                         lambda p: 300_000_000 if p == str(keep) else real_getsize(p))
+    monkeypatch.setattr(subtitles, "probe_subtitle_streams",
+                         lambda path, **k: [{"index": 2, "codec_name": "subrip"}] if path == str(donor) else [])
+    monkeypatch.setattr(subtitles, "_extract_subtitle_hash", lambda path, idx, **k: None)
+    captured = {}
+
+    class FakeResult:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        with open(cmd[-1], "wb") as f:
+            f.write(b"z")
+        return FakeResult()
+
+    monkeypatch.setattr(subtitles.subprocess, "run", fake_run)
+
+    subtitles.merge_missing_subtitles(str(keep), str(donor))
+    assert captured["timeout"] >= 120 + 300  # a ~300 MB file at the 1 MB/s floor needs well over this
+
+
 def test_resolve_moves_sidecar_subtitles_to_wherever_the_kept_content_ends_up(web_client, tmp_path):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})
@@ -2375,8 +2408,29 @@ def test_resolve_job_failure_is_visible_in_summary(web_client):
     assert job["status"] == "failed" and job["message"]
 
     summary = client.get("/api/duplicates/resolve-jobs").json()
-    assert any(f["id"] == job_id for f in summary["recent_failures"])
+    failure = next(f for f in summary["recent_failures"] if f["id"] == job_id)
+    assert failure["path"] == "/x"  # so the dashboard can say which file failed, not just a job id
     assert summary["pending"] == 0
+
+
+def test_resolve_job_failure_stays_dismissed_across_a_refresh(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    job_id = web._enqueue_resolve("group", {"group_id": 9999, "keep_path": "/x", "target_path": "/x"})
+    _wait_for_resolve_jobs(client, [job_id])
+
+    assert any(f["id"] == job_id for f in client.get("/api/duplicates/resolve-jobs").json()["recent_failures"])
+    r = client.delete(f"/api/duplicates/resolve-jobs/{job_id}")
+    assert r.status_code == 200
+    # gone for good - a fresh page load (a new GET, same as this one) never sees it again
+    assert not any(f["id"] == job_id for f in client.get("/api/duplicates/resolve-jobs").json()["recent_failures"])
+    assert client.get(f"/api/duplicates/resolve-jobs/{job_id}").status_code == 404
+
+
+def test_dismiss_resolve_job_404_for_unknown_id(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.delete("/api/duplicates/resolve-jobs/9999").status_code == 404
 
 
 def test_resolve_group_resumes_after_an_interrupted_swap(web_client, tmp_path):

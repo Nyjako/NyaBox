@@ -678,9 +678,20 @@ views.duplicates = async () => {
   function renderResolveStatus(st) {
     const box = $("#dupResolveStatus");
     if (box) {
-      box.innerHTML = st.pending
+      const pending = st.pending
         ? `<div class="row" style="margin-top:8px"><span class="small muted">Resolving ${st.pending} duplicate group(s) in the background - safe to reload or navigate away, this keeps running.</span></div>`
         : "";
+      // Stays listed (and would otherwise keep re-toasting on every reload) until explicitly
+      // dismissed - the group/stray a failed job was trying to resolve is untouched by the
+      // failure, so it's still there to retry once whatever caused it is sorted out.
+      const failures = st.recent_failures.map((f) => `
+        <div class="row" style="margin-top:4px">
+          <span class="small" style="flex:1;color:var(--bad)">${esc(f.path || "job " + f.id)}: ${esc(f.message || "failed")}</span>
+          <button class="link" data-dismissresolvefail="${f.id}">dismiss</button>
+        </div>`).join("");
+      box.innerHTML = pending + failures;
+      $$("[data-dismissresolvefail]").forEach((b) => (b.onclick = () =>
+        act(() => api(`/api/duplicates/resolve-jobs/${b.dataset.dismissresolvefail}`, { method: "DELETE" }))));
     }
     for (const f of st.recent_failures) {
       if (dupResolveFailuresSeen.has(f.id)) continue;
