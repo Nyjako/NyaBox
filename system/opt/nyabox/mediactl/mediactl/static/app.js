@@ -530,7 +530,7 @@ views.queue = () => every(3000, async () => {
 
 // ---------------------------------------------------------------- duplicates
 let dupFolderExpanded = new Set();
-const dupKindLabel = { exact: "byte-identical", name: "same name", visual: "visually similar" };
+const dupKindLabel = { folder: "same folder", exact: "byte-identical", name: "same name", visual: "visually similar" };
 
 function dupGroupHtml(g) {
   const def = g.recommended_path || g.files[0].path;
@@ -582,13 +582,38 @@ function groupDuplicatesByFolder(groups) {
     const dirs = [...new Set(g.files.map((f) => dirName(f.path)))];
     return dirs.filter((d) => !dirs.some((other) => other !== d && isAncestorOrSame(d, other)));
   });
-  groupDirs.forEach((dirs) => { for (let i = 1; i < dirs.length; i++) union(dirs[0], dirs[i]); });
+
+  // A directory that pairs with many different OTHER directories across different groups is a
+  // shared staging folder (a new episode lands there loose before being filed into its own show's
+  // folder) rather than one of a show's own handful of backup locations - a real duplicate pair/
+  // trio keeps pairing with the SAME other folder(s) every time it shows up, while a staging
+  // folder pairs with a different, unrelated folder for every different show that happens to have
+  // an unfiled episode sitting in it right now. The ancestor check above doesn't catch this: the
+  // staging folder is usually on a different mount/root entirely, a sibling rather than a literal
+  // parent directory of the real copies. Left unbridged, this is the same giant-cluster problem as
+  // the ancestor case - one shared folder transitively linking every unrelated show that passes
+  // through it.
+  const partners = new Map();
+  groupDirs.forEach((dirs) => {
+    dirs.forEach((d) => {
+      if (!partners.has(d)) partners.set(d, new Set());
+      dirs.forEach((other) => { if (other !== d) partners.get(d).add(other); });
+    });
+  });
+  const HUB_PARTNER_LIMIT = 3;
+  const isHub = (d) => (partners.get(d)?.size || 0) > HUB_PARTNER_LIMIT;
+
+  groupDirs.forEach((dirs) => {
+    const bridgeable = dirs.filter((d) => !isHub(d));
+    for (let i = 1; i < bridgeable.length; i++) union(bridgeable[0], bridgeable[i]);
+  });
 
   const byRoot = new Map();
   groups.forEach((g, i) => {
     const dirs = groupDirs[i];
     if (dirs.length < 2) return;
-    const root = find(dirs[0]);
+    const bridgeable = dirs.filter((d) => !isHub(d));
+    const root = find(bridgeable[0] ?? dirs[0]);
     if (!byRoot.has(root)) byRoot.set(root, { groups: [], dirs: new Set() });
     const c = byRoot.get(root);
     c.groups.push(g);
@@ -692,7 +717,7 @@ views.duplicates = async () => {
       <span class="muted small">${d.last_scan ? "last checked " + ago(d.last_scan) : "not checked yet"}</span>
       <button id="dupScanBtn">Scan now</button>
     </div>
-    <div class="help" style="margin-top:8px">Checks the files the library scan already found - no re-scanning of its own - for byte-identical copies, same-name/duration matches across folders, and (for anything left with no name in common) a handful of sampled frames compared directly. Also runs automatically on its own schedule (Settings → Library). Nothing here is ever deleted without you picking which copy to keep.</div>
+    <div class="help" style="margin-top:8px">Checks the files the library scan already found - no re-scanning of its own - for whole folders with the same name and file count, byte-identical copies, same-name/duration matches across folders, and (for anything left with no name in common) a handful of sampled frames compared directly. Also runs automatically on its own schedule (Settings → Library). Nothing here is ever deleted without you picking which copy to keep.</div>
     <div id="dupScanStatus"></div>
     </div>
     ${!d.groups.length ? '<div class="card"><div class="empty">No duplicates found.</div></div>' : ""}

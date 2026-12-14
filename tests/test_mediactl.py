@@ -1238,6 +1238,95 @@ def test_find_exact_duplicates_ignores_busy_files(env):
     assert dedup.find_exact_duplicates() == 0
 
 
+def test_find_folder_duplicates_matches_same_name_and_file_count(env):
+    from mediactl import db, dedup
+    (env / "backup").mkdir()
+    show, backup = env / "Show A", env / "backup" / "Show A"
+    show.mkdir(); backup.mkdir()
+    for i in (1, 2, 3):
+        a = show / f"ep{i:02d}.mkv"; a.write_bytes(b"a")
+        b = backup / f"ep{i:02d}.mkv"; b.write_bytes(b"b")  # different bytes - not an exact match
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(a), str(env)))
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(b), str(env)))
+
+    assert dedup.find_folder_duplicates() == 1
+    groups = db.q("SELECT * FROM dup_groups")
+    assert len(groups) == 1 and groups[0]["kind"] == "folder"
+    members = {r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (groups[0]["id"],))}
+    assert members == {str(p) for p in [*show.iterdir(), *backup.iterdir()]}
+
+
+def test_find_folder_duplicates_requires_same_file_count(env):
+    from mediactl import db, dedup
+    (env / "backup").mkdir()
+    show, backup = env / "Show A", env / "backup" / "Show A"
+    show.mkdir(); backup.mkdir()
+    for i in (1, 2, 3):
+        a = show / f"ep{i:02d}.mkv"; a.write_bytes(b"a")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(a), str(env)))
+    b = backup / "ep01.mkv"; b.write_bytes(b"b")  # only one file - an incomplete copy, not a match
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(b), str(env)))
+
+    assert dedup.find_folder_duplicates() == 0
+
+
+def test_find_folder_duplicates_ignores_unrelated_names(env):
+    from mediactl import db, dedup
+    show_a, show_b = env / "Show A", env / "Show B"
+    show_a.mkdir(); show_b.mkdir()
+    for i in (1, 2):
+        a = show_a / f"ep{i:02d}.mkv"; a.write_bytes(b"a")
+        b = show_b / f"ep{i:02d}.mkv"; b.write_bytes(b"b")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(a), str(env)))
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(b), str(env)))
+
+    assert dedup.find_folder_duplicates() == 0  # same file count, but unrelated names
+
+
+def test_find_folder_duplicates_ignores_ancestor_subfolder(env):
+    from mediactl import db, dedup
+    show = env / "Show A"
+    extras = show / "Extras"
+    extras.mkdir(parents=True)
+    for i in (1, 2):
+        a = show / f"ep{i:02d}.mkv"; a.write_bytes(b"a")
+        b = extras / f"bonus{i}.mkv"; b.write_bytes(b"b")
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(a), str(env)))
+        db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(b), str(env)))
+
+    assert dedup.find_folder_duplicates() == 0  # Extras is a subfolder of Show A, not a copy of it
+
+
+def test_find_folder_duplicates_merges_three_matching_folders(env):
+    from mediactl import db, dedup
+    dirs = [env / f"loc{i}" / "Show A" for i in range(3)]
+    for d in dirs:
+        d.mkdir(parents=True)
+        for ep in (1, 2):
+            p = d / f"ep{ep:02d}.mkv"; p.write_bytes(b"x")
+            db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(p), str(env)))
+
+    assert dedup.find_folder_duplicates() == 1
+    members = {r["path"] for r in db.q("SELECT path FROM dup_members")}
+    assert members == {str(p) for d in dirs for p in d.iterdir()}
+
+
+def test_run_dedup_scan_excludes_folder_matches_from_later_passes(env, monkeypatch):
+    from mediactl import db, dedup
+    calls = []
+    monkeypatch.setattr(dedup, "find_exact_duplicates", lambda *a, exclude=None, **k: (calls.append(exclude), 0)[1])
+    (env / "backup").mkdir()
+    show, backup = env / "Show A", env / "backup" / "Show A"
+    show.mkdir(); backup.mkdir()
+    a = show / "ep01.mkv"; a.write_bytes(b"a")
+    b = backup / "ep01.mkv"; b.write_bytes(b"b")
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(a), str(env)))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(b), str(env)))
+
+    dedup.run_dedup_scan(db.get_settings())
+    assert calls == [{str(a), str(b)}]  # the folder match already covered both files
+
+
 def test_dismissed_duplicate_group_not_resurfaced(env):
     from mediactl import db, dedup
     a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
@@ -1258,12 +1347,12 @@ def test_run_dedup_scan_disabled_at_zero_interval(env):
     settings = db.set_settings({"dedup_scan_interval_hours": 0})
 
     stats = dedup.run_dedup_scan(settings)
-    assert "exact" not in stats and "name" not in stats
+    assert "exact" not in stats and "name" not in stats and "folder" not in stats
     assert db.q("SELECT * FROM dup_groups") == []
     assert db.get_state("last_dedup_scan") == stats["finished"]
 
 
-def test_run_dedup_scan_runs_all_three_passes_when_enabled(env):
+def test_run_dedup_scan_runs_all_four_passes_when_enabled(env):
     from mediactl import db, dedup
     a = env / "a.mkv"; a.write_bytes(b"x" * 1000)
     b = env / "b.mkv"; b.write_bytes(b"x" * 1000)
@@ -1271,6 +1360,7 @@ def test_run_dedup_scan_runs_all_three_passes_when_enabled(env):
     db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(b), str(env), 1000))
 
     stats = dedup.run_dedup_scan(db.get_settings())
+    assert stats["folder"] == 0  # both files are in the same directory - nothing for it to compare
     assert stats["exact"] == 1 and stats["name"] == 0  # byte-identical already covers this pair
     assert stats["visual"] == 0  # no duration on these rows, so nothing for it to even cluster
 

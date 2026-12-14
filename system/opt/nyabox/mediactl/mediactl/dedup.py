@@ -1,6 +1,9 @@
 """Finds duplicate copies of the same video across all library folders.
 
-Three signals:
+Four signals, cheapest first - each later one only looks at files the earlier ones didn't already
+cover (see run_dedup_scan):
+  * folder: two folders anywhere in the library with the same normalized name and the same number
+    of files - presumed to be one show backed up in a second place without even opening a file
   * exact: byte-identical files (hash files that collide on size, flag the ones that collide on
     hash too)
   * name: same normalized title + close enough duration, anywhere in the library (different
@@ -8,7 +11,7 @@ Three signals:
     byte-identical
   * visual: files with no usable name match but a close enough duration get a handful of sampled
     frames compared with ffmpeg's own SSIM filter - the slowest, most expensive check, so it only
-    runs on whatever's left after the cheaper two have already claimed their matches, and skips
+    runs on whatever's left after the cheaper three have already claimed their matches, and skips
     any duration cluster too large to be worth comparing pairwise (see _MAX_VISUAL_CLUSTER)
 
 Runs on its own schedule (dedup_scan_interval_hours), separate from the regular library scan:
@@ -118,12 +121,82 @@ def _record_group(kind: str, paths: list[str], confidence: float | None = None) 
     return True
 
 
-def find_exact_duplicates(progress: Callable[[int, int], None] | None = None) -> int:
+def _is_ancestor_or_same(a: str, b: str) -> bool:
+    return a == b or b.startswith(a + "/") or a.startswith(b + "/")
+
+
+def find_folder_duplicates(progress: Callable[[int, int], None] | None = None) -> int:
+    """Whole-folder duplicates: two folders anywhere in the library with the same normalized name
+    and exactly the same number of files are presumed to be the same show backed up in a second
+    (or third) place - cheaper and far more robust than per-episode name/duration/visual matching
+    for a library organized as one folder per show, and runs first so the slower per-file passes
+    can skip everything it already covers (see run_dedup_scan). Like every other pass here, this
+    only ever produces a suggestion a human reviews before anything is moved or deleted - a
+    same-named folder that happens to have the same episode count by coincidence just means one
+    unnecessary group to dismiss, never a wrong file silently acted on."""
+    busy = _busy_paths()
+    by_dir: dict[str, list[str]] = {}
+    for r in db.q("SELECT path FROM files"):
+        if r["path"] in busy:
+            continue
+        by_dir.setdefault(os.path.dirname(r["path"]), []).append(r["path"])
+
+    by_name: dict[str, list[str]] = {}
+    for d in by_dir:
+        key = normalize_name(d)
+        if len(key) >= 3:
+            by_name.setdefault(key, []).append(d)
+
+    if progress:
+        progress(0, len(by_name))
+    found = 0
+    for checked, candidates in enumerate(by_name.values(), 1):
+        if progress and checked % 5 == 0:
+            progress(checked, len(by_name))
+        # Folders nested inside one another (a show's own "Extras" subfolder, say) never count as
+        # a second copy of their own parent.
+        candidates = [d for d in candidates
+                      if not any(other != d and _is_ancestor_or_same(d, other) for other in candidates)]
+        if len(candidates) < 2:
+            continue
+        parent = list(range(len(candidates)))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        for i in range(len(candidates)):
+            for j in range(i + 1, len(candidates)):
+                if len(by_dir[candidates[i]]) == len(by_dir[candidates[j]]):
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+        components: dict[int, list[int]] = {}
+        for idx in range(len(candidates)):
+            components.setdefault(find(idx), []).append(idx)
+        for members in components.values():
+            if len(members) < 2:
+                continue
+            paths = [p for idx in members for p in by_dir[candidates[idx]]]
+            if _record_group("folder", paths):
+                found += 1
+    if progress:
+        progress(len(by_name), len(by_name))
+    return found
+
+
+def find_exact_duplicates(progress: Callable[[int, int], None] | None = None,
+                           exclude: set[str] | None = None) -> int:
     """Group files already in the library (the regular scan's results - this never walks the
     filesystem or re-probes anything itself) by size (cheap), hash the ones that collide, and
-    record any that come out byte-identical. Returns how many groups were found."""
+    record any that come out byte-identical. Returns how many groups were found. `exclude` is
+    normally whatever find_folder_duplicates already matched this scan - no point re-hashing a
+    whole folder's files to confirm something a folder-level match already settled."""
     busy = _busy_paths()
-    rows = [r for r in db.q("SELECT path, size, content_hash FROM files") if r["path"] not in busy and r["size"]]
+    exclude = exclude or set()
+    rows = [r for r in db.q("SELECT path, size, content_hash FROM files")
+            if r["path"] not in busy and r["path"] not in exclude and r["size"]]
     by_size: dict[int, list[dict]] = {}
     for r in rows:
         by_size.setdefault(r["size"], []).append(r)
@@ -161,14 +234,18 @@ _DURATION_TOLERANCE_PCT = 0.02
 _DURATION_TOLERANCE_FLOOR_S = 3.0
 
 
-def find_name_duplicates(progress: Callable[[int, int], None] | None = None) -> int:
+def find_name_duplicates(progress: Callable[[int, int], None] | None = None,
+                          exclude: set[str] | None = None) -> int:
     """Group files with the same normalized name anywhere in the library, split into clusters
     whose durations are all close to their neighbour's (catches different-quality copies of the
     same episode/movie; requiring duration closeness on top of the name match is what keeps two
     unrelated files that happen to share a generic title from being flagged). Pure in-memory over
-    what the regular scan already found - no filesystem access of its own."""
+    what the regular scan already found - no filesystem access of its own. `exclude` is normally
+    whatever find_folder_duplicates already matched this scan."""
     busy = _busy_paths()
-    rows = [r for r in db.q("SELECT path, duration FROM files") if r["path"] not in busy and r["duration"]]
+    exclude = exclude or set()
+    rows = [r for r in db.q("SELECT path, duration FROM files")
+            if r["path"] not in busy and r["path"] not in exclude and r["duration"]]
     if progress:
         progress(0, len(rows))
     by_key: dict[str, list[dict]] = {}
@@ -371,9 +448,13 @@ def run_dedup_scan(settings: dict | None = None, force: bool = False) -> dict:
         def report(stage: str, checked: int, total: int) -> None:
             db.set_state("dedup_scan", {"running": True, "stage": stage, "checked": checked, "total": total})
 
+        db.set_state("dedup_scan", {"running": True, "stage": "folder", "checked": 0, "total": 0})
+        stats["folder"] = find_folder_duplicates(lambda c, t: report("folder", c, t))
+        covered = {r["path"] for r in db.q("SELECT path FROM dup_members")}
+
         db.set_state("dedup_scan", {"running": True, "stage": "exact", "checked": 0, "total": 0})
-        stats["exact"] = find_exact_duplicates(lambda c, t: report("exact", c, t))
-        stats["name"] = find_name_duplicates(lambda c, t: report("name", c, t))
+        stats["exact"] = find_exact_duplicates(lambda c, t: report("exact", c, t), exclude=covered)
+        stats["name"] = find_name_duplicates(lambda c, t: report("name", c, t), exclude=covered)
         covered = {r["path"] for r in db.q("SELECT path FROM dup_members")}
         threshold = settings.get("dedup_similarity_threshold", VISUAL_SIMILARITY_THRESHOLD)
         stats["visual"] = find_visual_duplicates(exclude=covered, threshold=threshold,
