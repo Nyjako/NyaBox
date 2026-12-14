@@ -207,7 +207,7 @@ def _wait_for_resolve_jobs(client, job_ids, timeout=5):
     deadline = time.time() + timeout
     while True:
         jobs = [client.get(f"/api/duplicates/resolve-jobs/{jid}").json() for jid in job_ids]
-        if all(j["status"] in ("done", "failed") for j in jobs):
+        if all(j["status"] in ("done", "failed", "canceled") for j in jobs):
             return jobs
         if time.time() > deadline:
             raise AssertionError(f"resolve job(s) {job_ids} did not finish in time: {jobs}")
@@ -2381,7 +2381,7 @@ def test_resolve_jobs_run_one_at_a_time(web_client, tmp_path, monkeypatch):
     concurrent = []
     lock = threading.Lock()
 
-    def fake_resolve(group_id, keep_path, target_path):
+    def fake_resolve(group_id, keep_path, target_path, **_kwargs):
         with lock:
             concurrent.append(1)
             peak = len(concurrent)
@@ -2469,6 +2469,251 @@ def test_resolve_group_resumes_after_an_interrupted_swap(web_client, tmp_path):
     assert web.db.q1("SELECT * FROM files WHERE path=?", (str(keep),)) is None
     assert web.db.q1("SELECT * FROM files WHERE path=?", (str(target),)) is not None
     assert web.db.q("SELECT * FROM dup_groups") == []
+
+
+def test_resolve_group_cancel_mid_run_reverts_already_trashed_members(web_client, tmp_path):
+    """A cancel noticed between members must undo everything the job had already done (here: two
+    members already trashed) and leave the group itself alone - still there to retry, exactly as
+    if the resolve had never been clicked."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    keep = tmp_path / "keep.mkv"; keep.write_bytes(b"keep")
+    other1 = tmp_path / "other1.mkv"; other1.write_bytes(b"other1")
+    other2 = tmp_path / "other2.mkv"; other2.write_bytes(b"other2")
+    for p in (keep, other1, other2):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    for p in (keep, other1, other2):
+        web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(p)))
+
+    calls = {"n": 0}
+
+    def cancel_after_one_member():
+        calls["n"] += 1
+        return calls["n"] > 2  # top-level checkpoint, then one member processed, then cancel
+
+    with pytest.raises(web.ResolveCanceled) as exc:
+        web._resolve_group(gid, str(keep), str(keep), cancel_check=cancel_after_one_member)
+    assert exc.value.unrecoverable == []  # keep_originals_days>0 by default - everything trashed is recoverable
+
+    assert other1.exists() and other1.read_bytes() == b"other1"
+    assert other2.exists() and other2.read_bytes() == b"other2"
+    assert keep.exists() and keep.read_bytes() == b"keep"
+    assert web.db.q("SELECT * FROM trash") == []  # nothing left behind in the trash
+    assert web.db.q1("SELECT * FROM dup_groups WHERE id=?", (gid,)) is not None
+    assert len(web.db.q("SELECT * FROM dup_members WHERE group_id=?", (gid,))) == 3
+    for p in (keep, other1, other2):
+        assert web.db.q1("SELECT * FROM files WHERE path=?", (str(p),)) is not None
+
+
+def test_resolve_group_cancel_mid_run_restores_swapped_keep_path(web_client, tmp_path):
+    """Covers the other kind of change a cancel has to undo: keep_path having already been moved
+    to a different target_path (the "move the better copy into the other copy's spot" case)."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    keep = tmp_path / "keep.mkv"; keep.write_bytes(b"kept content")
+    target = tmp_path / "target.mkv"; target.write_bytes(b"target content")
+    for p in (keep, target):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('name', 0)")
+    for p in (keep, target):
+        web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(p)))
+
+    calls = {"n": 0}
+
+    def cancel_after_swap():
+        calls["n"] += 1
+        return calls["n"] > 1  # false for the top-level checkpoint (before the swap), true after it
+
+    with pytest.raises(web.ResolveCanceled):
+        web._resolve_group(gid, str(keep), str(target), cancel_check=cancel_after_swap)
+
+    assert keep.read_bytes() == b"kept content"
+    assert target.read_bytes() == b"target content"
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(keep),)) is not None
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(target),)) is not None
+    assert web.db.q("SELECT * FROM trash") == []
+
+
+def test_move_stray_cancel_before_anything_happens(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    home = tmp_path / "Show A"; home.mkdir()
+    stray_path = tmp_path / "staging" / "Show A - 05.mkv"
+    stray_path.parent.mkdir(); stray_path.write_bytes(b"x")
+
+    with pytest.raises(web.ResolveCanceled):
+        web._move_stray(str(stray_path), str(home), cancel_check=lambda: True)
+    assert stray_path.exists()
+    assert not (home / "Show A - 05.mkv").exists()
+
+
+def test_move_stray_cancel_after_move_reverts_it(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    home = tmp_path / "Show A"; home.mkdir()
+    stray_path = tmp_path / "staging" / "Show A - 05.mkv"
+    stray_path.parent.mkdir(); stray_path.write_bytes(b"x")
+
+    calls = {"n": 0}
+
+    def cancel_after_move():
+        calls["n"] += 1
+        return calls["n"] > 1  # false before the move, true right after it
+
+    with pytest.raises(web.ResolveCanceled):
+        web._move_stray(str(stray_path), str(home), cancel_check=cancel_after_move)
+    assert stray_path.exists()
+    assert not (home / "Show A - 05.mkv").exists()
+
+
+def test_cancel_queued_resolve_job_is_immediate(web_client, monkeypatch):
+    """A job that hasn't started yet has nothing to roll back - canceling it is a plain status
+    flip, and the worker loop (which only ever picks up status='queued' jobs) then skips it."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_resolve(*_a, **_k):
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(web, "_resolve_group", blocking_resolve)
+    job1 = web._enqueue_resolve("group", {"group_id": 1, "keep_path": "a", "target_path": "a"})
+    job2 = web._enqueue_resolve("group", {"group_id": 2, "keep_path": "b", "target_path": "b"})
+    assert started.wait(2)  # job1 now running, holding the only worker thread
+    assert web.db.q1("SELECT status FROM resolve_jobs WHERE id=?", (job2,))["status"] == "queued"
+
+    r = client.post(f"/api/duplicates/resolve-jobs/{job2}/cancel")
+    assert r.status_code == 200
+    row = web.db.q1("SELECT * FROM resolve_jobs WHERE id=?", (job2,))
+    assert row["status"] == "canceled" and row["message"] == "canceled before it started"
+
+    release.set()
+    _wait_for_resolve_jobs(client, [job1])
+
+
+def test_cancel_running_resolve_job_reverts_and_finishes_as_canceled(web_client, tmp_path, monkeypatch):
+    """End-to-end: cancel a job that's actually running (via the real worker thread and the real
+    _resolve_group/_is_canceling plumbing, not a stand-in), and confirm it lands as 'canceled'
+    with the file-system state put back the way it started."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    keep = tmp_path / "keep.mkv"; keep.write_bytes(b"keep")
+    other1 = tmp_path / "other1.mkv"; other1.write_bytes(b"other1")
+    other2 = tmp_path / "other2.mkv"; other2.write_bytes(b"other2")
+    for p in (keep, other1, other2):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    for p in (keep, other1, other2):
+        web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(p)))
+
+    calls = {"n": 0}
+    reached = threading.Event()
+    release = threading.Event()
+    real_is_canceling = web._is_canceling
+
+    def spying_is_canceling(job_id):
+        calls["n"] += 1
+        if calls["n"] == 3:  # top-level checkpoint, one member done, now about to start the next
+            reached.set()
+            release.wait(5)
+        return real_is_canceling(job_id)
+
+    monkeypatch.setattr(web, "_is_canceling", spying_is_canceling)
+
+    r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(keep), "target_path": str(keep)})
+    job_id = r.json()["job_id"]
+    assert reached.wait(5)
+    assert web.db.q1("SELECT status FROM resolve_jobs WHERE id=?", (job_id,))["status"] == "running"
+
+    cr = client.post(f"/api/duplicates/resolve-jobs/{job_id}/cancel")
+    assert cr.status_code == 200
+    assert web.db.q1("SELECT status FROM resolve_jobs WHERE id=?", (job_id,))["status"] == "canceling"
+    release.set()
+
+    job = _wait_for_resolve_jobs(client, [job_id])[0]
+    assert job["status"] == "canceled"
+    assert "reverted" in job["message"]
+    assert other1.exists() and other1.read_bytes() == b"other1"
+    assert other2.exists() and other2.read_bytes() == b"other2"
+    assert keep.exists() and keep.read_bytes() == b"keep"
+    assert web.db.q("SELECT * FROM trash") == []
+    assert web.db.q1("SELECT * FROM dup_groups WHERE id=?", (gid,)) is not None
+
+
+def test_cancel_resolve_job_404_for_unknown_id(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.post("/api/duplicates/resolve-jobs/9999/cancel").status_code == 404
+
+
+def test_cancel_resolve_job_409_once_already_finished(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    job_id = web._enqueue_resolve("group", {"group_id": 9999, "keep_path": "/x", "target_path": "/x"})
+    _wait_for_resolve_jobs(client, [job_id])  # fails - group doesn't exist
+    assert client.post(f"/api/duplicates/resolve-jobs/{job_id}/cancel").status_code == 409
+
+
+def test_dismiss_resolve_job_refuses_while_still_active(web_client, monkeypatch):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    release = threading.Event()
+    monkeypatch.setattr(web, "_resolve_group", lambda *a, **k: release.wait(5))
+    job_id = web._enqueue_resolve("group", {"group_id": 1, "keep_path": "a", "target_path": "a"})
+
+    deadline = time.time() + 2
+    while web.db.q1("SELECT status FROM resolve_jobs WHERE id=?", (job_id,))["status"] != "running":
+        assert time.time() < deadline
+        time.sleep(0.02)
+
+    assert client.delete(f"/api/duplicates/resolve-jobs/{job_id}").status_code == 409
+    release.set()
+    _wait_for_resolve_jobs(client, [job_id])
+
+
+def test_dismiss_all_resolve_issues_clears_canceled_too(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    failed = web._enqueue_resolve("group", {"group_id": 9999, "keep_path": "/x", "target_path": "/x"})
+    canceled = web._enqueue_resolve("group", {"group_id": 8888, "keep_path": "/y", "target_path": "/y"})
+    client.post(f"/api/duplicates/resolve-jobs/{canceled}/cancel")  # still queued - immediate
+    _wait_for_resolve_jobs(client, [failed, canceled])
+
+    summary = client.get("/api/duplicates/resolve-jobs").json()
+    assert any(f["id"] == failed for f in summary["recent_failures"])
+    assert any(c["id"] == canceled for c in summary["recent_canceled"])
+
+    r = client.delete("/api/duplicates/resolve-jobs")
+    assert r.status_code == 200 and r.json()["dismissed"] == 2
+    summary = client.get("/api/duplicates/resolve-jobs").json()
+    assert summary["recent_failures"] == [] and summary["recent_canceled"] == []
+
+
+def test_resolve_job_summary_lists_active_jobs_with_step_and_group_id(web_client, monkeypatch):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocking_resolve(group_id, keep_path, target_path, job_id=None, **_k):
+        web._set_resolve_step(job_id, "working on it")
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(web, "_resolve_group", blocking_resolve)
+    job_id = web._enqueue_resolve("group", {"group_id": 42, "keep_path": "a", "target_path": "a"})
+    assert started.wait(2)
+
+    summary = client.get("/api/duplicates/resolve-jobs").json()
+    active = next(j for j in summary["active"] if j["id"] == job_id)
+    assert active["kind"] == "group" and active["group_id"] == 42
+    assert active["status"] == "running" and active["step"] == "working on it"
+
+    release.set()
+    _wait_for_resolve_jobs(client, [job_id])
 
 
 def test_duplicates_dismiss(web_client, tmp_path):

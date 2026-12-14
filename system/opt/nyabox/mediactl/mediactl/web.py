@@ -105,10 +105,14 @@ def _init_jellyfin():
 @asynccontextmanager
 async def lifespan(_app):
     db.conn()
-    # A resolve job left 'running' means the process died mid-job (crash, restart) rather than
-    # ever finishing - back to the queue so _resolve_worker_loop picks it up again, same as
-    # worker.py does for encode jobs left 'running' by a crash.
-    db.ex("UPDATE resolve_jobs SET status='queued' WHERE status='running'")
+    # A resolve job left 'running' (or 'canceling' - a cancel request came in, but the process
+    # died before the job noticed it and rolled back) means the process died mid-job rather than
+    # ever finishing - back to the queue so _resolve_worker_loop picks it up again and runs it to
+    # completion, same as worker.py does for encode jobs left 'running' by a crash. The job's own
+    # file operations are written to tolerate being resumed from scratch like this (see
+    # _resolve_group/_move_stray's "already moved by a previous attempt" checks), so simply
+    # finishing the job is a safe fallback for a crash during the rare cancel-and-undo window.
+    db.ex("UPDATE resolve_jobs SET status='queued' WHERE status IN ('running','canceling')")
     threading.Thread(target=_init_qbit, daemon=True).start()
     threading.Thread(target=_init_jellyfin, daemon=True).start()
     threading.Thread(target=_resolve_worker_loop, daemon=True).start()
@@ -624,13 +628,74 @@ def duplicate_scan_status():
     return db.get_state("dedup_scan", {})
 
 
-def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
+class ResolveCanceled(Exception):
+    """Raised from inside _resolve_group/_move_stray once a cancel request is noticed and the
+    rollback of whatever that job had already done has run. `unrecoverable` lists any member
+    that could not be put back (its original was permanently deleted rather than trashed, because
+    keep_originals_days is 0) - the rest of the rollback still happens, this is just surfaced in
+    the job's final message so it's never silently incomplete. `errors` lists any individual
+    rollback step that itself raised, for the same reason."""
+
+    def __init__(self, unrecoverable: list[str] | None = None, errors: list[str] | None = None):
+        super().__init__("canceled")
+        self.unrecoverable = unrecoverable or []
+        self.errors = errors or []
+
+
+def _set_resolve_step(job_id: int | None, text: str) -> None:
+    if job_id is not None:
+        db.ex("UPDATE resolve_jobs SET step=? WHERE id=?", (text, job_id))
+
+
+def _is_canceling(job_id: int | None) -> bool:
+    if job_id is None:
+        return False
+    row = db.q1("SELECT status FROM resolve_jobs WHERE id=?", (job_id,))
+    return bool(row) and row["status"] == "canceling"
+
+
+def _trash_undo(trashed_path: str | None, unrecoverable: list[str], original_path: str, undo: list) -> None:
+    """Called right after move_to_trash(original_path, ...) returns `trashed_path`. Queues an
+    undo step that restores it if it's recoverable (trashed, not permanently deleted outright -
+    see move_to_trash's own keep_originals_days<=0 branch)."""
+    if not trashed_path:
+        unrecoverable.append(original_path)
+        return
+    row = db.q1("SELECT id FROM trash WHERE trash_path=?", (trashed_path,))
+    if not row:
+        unrecoverable.append(original_path)
+        return
+    undo.append(lambda tid=row["id"]: restore_from_trash(tid))
+
+
+def _rollback(undo: list) -> list[str]:
+    """Undoes a job's completed steps in reverse order, best-effort - one step failing to undo
+    (e.g. the disk filled up, or something external already moved a file back) must never stop the
+    rest of the rollback from still trying."""
+    errors = []
+    for step in reversed(undo):
+        try:
+            step()
+        except Exception as e:  # noqa: BLE001 - one bad rollback step must never abort the rest
+            log.exception("resolve-job rollback step failed")
+            errors.append(str(e)[:200])
+    return errors
+
+
+def _resolve_group(group_id: int, keep_path: str, target_path: str,
+                    job_id: int | None = None, cancel_check=None) -> None:
     """Keeps `keep_path`'s content at `target_path` (moving it there first if they differ) and
     trashes every other member of the group - carrying subtitles along rather than leaving them
     behind: each discarded member's embedded MKV subtitle tracks are merged into the kept file
     first (skipping any that are already there, byte-for-byte), and every member's external
     sidecar subtitle file follows its content to wherever it ends up. Shared by the single-group
-    and group-of-groups (folder-pair) resolve endpoints below."""
+    and group-of-groups (folder-pair) resolve endpoints below.
+
+    `cancel_check`, if given, is polled between members (the natural checkpoint: each one is
+    either fully processed or not touched at all) and raises ResolveCanceled, after undoing every
+    completed step, the moment it reports a cancel request. Merging subtitle tracks is never
+    undone - it only ever *adds* tracks to the kept file via a stream copy, never removing or
+    overwriting anything, so there's nothing destructive about it to roll back."""
     members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (group_id,))]
     if not members:
         raise HTTPException(404)
@@ -649,6 +714,15 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
         raise HTTPException(409, f"{names} queued or encoding right now - try again once that's done")
 
     settings = db.get_settings()
+    undo: list = []
+    unrecoverable: list[str] = []
+
+    def checkpoint() -> None:
+        if cancel_check and cancel_check():
+            errors = _rollback(undo)
+            raise ResolveCanceled(list(unrecoverable), errors)
+
+    checkpoint()
     if target_path != keep_path:
         if os.path.exists(keep_path):
             # Whatever currently sits AT target_path is itself a member being discarded in favor
@@ -660,13 +734,19 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
             # files row (UNIQUE constraint on path). Its own sidecar subtitle, unlike keep_path's,
             # needs no relocating: target_path's directory IS the final destination, so it's
             # already exactly where it belongs.
+            _set_resolve_step(job_id, f"merging subtitles from {os.path.basename(target_path)}")
             merge_missing_subtitles(keep_path, target_path)
-            move_to_trash(target_path, settings)
+            _set_resolve_step(job_id, f"moving {os.path.basename(target_path)} to kept originals")
+            trashed = move_to_trash(target_path, settings)
+            _trash_undo(trashed, unrecoverable, target_path, undo)
             db.ex("DELETE FROM files WHERE path=?", (target_path,))
 
             os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            relocate_subtitles(keep_path, target_path)
+            _set_resolve_step(job_id, f"relocating subtitles for {os.path.basename(keep_path)}")
+            relocate_subtitles(keep_path, target_path, undo)
+            _set_resolve_step(job_id, f"moving {os.path.basename(keep_path)}")
             shutil.move(keep_path, target_path)
+            undo.append(lambda kp=keep_path, tp=target_path: shutil.move(tp, kp))
         # else: keep_path is already gone, meaning this swap already completed in a previous
         # attempt at this same job (e.g. the process was interrupted right after the move, before
         # it could update the files/dup_* rows below) - this job runs on a background queue
@@ -674,38 +754,57 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str) -> None:
         # trying to re-move a file that isn't there anymore costs nothing and closes the one gap
         # that would otherwise remain.
         db.ex("UPDATE files SET path=? WHERE path=?", (target_path, keep_path))
+        undo.append(lambda kp=keep_path, tp=target_path: db.ex("UPDATE files SET path=? WHERE path=?", (kp, tp)))
     for p in members:
         if p in (keep_path, target_path):
             continue
+        checkpoint()
         if os.path.exists(p):
+            _set_resolve_step(job_id, f"merging subtitles from {os.path.basename(p)}")
             merge_missing_subtitles(target_path, p)
-            relocate_subtitles(p, target_path)
-            move_to_trash(p, settings)
+            _set_resolve_step(job_id, f"relocating subtitles for {os.path.basename(p)}")
+            relocate_subtitles(p, target_path, undo)
+            _set_resolve_step(job_id, f"moving {os.path.basename(p)} to kept originals")
+            trashed = move_to_trash(p, settings)
+            _trash_undo(trashed, unrecoverable, p, undo)
         db.ex("DELETE FROM files WHERE path=?", (p,))
+    checkpoint()
+    _set_resolve_step(job_id, "cleaning up")
     db.ex("DELETE FROM dup_members WHERE group_id=?", (group_id,))
     db.ex("DELETE FROM dup_groups WHERE id=?", (group_id,))
 
 
-def _move_stray(path: str, home_dir: str) -> None:
+def _move_stray(path: str, home_dir: str, job_id: int | None = None, cancel_check=None) -> None:
     """Moves a single misplaced file into its established home folder. Simpler than
     _resolve_group: there's nothing at the destination to compare quality against or merge
     subtitles with, since a stray isn't a duplicate of anything - just its own sidecar subtitle
-    (if any) following it to the new folder."""
+    (if any) following it to the new folder. There's only one real step, so `cancel_check` is
+    only ever meaningful right before it (nothing has happened yet to undo) or right after
+    (undoing the one move just made)."""
     if path in busy_paths():
         # Same reasoning as _resolve_group's own check: this file could have been queued for
         # encoding sometime between the scan that flagged it and this job actually running.
         raise ValueError(f"{os.path.basename(path)} is queued or encoding right now - try again once that's done")
+    if cancel_check and cancel_check():
+        raise ResolveCanceled()
     dest = os.path.join(home_dir, os.path.basename(path))
+    undo: list = []
     if os.path.exists(path):
         if os.path.exists(dest):
             raise ValueError(f"{os.path.basename(path)} already exists at the destination")
         os.makedirs(home_dir, exist_ok=True)
-        relocate_subtitles(path, dest)
+        _set_resolve_step(job_id, f"relocating subtitles for {os.path.basename(path)}")
+        relocate_subtitles(path, dest, undo)
+        _set_resolve_step(job_id, f"moving {os.path.basename(path)}")
         shutil.move(path, dest)
+        undo.append(lambda p=path, d=dest: shutil.move(d, p))
     elif not os.path.exists(dest):
         raise ValueError(f"{path} no longer exists")
     # else: already moved by a previous, interrupted attempt at this same job - just finish the
     # bookkeeping below rather than trying to re-move a file that isn't there anymore.
+    if cancel_check and cancel_check():
+        errors = _rollback(undo)
+        raise ResolveCanceled(errors=errors)
     db.ex("UPDATE files SET path=? WHERE path=?", (dest, path))
     db.ex("DELETE FROM stray_files WHERE path=?", (path,))
 
@@ -717,10 +816,15 @@ def _enqueue_resolve(kind: str, payload: dict) -> int:
 
 def _run_resolve_job(job: dict) -> None:
     payload = json.loads(job["payload"])
+
+    def cancel_check() -> bool:
+        return _is_canceling(job["id"])
+
     if job["kind"] == "group":
-        _resolve_group(payload["group_id"], payload["keep_path"], payload["target_path"])
+        _resolve_group(payload["group_id"], payload["keep_path"], payload["target_path"],
+                        job_id=job["id"], cancel_check=cancel_check)
     elif job["kind"] == "stray":
-        _move_stray(payload["path"], payload["home_dir"])
+        _move_stray(payload["path"], payload["home_dir"], job_id=job["id"], cancel_check=cancel_check)
     else:
         raise ValueError(f"unknown resolve job kind {job['kind']!r}")
 
@@ -739,10 +843,20 @@ def _resolve_worker_loop() -> None:
         if not job:
             time.sleep(0.2)
             continue
-        db.ex("UPDATE resolve_jobs SET status='running', started=? WHERE id=?", (time.time(), job["id"]))
+        db.ex("UPDATE resolve_jobs SET status='running', started=?, step=NULL WHERE id=?", (time.time(), job["id"]))
         try:
             _run_resolve_job(job)
             db.ex("UPDATE resolve_jobs SET status='done', finished=? WHERE id=?", (time.time(), job["id"]))
+        except ResolveCanceled as e:
+            msg = "canceled - all changes reverted"
+            if e.unrecoverable:
+                names = ", ".join(os.path.basename(p) for p in e.unrecoverable)
+                msg = (f"canceled, but {names} had already been permanently deleted (originals "
+                       "aren't kept on this server) and could not be restored")
+            if e.errors:
+                msg += f" - {len(e.errors)} revert step(s) failed, check the server log"
+            db.ex("UPDATE resolve_jobs SET status='canceled', message=?, finished=? WHERE id=?",
+                  (msg[:500], time.time(), job["id"]))
         except Exception as e:  # noqa: BLE001 - one bad job must never kill this loop
             log.exception("resolve job %s failed", job["id"])
             db.ex("UPDATE resolve_jobs SET status='failed', message=?, finished=? WHERE id=?",
@@ -763,26 +877,40 @@ def _resolve_job_subject(job: dict) -> str:
 
 @app.get("/api/duplicates/resolve-jobs", dependencies=[Depends(auth)])
 def resolve_job_summary():
-    """Enough for the dashboard to show a persistent "resolving..." indicator without polling every
-    individual job: how many are still ahead in the queue (or running), and the most recent
-    failures so a problem is never silently invisible. A failure stays listed here until
-    explicitly dismissed (DELETE /api/duplicates/resolve-jobs/{id}) - the group/stray it was
-    trying to resolve is untouched by the failure, so it's still sitting there to retry."""
-    pending = db.q1("SELECT COUNT(*) n FROM resolve_jobs WHERE status IN ('queued','running')")["n"]
-    running = db.q1("SELECT * FROM resolve_jobs WHERE status='running' ORDER BY id LIMIT 1")
+    """Enough for the dashboard to show a persistent "resolving..." indicator, and the progress of
+    each individual group/stray it's working through, without polling every job one by one:
+    every job still queued/running/being-canceled (with its current step, and - for a "group" job
+    - the group it belongs to, so the dashboard can match it back up to what's on screen), plus the
+    most recent failures and cancellations so neither is ever silently invisible. Either stays
+    listed here until explicitly dismissed (DELETE /api/duplicates/resolve-jobs/{id}) - the
+    group/stray a failed or canceled job was about is untouched (a cancellation actively reverts
+    anything it had already done), so it's still sitting there to retry."""
+    active_rows = db.q("SELECT * FROM resolve_jobs WHERE status IN ('queued','running','canceling') ORDER BY id")
+    active = []
+    for j in active_rows:
+        payload = json.loads(j["payload"])
+        active.append({"id": j["id"], "kind": j["kind"], "status": j["status"], "step": j["step"],
+                        "group_id": payload.get("group_id"), "path": _resolve_job_subject(j)})
     recent_failures = db.q("SELECT id, kind, payload, message, finished FROM resolve_jobs "
                             "WHERE status='failed' ORDER BY id DESC LIMIT 10")
     for f in recent_failures:
         f["path"] = _resolve_job_subject(f)
-    return {"pending": pending, "running": running, "recent_failures": recent_failures}
+    recent_canceled = db.q("SELECT id, kind, payload, message, finished FROM resolve_jobs "
+                            "WHERE status='canceled' ORDER BY id DESC LIMIT 10")
+    for c in recent_canceled:
+        c["path"] = _resolve_job_subject(c)
+        c["group_id"] = json.loads(c["payload"]).get("group_id")
+    return {"pending": len(active), "active": active,
+            "recent_failures": recent_failures, "recent_canceled": recent_canceled}
 
 
 @app.delete("/api/duplicates/resolve-jobs", dependencies=[Depends(auth)])
-def dismiss_all_resolve_failures():
-    """Clears every failed job's row in one go - same as dismissing each one individually, just
-    for when there's a pile of them. Only ever touches status='failed' rows: a queued or running
-    job is never affected, so this can't accidentally cancel anything in progress."""
-    n = db.ex("DELETE FROM resolve_jobs WHERE status='failed'")
+def dismiss_all_resolve_issues():
+    """Clears every failed or canceled job's row in one go - same as dismissing each one
+    individually, just for when there's a pile of them. Only ever touches rows already in one of
+    those terminal states: a queued or running job is never affected, so this can't accidentally
+    cancel anything in progress."""
+    n = db.ex("DELETE FROM resolve_jobs WHERE status IN ('failed','canceled')")
     return {"dismissed": n}
 
 
@@ -794,12 +922,40 @@ def resolve_job_detail(job_id: int):
     return job
 
 
+@app.post("/api/duplicates/resolve-jobs/{job_id}/cancel", dependencies=[Depends(auth)])
+def cancel_resolve_job(job_id: int):
+    """Stops a resolve job and undoes whatever it had already done. One still waiting in the
+    queue is simply marked canceled outright - it hasn't touched a single file yet, so there's
+    nothing to revert. One already running is instead flagged 'canceling': the job itself notices
+    that between members (see _resolve_group/_move_stray's `cancel_check`), rolls back every
+    completed step there, and marks itself canceled when it's done - this endpoint doesn't touch
+    any files directly, so it can return immediately regardless of how long that takes. Either
+    way, the group/stray it was resolving is left exactly as it was, and (until the resulting
+    canceled job is dismissed) it won't accept another resolve - see resolve_job_summary."""
+    job = db.q1("SELECT status FROM resolve_jobs WHERE id=?", (job_id,))
+    if not job:
+        raise HTTPException(404)
+    if job["status"] == "queued":
+        db.ex("UPDATE resolve_jobs SET status='canceled', message='canceled before it started', finished=? WHERE id=?",
+              (time.time(), job_id))
+    elif job["status"] in ("running", "canceling"):
+        db.ex("UPDATE resolve_jobs SET status='canceling' WHERE id=?", (job_id,))
+    else:
+        raise HTTPException(409, f"job already {job['status']}")
+    return {"ok": True}
+
+
 @app.delete("/api/duplicates/resolve-jobs/{job_id}", dependencies=[Depends(auth)])
 def dismiss_resolve_job(job_id: int):
-    """Clears one job's row - mainly for a failed one the user has seen and acted on (retried, or
-    decided to leave alone). Never touches the group/stray it was about, only the job record."""
-    if db.ex("DELETE FROM resolve_jobs WHERE id=?", (job_id,)) == 0:
+    """Clears one job's row - mainly for a failed or canceled one the user has seen and acted on.
+    Never touches the group/stray it was about, only the job record. Refuses to dismiss a job
+    that's still queued/running/canceling out from under itself - cancel it first."""
+    job = db.q1("SELECT status FROM resolve_jobs WHERE id=?", (job_id,))
+    if not job:
         raise HTTPException(404)
+    if job["status"] not in ("done", "failed", "canceled"):
+        raise HTTPException(409, "job is still queued/running - cancel it first")
+    db.ex("DELETE FROM resolve_jobs WHERE id=?", (job_id,))
     return {"ok": True}
 
 

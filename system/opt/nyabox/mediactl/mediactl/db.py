@@ -78,8 +78,8 @@ CREATE TABLE IF NOT EXISTS dup_members (
 CREATE TABLE IF NOT EXISTS dup_ignored (key TEXT PRIMARY KEY, created REAL);
 CREATE TABLE IF NOT EXISTS resolve_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'queued',   -- queued running done failed
-    message TEXT, created REAL, started REAL, finished REAL
+    status TEXT NOT NULL DEFAULT 'queued',   -- queued running canceling done failed canceled
+    step TEXT, message TEXT, created REAL, started REAL, finished REAL
 );
 CREATE INDEX IF NOT EXISTS resolve_jobs_status ON resolve_jobs(status);
 CREATE TABLE IF NOT EXISTS stray_files (
@@ -105,6 +105,10 @@ _MIGRATIONS = [
     # file_fingerprint/_match_cluster_visually_large) - cached the same way content_hash is, so a
     # weekly rescan doesn't re-extract and re-hash frames for files that haven't changed.
     "ALTER TABLE files ADD COLUMN phash TEXT",
+    # Live "what's happening right now" text for a running resolve job (see web.py's
+    # _resolve_group/_move_stray) - distinct from `message`, which is only ever set once the job
+    # reaches a terminal state (failed/canceled).
+    "ALTER TABLE resolve_jobs ADD COLUMN step TEXT",
 ]
 
 

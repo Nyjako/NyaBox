@@ -69,7 +69,7 @@ def _free_name(path: str) -> str:
     return candidate
 
 
-def relocate_subtitles(old_video_path: str, new_video_path: str) -> int:
+def relocate_subtitles(old_video_path: str, new_video_path: str, undo: list | None = None) -> int:
     """Moves every sidecar subtitle file of `old_video_path` to sit next to `new_video_path`
     instead, renamed to match its stem. The common case this has to handle isn't rare: the new
     location is often a discarded duplicate's own former path, which very often has its own
@@ -77,7 +77,12 @@ def relocate_subtitles(old_video_path: str, new_video_path: str) -> int:
     sidecar is already accounted for, so the incoming copy is just dropped; one with *different*
     content gets a numeric suffix instead of being skipped - a duplicate's video is about to be
     trashed, so leaving its subtitle in the old directory would silently strand it instead of
-    just risking an extra, oddly-named file. Returns how many were moved."""
+    just risking an extra, oddly-named file. Returns how many were moved.
+
+    If `undo` is given, a zero-arg callable that reverses each physical change (moving a file
+    back, or re-creating one this call dropped because an identical copy already existed at the
+    destination) is appended to it, in the order the changes happened - letting a caller that
+    later decides to cancel put every subtitle file back exactly where it found it."""
     if old_video_path == new_video_path:
         return 0
     old_stem = _stem(old_video_path)
@@ -94,11 +99,17 @@ def relocate_subtitles(old_video_path: str, new_video_path: str) -> int:
                 same = False
             if same:
                 os.remove(src)
+                if undo is not None:
+                    # dst is still needed (it's the kept copy) so this re-creates src by copying
+                    # it, rather than moving it, which would strand dst empty-handed.
+                    undo.append(lambda s=src, d=dst: shutil.copy2(d, s))
                 continue
             dst = _free_name(dst)
         os.makedirs(new_dir, exist_ok=True)
         shutil.move(src, dst)
         moved += 1
+        if undo is not None:
+            undo.append(lambda s=src, d=dst: shutil.move(d, s))
     return moved
 
 

@@ -536,36 +536,61 @@ const dupKindLabel = { folder: "same folder", exact: "byte-identical", name: "sa
 // job doesn't nag about it again every second.
 let dupResolveFailuresSeen = new Set();
 
-function dupGroupHtml(g) {
+// A group/stray with a queued/running/canceling job, or an undismissed canceled one, shows
+// progress (or the cancellation notice) in place of its normal action buttons - clicking Resolve
+// again while one of those is already in flight (or was just reverted and hasn't been
+// acknowledged yet) would just queue a second, conflicting attempt at the same files.
+function resolveStatusHtml(job, canceled) {
+  if (job) {
+    const text = job.status === "queued" ? "Queued - waiting for its turn…"
+      : job.status === "canceling" ? "Canceling - finishing its current step, then reverting…"
+      : (job.step || "Working…");
+    return `<div class="row" style="margin-top:10px"><span class="small muted" style="flex:1">${esc(text)}</span>
+      ${job.status === "canceling" ? "" : `<button class="link" data-cancelresolvejob="${job.id}">Cancel</button>`}</div>`;
+  }
+  if (canceled) {
+    const known = ["canceled before it started", "canceled - all changes reverted"];
+    const extra = canceled.message && !known.includes(canceled.message) ? `: ${esc(canceled.message)}` : "";
+    return `<div class="row" style="margin-top:10px"><span class="small" style="flex:1;color:var(--bad)">Canceled - changes reverted${extra}</span>
+      <button class="link" data-dismissresolvefail="${canceled.id}">dismiss</button></div>`;
+  }
+  return "";
+}
+
+function dupGroupHtml(g, job, canceled) {
   const def = g.recommended_path || g.files[0].path;
+  const locked = !!(job || canceled);
   return `<div class="card">
     <div class="row" style="margin-bottom:10px"><b>${g.files.length} copies</b>
       <span class="pill">${esc(dupKindLabel[g.kind] || g.kind)}</span>
       ${g.confidence != null ? `<span class="pill">${g.confidence.toFixed(0)}% similar</span>` : ""}
       <span class="spacer"></span>
-      <button class="link" data-dismiss="${g.id}">not a duplicate</button>
-      <button class="primary" data-resolve="${g.id}">Resolve</button></div>
+      ${locked ? "" : `<button class="link" data-dismiss="${g.id}">not a duplicate</button>
+      <button class="primary" data-resolve="${g.id}">Resolve</button>`}</div>
     ${g.kind === "exact" ? '<div class="muted small" style="margin-bottom:8px">Exact byte-for-byte copies - any one of these is safe to keep.</div>'
       : '<div class="muted small" style="margin-bottom:8px">Pick which copy\'s quality to keep, and optionally a different copy\'s location to move it to.</div>'}
     <div class="table-wrap"><table><tr><th>Keep</th><th>File</th><th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th><th>Use this path</th></tr>
       ${g.files.map((f) => `<tr>
-        <td><input type="radio" name="keep-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}>${f.path === g.recommended_path ? ' <span class="pill ok">best</span>' : ""}</td>
+        <td><input type="radio" name="keep-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""} ${locked ? "disabled" : ""}>${f.path === g.recommended_path ? ' <span class="pill ok">best</span>' : ""}</td>
         ${pathCell(f.path)}
         <td class="hide-sm">${f.width ? f.width + "×" + f.height : ""}</td>
         <td class="num">${bytes(f.size)}</td><td class="num hide-sm">${f.bitrate ? (f.bitrate / 1e6).toFixed(1) + " Mb/s" : ""}</td>
-        <td><input type="radio" name="path-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}></td>
+        <td><input type="radio" name="path-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""} ${locked ? "disabled" : ""}></td>
       </tr>`).join("")}</table></div>
+    ${resolveStatusHtml(job, canceled)}
   </div>`;
 }
 
-function strayRowHtml(s) {
+function strayRowHtml(s, job, canceled) {
+  const locked = !!(job || canceled);
   return `<div class="row" style="margin-top:10px">
     <div style="flex:1">
       <div>${esc(fileName(s.file.path))}</div>
       <div class="muted small">${esc(dirName(s.file.path))} → ${esc(s.home_dir)}</div>
+      ${resolveStatusHtml(job, canceled)}
     </div>
-    <button class="link" data-straydismiss="${s.id}">not misplaced</button>
-    <button class="primary" data-straymove="${s.id}">Move</button>
+    ${locked ? "" : `<button class="link" data-straydismiss="${s.id}">not misplaced</button>
+    <button class="primary" data-straymove="${s.id}">Move</button>`}
   </div>`;
 }
 
@@ -675,30 +700,36 @@ views.duplicates = async () => {
     }
   }
 
+  // Just the top summary box (pending count, failures, cancellations) - cheap enough to redraw
+  // every poll tick on its own, independent of the heavier per-card redraw loadDuplicates does.
   function renderResolveStatus(st) {
     const box = $("#dupResolveStatus");
     if (box) {
-      const pending = st.pending
-        ? `<div class="row" style="margin-top:8px"><span class="small muted">Resolving ${st.pending} duplicate group(s) in the background - safe to reload or navigate away, this keeps running.</span></div>`
+      const pending = st.active.length
+        ? `<div class="row" style="margin-top:8px"><span class="small muted">Resolving ${st.active.length} duplicate item(s) in the background - safe to reload or navigate away, this keeps running.</span></div>`
         : "";
       // Stays listed (and would otherwise keep re-toasting on every reload) until explicitly
-      // dismissed - the group/stray a failed job was trying to resolve is untouched by the
-      // failure, so it's still there to retry once whatever caused it is sorted out.
-      const failures = st.recent_failures.length ? `
+      // dismissed - the group/stray a failed or canceled job was about is untouched by either (a
+      // cancellation actively reverts anything it had already done), so it's still there to retry.
+      const issues = [...st.recent_failures, ...st.recent_canceled];
+      const issuesHtml = issues.length ? `
         <div class="row" style="margin-top:8px">
-          <span class="small muted" style="flex:1">${st.recent_failures.length} failed resolve job(s)</span>
+          <span class="small muted" style="flex:1">${issues.length} resolve job(s) need attention</span>
           <button class="link" data-dismissallresolvefails>dismiss all</button>
         </div>
-        ${st.recent_failures.map((f) => `
+        ${issues.map((f) => `
           <div class="row" style="margin-top:4px">
             <span class="small" style="flex:1;color:var(--bad)">${esc(f.path || "job " + f.id)}: ${esc(f.message || "failed")}</span>
             <button class="link" data-dismissresolvefail="${f.id}">dismiss</button>
           </div>`).join("")}` : "";
-      box.innerHTML = pending + failures;
-      $$("[data-dismissresolvefail]").forEach((b) => (b.onclick = () =>
-        act(() => api(`/api/duplicates/resolve-jobs/${b.dataset.dismissresolvefail}`, { method: "DELETE" }))));
+      box.innerHTML = pending + issuesHtml;
+      $$("[data-dismissresolvefail]").forEach((b) => (b.onclick = async () => {
+        if (await act(() => api(`/api/duplicates/resolve-jobs/${b.dataset.dismissresolvefail}`, { method: "DELETE" }))) loadDuplicates();
+      }));
       const dismissAll = $("[data-dismissallresolvefails]");
-      if (dismissAll) dismissAll.onclick = () => act(() => api("/api/duplicates/resolve-jobs", { method: "DELETE" }));
+      if (dismissAll) dismissAll.onclick = async () => {
+        if (await act(() => api("/api/duplicates/resolve-jobs", { method: "DELETE" }))) loadDuplicates();
+      };
     }
     for (const f of st.recent_failures) {
       if (dupResolveFailuresSeen.has(f.id)) continue;
@@ -709,16 +740,18 @@ views.duplicates = async () => {
 
   // Started unconditionally on every visit to this view (not just after clicking Resolve), so a
   // page reload mid-resolve still shows the in-progress indicator and still picks up the result -
-  // the job itself lives on the server's queue, entirely independent of this poll loop.
+  // the job itself lives on the server's queue, entirely independent of this poll loop. Reloads
+  // the whole card view every tick while anything is active, so the per-group/per-stray progress
+  // text stays live, and once more on the transition back to idle to restore the normal controls.
   async function pollResolveJobs() {
-    let sawPending = false;
+    let sawActive = false;
     for (;;) {
       if (view !== "duplicates") return;
       try {
         const st = await api("/api/duplicates/resolve-jobs");
         renderResolveStatus(st);
-        if (st.pending) sawPending = true;
-        else if (sawPending) { sawPending = false; loadDuplicates(); }
+        if (st.active.length) { sawActive = true; await loadDuplicates(); }
+        else if (sawActive) { sawActive = false; await loadDuplicates(); }
       } catch {
         // A blip (page navigating away, a dropped connection) shouldn't permanently stop this
         // loop from checking again - the job itself is unaffected either way.
@@ -772,6 +805,10 @@ views.duplicates = async () => {
       // pollResolveJobs for progress/failure reporting), so this returns right away either way.
       await act(() => api(`/api/duplicates/${gid}/resolve`, { method: "POST", body: { keep_path: keep, target_path: target } }), "Queued");
     }));
+    $$("[data-cancelresolvejob]").forEach((b) => (b.onclick = async () => {
+      if (!confirm("Cancel this and undo whatever's already been done?")) return;
+      if (await act(() => api(`/api/duplicates/resolve-jobs/${b.dataset.cancelresolvejob}/cancel`, { method: "POST" }))) loadDuplicates();
+    }));
     $$("[data-dismiss]").forEach((b) => (b.onclick = async () => {
       if (!confirm("Mark this as not a duplicate? It won't be flagged again.")) return;
       if (await act(() => api(`/api/duplicates/${b.dataset.dismiss}`, { method: "DELETE" }), "Dismissed")) loadDuplicates();
@@ -789,10 +826,17 @@ views.duplicates = async () => {
   }
 
   async function loadDuplicates() {
-    const [d, strayBody] = await Promise.all([api("/api/duplicates"), api("/api/strays")]);
+    const [d, strayBody, jobs] = await Promise.all([
+      api("/api/duplicates"), api("/api/strays"), api("/api/duplicates/resolve-jobs"),
+    ]);
     if (view !== "duplicates") return;
     const { clusters, solo } = groupDuplicatesByFolder(d.groups);
     const strays = strayBody.strays;
+    const jobByGroup = new Map(jobs.active.filter((j) => j.kind === "group").map((j) => [j.group_id, j]));
+    const jobByStrayPath = new Map(jobs.active.filter((j) => j.kind === "stray").map((j) => [j.path, j]));
+    const canceledByGroup = new Map(jobs.recent_canceled.filter((j) => j.kind === "group").map((j) => [j.group_id, j]));
+    const canceledByStrayPath = new Map(jobs.recent_canceled.filter((j) => j.kind === "stray").map((j) => [j.path, j]));
+    const groupLocked = (g) => jobByGroup.has(g.id) || canceledByGroup.has(g.id);
     main.innerHTML = `
     <div class="card"><div class="row">
       <h2 style="margin:0">Duplicates</h2><span class="spacer"></span>
@@ -804,23 +848,30 @@ views.duplicates = async () => {
     <div id="dupResolveStatus"></div>
     </div>
     ${!d.groups.length ? '<div class="card"><div class="empty">No duplicates found.</div></div>' : ""}
-    ${clusters.map((c) => `<div class="card">
+    ${clusters.map((c) => {
+      const lockedCount = c.groups.filter(groupLocked).length;
+      return `<div class="card">
       <div class="row" style="cursor:pointer" data-dupfolder="${esc(c.key)}">
         <span class="ficon">📁</span><b style="flex:1">${c.groups.length} duplicate files between these folders</b>
         <button class="link">${dupFolderExpanded.has(c.key) ? "hide" : "show"}</button></div>
       <div class="muted small" style="margin:8px 0 10px 28px">Keep everything at:<br>
         ${c.dirs.map((dir, i) => `<label style="display:block;margin-top:4px"><input type="radio" name="dupdir-${esc(c.key)}" value="${esc(dir)}" ${i === 0 ? "checked" : ""}> ${esc(dir)}</label>`).join("")}
       </div>
-      <div class="row" style="margin:0 0 4px 28px"><button class="primary" data-dupresolveall="${esc(c.key)}">Resolve all ${c.groups.length} as a group</button></div>
-      ${dupFolderExpanded.has(c.key) ? `<div style="margin-top:12px;display:grid;gap:14px">${c.groups.map(dupGroupHtml).join("")}</div>` : ""}
-    </div>`).join("")}
-    ${solo.map(dupGroupHtml).join("")}
+      <div class="row" style="margin:0 0 4px 28px">
+        <button class="primary" data-dupresolveall="${esc(c.key)}" ${lockedCount ? "disabled" : ""}>Resolve all ${c.groups.length} as a group</button>
+        ${lockedCount ? `<span class="small muted" style="margin-left:8px">${lockedCount} of these already in progress or just canceled - show them below</span>` : ""}
+      </div>
+      ${dupFolderExpanded.has(c.key) ? `<div style="margin-top:12px;display:grid;gap:14px">${c.groups.map((g) => dupGroupHtml(g, jobByGroup.get(g.id), canceledByGroup.get(g.id))).join("")}</div>` : ""}
+    </div>`;
+    }).join("")}
+    ${solo.map((g) => dupGroupHtml(g, jobByGroup.get(g.id), canceledByGroup.get(g.id))).join("")}
     <div class="card">
       <h2 style="margin:0 0 8px">Misplaced episodes</h2>
       <div class="muted small">A file whose name matches a show that otherwise lives together in one folder - probably downloaded loose and never filed away. Not a duplicate: moving one just relocates it, nothing gets trashed.</div>
-      ${!strays.length ? '<div class="empty" style="margin-top:8px">None found.</div>' : strays.map(strayRowHtml).join("")}
+      ${!strays.length ? '<div class="empty" style="margin-top:8px">None found.</div>' : strays.map((s) => strayRowHtml(s, jobByStrayPath.get(s.file.path), canceledByStrayPath.get(s.file.path))).join("")}
     </div>`;
     wireHandlers(clusters);
+    renderResolveStatus(jobs);
     const st = await api("/api/duplicates/scan-status").catch(() => ({}));
     renderScanStatus(st);
     if (st.running) pollScan();
