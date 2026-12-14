@@ -1083,6 +1083,24 @@ def test_worker_heartbeat_keeps_blocked_reason_and_refreshes(env):
     assert state["blocked"] == "paused from dashboard"
 
 
+def test_encode_job_waiting_false_with_nothing_queued(env):
+    from mediactl import worker
+    assert worker._encode_job_waiting() is False
+
+
+def test_encode_job_waiting_true_once_a_job_is_queued(env):
+    from mediactl import db, worker
+    db.ex("INSERT INTO jobs(path, status, priority, created) VALUES(?, 'queued', 0, 0)", ("/x.mkv",))
+    assert worker._encode_job_waiting() is True
+
+
+def test_encode_job_waiting_false_when_encoding_is_blocked(env):
+    from mediactl import db, worker
+    db.ex("INSERT INTO jobs(path, status, priority, created) VALUES(?, 'queued', 0, 0)", ("/x.mkv",))
+    db.set_state("encoding_paused", True)
+    assert worker._encode_job_waiting() is False
+
+
 def test_jobs_paginates_queued_and_keeps_running_full(web_client):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})
@@ -1785,6 +1803,96 @@ def test_find_visual_duplicates_caches_fingerprint_in_phash_column(env, monkeypa
     calls.clear()
     dedup.find_visual_duplicates()
     assert calls == []  # every fingerprint was already cached in files.phash
+
+
+def test_find_visual_duplicates_yields_before_fingerprinting_when_asked(env, monkeypatch):
+    from mediactl import db, dedup
+    calls = []
+    monkeypatch.setattr(dedup, "file_fingerprint", lambda path, duration: (calls.append(path), None)[1])
+    monkeypatch.setattr(dedup, "_MAX_VISUAL_CLUSTER", 5)
+    for i in range(10):
+        p = env / f"clip{i}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,100.0)", (str(p), str(env)))
+
+    yield_state = {"yielded": False}
+    found = dedup.find_visual_duplicates(should_yield=lambda: True, yield_state=yield_state)
+    assert found == 0 and calls == []  # stopped before even starting to fingerprint
+    assert yield_state["yielded"] is True
+
+
+def test_find_visual_duplicates_yield_check_is_throttled(env, monkeypatch):
+    from mediactl import db, dedup
+    fp_calls = []
+    yield_calls = []
+    monkeypatch.setattr(dedup, "file_fingerprint", lambda path, duration: (fp_calls.append(path), None)[1])
+    monkeypatch.setattr(dedup, "_MAX_VISUAL_CLUSTER", 5)
+    for i in range(25):
+        p = env / f"clip{i}.mkv"; p.write_bytes(b"x")
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,100.0)", (str(p), str(env)))
+
+    def should_yield():
+        yield_calls.append(1)
+        return len(yield_calls) > 1  # false on the first check (i=0), true on the second (i=20)
+
+    yield_state = {"yielded": False}
+    dedup.find_visual_duplicates(should_yield=should_yield, yield_state=yield_state)
+    assert yield_state["yielded"] is True
+    assert len(fp_calls) == dedup._YIELD_CHECK_INTERVAL  # files 0..19 - stopped right at file 20
+    assert len(yield_calls) == 2  # not checked on every single file
+
+
+def test_run_dedup_scan_resume_preserves_visual_groups_but_not_others(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 10)
+    b = env / "b.mkv"; b.write_bytes(b"x" * 10)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,10)", (str(a), str(env)))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,10)", (str(b), str(env)))
+    stale_folder_gid = db.ex("INSERT INTO dup_groups(kind, created) VALUES('folder', 0)")
+    db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (stale_folder_gid, str(a)))
+    preserved_gid = db.ex("INSERT INTO dup_groups(kind, confidence, created) VALUES('visual', 95.0, 0)")
+    db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (preserved_gid, str(a)))
+    db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (preserved_gid, str(b)))
+    db.set_state("dedup_scan_yielded", True)
+    db.set_state("dedup_scan_resume_since", time.time())
+
+    dedup.run_dedup_scan(db.set_settings({"dedup_scan_interval_hours": 1}))
+
+    groups = db.q("SELECT * FROM dup_groups")
+    assert [g["kind"] for g in groups] == ["visual"]  # the stale 'folder' group didn't survive...
+    assert groups[0]["id"] == preserved_gid  # ...but the previously-yielded visual one did, untouched
+
+
+def test_run_dedup_scan_force_ignores_should_yield_and_wipes_everything(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 10)
+    b = env / "b.mkv"; b.write_bytes(b"x" * 10)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,10)", (str(a), str(env)))
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,10)", (str(b), str(env)))
+    stale_gid = db.ex("INSERT INTO dup_groups(kind, confidence, created) VALUES('visual', 95.0, 0)")
+    db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (stale_gid, str(a)))
+    db.set_state("dedup_scan_yielded", True)
+    db.set_state("dedup_scan_resume_since", time.time())
+
+    settings = db.set_settings({"dedup_scan_interval_hours": 0})
+    stats = dedup.run_dedup_scan(settings, force=True, should_yield=lambda: True)
+
+    assert not stats["yielded"]  # should_yield is never even consulted when force=True
+    groups = db.q("SELECT * FROM dup_groups")
+    assert all(g["id"] != stale_gid for g in groups)  # the old group was wiped, not kept
+
+
+def test_run_dedup_scan_abandons_a_stale_resume(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"x" * 10)
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,10)", (str(a), str(env)))
+    stale_gid = db.ex("INSERT INTO dup_groups(kind, confidence, created) VALUES('visual', 95.0, 0)")
+    db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (stale_gid, str(a)))
+    db.set_state("dedup_scan_yielded", True)
+    db.set_state("dedup_scan_resume_since", time.time() - dedup.RESUME_WINDOW_S - 1)
+
+    dedup.run_dedup_scan(db.set_settings({"dedup_scan_interval_hours": 1}))
+
+    assert all(g["id"] != stale_gid for g in db.q("SELECT * FROM dup_groups"))
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")

@@ -47,6 +47,15 @@ def blocked_reason(settings: dict) -> str | None:
     return None
 
 
+def _encode_job_waiting() -> bool:
+    """Passed into run_dedup_scan as should_yield: an oversized duration cluster's fingerprinting
+    pass can run long enough to otherwise starve the encode queue for hours, so it checks this
+    periodically and breaks off early (resuming next cycle - see run_dedup_scan) whenever there's
+    an encode job actually ready to go, rather than one that's just sitting there blocked anyway."""
+    return blocked_reason(db.get_settings()) is None and db.q1(
+        "SELECT 1 FROM jobs WHERE status='queued' LIMIT 1") is not None
+
+
 # The dashboard's Overview considers the worker "down" once its heartbeat is a couple of
 # minutes old (see web.py's overview()), but the main loop below only writes one right before
 # dispatching a scan or a job - either of which can run far longer than that (a big library
@@ -102,10 +111,18 @@ def main() -> None:
         last_dedup = db.get_state("last_dedup_scan", 0) or 0
         interval = settings["dedup_scan_interval_hours"]
         dedup_requested = db.get_state("dedup_scan_requested", False)
-        if dedup_requested or (interval > 0 and time.time() - last_dedup > interval * 3600):
+        # Separate from dedup_requested (the dashboard's own "Scan now" button): set by
+        # run_dedup_scan itself when a previous attempt yielded to an encode job partway through an
+        # oversized cluster, so the retry it needs happens promptly instead of waiting out the rest
+        # of dedup_scan_interval_hours - and, unlike dedup_requested, never forces a scan to ignore
+        # should_yield (see run_dedup_scan's `force` parameter).
+        resume_pending = db.get_state("dedup_scan_resume_pending", False)
+        if dedup_requested or resume_pending or (interval > 0 and time.time() - last_dedup > interval * 3600):
             db.set_state("dedup_scan_requested", False)
+            db.set_state("dedup_scan_resume_pending", False)
             try:
-                run_dedup_scan(settings, force=dedup_requested)
+                stats = run_dedup_scan(settings, force=dedup_requested, should_yield=_encode_job_waiting)
+                db.set_state("dedup_scan_resume_pending", stats.get("yielded", False))
             except Exception:  # noqa: BLE001
                 log.exception("dedup scan failed")
                 db.set_state("last_dedup_scan", time.time())

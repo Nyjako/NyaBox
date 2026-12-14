@@ -433,17 +433,25 @@ def _fingerprint_candidates(fingerprints: dict[int, int]) -> list[tuple[int, int
     return sorted(candidates)
 
 
+_YIELD_CHECK_INTERVAL = 20  # how many fingerprints/pairs between each should_yield() check - cheap
+# enough to call often, but a DB query per single item would add up over thousands of them
+
+
 def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMILARITY_THRESHOLD,
                              on_pair: Callable[[], None] | None = None,
-                             pairs: list[tuple[int, int]] | None = None) -> int:
+                             pairs: list[tuple[int, int]] | None = None,
+                             should_yield: Callable[[], bool] | None = None) -> tuple[int, bool]:
     """Compares pairs of files in a duration cluster, unions pairs over the similarity threshold
     into connected components (a transitive match: A~B and B~C groups all three even if A and C
     weren't compared directly), and records each resulting component of 2+ files as one group.
+    Returns (groups found, whether it stopped early because should_yield() said to - see
+    find_visual_duplicates).
 
     `pairs` restricts which indices actually get compared: every pair in the cluster by default,
     or just the fingerprint-matched candidates for a cluster too large to compare exhaustively (see
     find_visual_duplicates) - comparing fewer pairs just means a transitive match has fewer paths
-    to be found through, never a wrong one recorded."""
+    to be found through, never a wrong one recorded. Stopping early for the same reason, partway
+    through, only costs a few more missed paths - it never records a wrong group either."""
     n = len(cluster)
     parent = list(range(n))
 
@@ -456,8 +464,12 @@ def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMIL
     if pairs is None:
         pairs = [(a, b) for a in range(n) for b in range(a + 1, n)]
 
+    yielded = False
     scores: dict[tuple[int, int], float] = {}
-    for a, b in pairs:
+    for i, (a, b) in enumerate(pairs):
+        if should_yield and i % _YIELD_CHECK_INTERVAL == 0 and should_yield():
+            yielded = True
+            break
         s = frame_similarity(cluster[a]["path"], cluster[a]["duration"], cluster[b]["path"], cluster[b]["duration"],
                               threshold=threshold)
         if on_pair:
@@ -482,11 +494,12 @@ def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMIL
         confidence = sum(pair_scores) / len(pair_scores) if pair_scores else None
         if _record_group("visual", [cluster[i]["path"] for i in members], confidence):
             found += 1
-    return found
+    return found, yielded
 
 
 def _match_cluster_visually_large(cluster: list[dict], threshold: float,
-                                   on_pair: Callable[[], None], bump_total: Callable[[int], None]) -> int:
+                                   on_pair: Callable[[], None], bump_total: Callable[[int], None],
+                                   should_yield: Callable[[], bool] | None = None) -> tuple[int, bool]:
     """A duration cluster too large for _match_cluster_visually's default all-pairs comparison (see
     _MAX_VISUAL_CLUSTER): computes one fingerprint per file instead (cached in files.phash, same
     idea as files.content_hash for the exact pass - re-hashing is only needed if the file itself
@@ -494,9 +507,16 @@ def _match_cluster_visually_large(cluster: list[dict], threshold: float,
     exact same SSIM confirmation as any other cluster on just those. `on_pair` is called once per
     fingerprint computed and again once per candidate confirmed, so progress keeps moving
     throughout; `bump_total` grows the running total once this cluster's real candidate count is
-    known (it can't be known upfront, unlike a plain pairwise count)."""
+    known (it can't be known upfront, unlike a plain pairwise count). Returns (groups found,
+    whether it stopped early for should_yield()) - a cluster this size is exactly where a scan can
+    otherwise run for hours, so an encode job waiting for its turn needs a chance to interrupt
+    mid-cluster, not just between clusters. Any fingerprint already computed is cached in
+    files.phash regardless of where this stops, so nothing already done here is wasted on the next
+    attempt."""
     fingerprints: dict[int, int] = {}
     for i, f in enumerate(cluster):
+        if should_yield and i % _YIELD_CHECK_INTERVAL == 0 and should_yield():
+            return 0, True
         fp = int(f["phash"], 16) if f.get("phash") else None
         if fp is None:
             fp = file_fingerprint(f["path"], f["duration"])
@@ -507,15 +527,25 @@ def _match_cluster_visually_large(cluster: list[dict], threshold: float,
         on_pair()
     candidates = _fingerprint_candidates(fingerprints)
     bump_total(len(candidates))
-    return _match_cluster_visually(cluster, threshold=threshold, on_pair=on_pair, pairs=candidates)
+    return _match_cluster_visually(cluster, threshold=threshold, on_pair=on_pair, pairs=candidates,
+                                    should_yield=should_yield)
 
 
 def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = VISUAL_SIMILARITY_THRESHOLD,
-                            progress: Callable[[int, int], None] | None = None) -> int:
+                            progress: Callable[[int, int], None] | None = None,
+                            should_yield: Callable[[], bool] | None = None,
+                            yield_state: dict | None = None) -> int:
     """Frame-similarity comparison for files with no usable name match. `exclude` is normally
     every path the exact/name passes already matched this scan - no point running the slowest,
     most expensive check on files already resolved by a cheaper one. Pairs scoring below
-    `threshold` are simply never grouped - never shown, never acted on."""
+    `threshold` are simply never grouped - never shown, never acted on.
+
+    `should_yield`, if given, is checked periodically while working through a large (fingerprinted)
+    duration cluster - these are the only clusters big enough that a scan could otherwise run for
+    hours, so they're the only place a long-waiting encode job gets a chance to interrupt. Nothing
+    already recorded gets undone if it does; `yield_state["yielded"]` (when `yield_state` is given)
+    is set so the caller (run_dedup_scan) knows to pick up the remaining clusters on its next
+    attempt instead of treating this one as a complete pass."""
     busy = _busy_paths()
     exclude = exclude or set()
     rows = [r for r in db.q("SELECT path, duration, phash FROM files")
@@ -564,24 +594,59 @@ def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = V
         progress(0, total_pairs)
     found = 0
     for c in small_clusters:
-        found += _match_cluster_visually(c, threshold=threshold, on_pair=on_pair)
+        n, _ = _match_cluster_visually(c, threshold=threshold, on_pair=on_pair)
+        found += n
     for c in large_clusters:
-        found += _match_cluster_visually_large(c, threshold=threshold, on_pair=on_pair, bump_total=bump_total)
+        n, yielded = _match_cluster_visually_large(c, threshold=threshold, on_pair=on_pair,
+                                                    bump_total=bump_total, should_yield=should_yield)
+        found += n
+        if yielded:
+            if yield_state is not None:
+                yield_state["yielded"] = True
+            break
     return found
 
 
-def run_dedup_scan(settings: dict | None = None, force: bool = False) -> dict:
+RESUME_WINDOW_S = 86400  # see run_dedup_scan: how long a yielded scan may keep resuming before a
+# stale duplicate list is forced to refresh instead of resuming forever
+
+
+def run_dedup_scan(settings: dict | None = None, force: bool = False,
+                    should_yield: Callable[[], bool] | None = None) -> dict:
     """Clears out the previous run's (unresolved, non-dismissed) groups and rebuilds them fresh -
     simpler and safer than trying to reconcile incremental changes, and cheap enough at a weekly
     cadence. Dismissed groups stay dismissed via dup_ignored regardless.
 
     `force` runs the scan even if dedup_scan_interval_hours is 0 (automatic scanning off) - set by
-    the dashboard's manual "Scan now" button, as opposed to the worker's own periodic check."""
+    the dashboard's manual "Scan now" button, as opposed to the worker's own periodic check. A
+    forced scan also always runs to completion, ignoring `should_yield` - a person who just clicked
+    "Scan now" wants an answer, not an encode job cutting in line.
+
+    `should_yield`, passed through to find_visual_duplicates, lets a long pass over an oversized
+    duration cluster stop partway and make way for something more time-sensitive (see worker.py) -
+    otherwise the only two choices for a library with tens of thousands of files in one duration
+    bucket are "block encoding for hours" or "never check them at all". Groups already found this
+    attempt are kept; the NEXT call resumes from where this one left off (the cheap folder/exact/
+    name passes just rerun - fast either way - while the slow visual pass skips every file already
+    covered by a kept group) rather than starting over, as long as that next call comes within
+    RESUME_WINDOW_S of the first yield in this sequence. Past that window a scan that's been
+    yielding for too long just starts fresh instead, so a stale duplicate list can never linger
+    forever even if encode jobs keep arriving back to back."""
     settings = settings or db.get_settings()
     stats = {"started": time.time()}
     if force or settings.get("dedup_scan_interval_hours", 0) > 0:
-        db.ex("DELETE FROM dup_members")
-        db.ex("DELETE FROM dup_groups")
+        resuming = (not force and db.get_state("dedup_scan_yielded", False)
+                    and time.time() - db.get_state("dedup_scan_resume_since", 0) < RESUME_WINDOW_S)
+        if resuming:
+            # Only the cheap, always-redone-from-scratch passes get cleared - whatever the visual
+            # pass already confirmed last attempt stays, so find_visual_duplicates (via `exclude`,
+            # same as any other already-covered file) never re-examines it.
+            db.ex("DELETE FROM dup_members WHERE group_id IN (SELECT id FROM dup_groups WHERE kind != 'visual')")
+            db.ex("DELETE FROM dup_groups WHERE kind != 'visual'")
+        else:
+            db.ex("DELETE FROM dup_members")
+            db.ex("DELETE FROM dup_groups")
+            db.set_state("dedup_scan_resume_since", time.time())
 
         def report(stage: str, checked: int, total: int) -> None:
             db.set_state("dedup_scan", {"running": True, "stage": stage, "checked": checked, "total": total})
@@ -595,10 +660,16 @@ def run_dedup_scan(settings: dict | None = None, force: bool = False) -> dict:
         stats["name"] = find_name_duplicates(lambda c, t: report("name", c, t), exclude=covered)
         covered = {r["path"] for r in db.q("SELECT path FROM dup_members")}
         threshold = settings.get("dedup_similarity_threshold", VISUAL_SIMILARITY_THRESHOLD)
+        yield_state = {"yielded": False}
         stats["visual"] = find_visual_duplicates(exclude=covered, threshold=threshold,
-                                                 progress=lambda c, t: report("visual", c, t))
+                                                 progress=lambda c, t: report("visual", c, t),
+                                                 should_yield=None if force else should_yield,
+                                                 yield_state=yield_state)
+        stats["yielded"] = yield_state["yielded"]
+        db.set_state("dedup_scan_yielded", yield_state["yielded"])
     stats["finished"] = time.time()
-    db.set_state("last_dedup_scan", stats["finished"])
+    if not stats.get("yielded"):
+        db.set_state("last_dedup_scan", stats["finished"])
     db.set_state("dedup_scan", {"running": False, **stats})
     log.info("dedup scan done: %s", stats)
     return stats
