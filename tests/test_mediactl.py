@@ -2827,6 +2827,248 @@ def test_duplicates_scan_status_reflects_state(web_client):
     assert body == {"running": True, "stage": "exact", "checked": 3, "total": 10}
 
 
+def test_find_name_duplicates_respects_excluded_dirs(env):
+    from mediactl import db, dedup
+    excluded = env / "ExcludedShow"; excluded.mkdir()
+    a = excluded / "ep1.mkv"; a.write_bytes(b"a")
+    b = excluded / "ep1 1080p.mkv"; b.write_bytes(b"b")
+    for p in (a, b):
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,100)", (str(p), str(env)))
+
+    assert dedup.find_name_duplicates(excluded_dirs=[str(excluded)]) == 0
+    assert db.q("SELECT * FROM dup_groups") == []
+    assert dedup.find_name_duplicates() == 1  # not excluded -> still finds the pair
+
+
+def test_run_dedup_scan_respects_excluded_dirs(env):
+    from mediactl import db, dedup
+    excluded = env / "ExcludedShow"; excluded.mkdir()
+    a = excluded / "ep1.mkv"; a.write_bytes(b"a")
+    b = excluded / "ep1 1080p.mkv"; b.write_bytes(b"b")
+    for p in (a, b):
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,100)", (str(p), str(env)))
+    db.set_settings({"dedup_excluded_dirs": [str(excluded)]})
+
+    dedup.run_dedup_scan(force=True)
+    assert db.q("SELECT * FROM dup_groups") == []
+
+
+def test_resolve_group_fails_if_directory_becomes_excluded_mid_flight(web_client, tmp_path):
+    """Covers the race between a resolve job being enqueued and actually running: excluding the
+    directory in between must still stop it, the same as the pre-existing busy-file check just
+    above it in _resolve_group."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    keep = tmp_path / "keep.mkv"; keep.write_bytes(b"keep")
+    other = tmp_path / "other.mkv"; other.write_bytes(b"other")
+    for p in (keep, other):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    for p in (keep, other):
+        web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(p)))
+    web.db.set_settings({"dedup_excluded_dirs": [str(tmp_path)]})
+
+    with pytest.raises(web.HTTPException) as exc:
+        web._resolve_group(gid, str(keep), str(keep))
+    assert exc.value.status_code == 409
+    assert keep.exists() and keep.read_bytes() == b"keep"
+    assert other.exists() and other.read_bytes() == b"other"
+
+
+def test_move_stray_fails_if_directory_becomes_excluded_mid_flight(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    home = tmp_path / "Show A"; home.mkdir()
+    stray_path = tmp_path / "staging" / "Show A - 05.mkv"
+    stray_path.parent.mkdir(); stray_path.write_bytes(b"x")
+    web.db.set_settings({"dedup_excluded_dirs": [str(home)]})
+
+    with pytest.raises(ValueError, match="excluded"):
+        web._move_stray(str(stray_path), str(home))
+    assert stray_path.exists()
+
+
+def test_excluded_dir_add_rejects_path_outside_allowed_roots(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.post("/api/duplicates/excluded-dirs", json={"path": "/etc/passwd"}).status_code == 400
+    assert client.post("/api/duplicates/excluded-dirs/check", json={"path": "/etc/passwd"}).status_code == 400
+
+
+def test_excluded_dir_check_counts_revertible_dedup_trash_only(web_client, tmp_path, monkeypatch):
+    """`revertible` must only count trash left by a dedup resolve (kind='dedup'), never an
+    encode's own trashing (kind='encode') or trash from an unrelated folder - reverting an
+    encode's history would be exactly the "mixed up with the encoding side" this feature is
+    supposed to avoid."""
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    show_dir = tmp_path / "Show A"; show_dir.mkdir()
+    web.db.ex("INSERT INTO trash(original_path, trash_path, size, created, kind) VALUES(?,?,1,0,'dedup')",
+              (str(show_dir / "old.mkv"), str(tmp_path / "old.mkv")))
+    web.db.ex("INSERT INTO trash(original_path, trash_path, size, created, kind) VALUES(?,?,1,0,'encode')",
+              (str(show_dir / "orig.mkv"), str(tmp_path / "orig.mkv")))
+    web.db.ex("INSERT INTO trash(original_path, trash_path, size, created, kind) VALUES(?,?,1,0,'dedup')",
+              (str(tmp_path / "Other" / "x.mkv"), str(tmp_path / "x.mkv")))
+
+    r = client.post("/api/duplicates/excluded-dirs/check", json={"path": str(show_dir)})
+    assert r.status_code == 200
+    assert r.json() == {"revertible": 1, "active_jobs": 0}
+
+
+def test_excluded_dir_check_counts_active_job_touching_any_group_member(web_client, tmp_path, monkeypatch):
+    """A "group" resolve job's payload only names keep_path/target_path, but _resolve_group acts
+    on every member of the group - the impact check has to look at all of them too, not just the
+    two named in the payload."""
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    show_dir = tmp_path / "Show A"; show_dir.mkdir()
+    keep = tmp_path / "Elsewhere" / "ep1.mkv"
+    other = show_dir / "ep1.alt.mkv"  # the only member actually under show_dir
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    for p in (keep, other):
+        web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(p)))
+    web._enqueue_resolve("group", {"group_id": gid, "keep_path": str(keep), "target_path": str(keep)})
+
+    r = client.post("/api/duplicates/excluded-dirs/check", json={"path": str(show_dir)})
+    assert r.status_code == 200
+    assert r.json()["active_jobs"] == 1
+
+
+def test_excluded_dir_hides_duplicates_and_strays_and_blocks_resolve(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    show_dir = tmp_path / "Show A"; show_dir.mkdir()
+    a = show_dir / "ep1.mkv"; a.write_bytes(b"x")
+    b = show_dir / "ep1.alt.mkv"; b.write_bytes(b"x")
+    for p in (a, b):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    for p in (a, b):
+        web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(p)))
+    home = tmp_path / "Show B"; home.mkdir()
+    stray = show_dir / "stray.mkv"; stray.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(stray), str(tmp_path), 1))
+    sid = web.db.ex("INSERT INTO stray_files(path, home_dir, created) VALUES(?,?,0)", (str(stray), str(home)))
+
+    assert len(client.get("/api/duplicates").json()["groups"]) == 1
+    assert len(client.get("/api/strays").json()["strays"]) == 1
+
+    r = client.post("/api/duplicates/excluded-dirs", json={"path": str(show_dir)})
+    assert r.status_code == 200
+    assert r.json()["dirs"] == [str(show_dir)]
+
+    body = client.get("/api/duplicates").json()
+    assert body["groups"] == [] and body["excluded_dirs"] == [str(show_dir)]
+    assert client.get("/api/strays").json()["strays"] == []
+
+    assert client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(a)}).status_code == 409
+    assert client.post(f"/api/strays/{sid}/move").status_code == 409
+    # the files/groups themselves are untouched - only hidden, nothing deleted or moved
+    assert a.exists() and b.exists() and stray.exists()
+    assert web.db.q1("SELECT * FROM dup_groups WHERE id=?", (gid,)) is not None
+
+
+def test_excluded_dir_remove_restores_visibility(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    show_dir = tmp_path / "Show A"; show_dir.mkdir()
+    a = show_dir / "ep1.mkv"; a.write_bytes(b"x")
+    b = show_dir / "ep1.alt.mkv"; b.write_bytes(b"x")
+    for p in (a, b):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    for p in (a, b):
+        web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(p)))
+    client.post("/api/duplicates/excluded-dirs", json={"path": str(show_dir)})
+    assert client.get("/api/duplicates").json()["groups"] == []
+
+    r = client.delete("/api/duplicates/excluded-dirs", params={"path": str(show_dir)})
+    assert r.status_code == 200
+    assert r.json()["dirs"] == []
+    assert len(client.get("/api/duplicates").json()["groups"]) == 1
+
+
+def test_excluded_dir_add_with_revert_restores_dedup_trash_but_not_encode_trash(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    show_dir = tmp_path / "Show A"; show_dir.mkdir()
+    trash_dir = tmp_path / "trash"; trash_dir.mkdir()
+
+    dedup_trashed = trash_dir / "old.mkv"; dedup_trashed.write_bytes(b"old")
+    web.db.ex("INSERT INTO trash(original_path, trash_path, size, created, kind) VALUES(?,?,3,0,'dedup')",
+              (str(show_dir / "old.mkv"), str(dedup_trashed)))
+    encode_trashed = trash_dir / "orig.mkv"; encode_trashed.write_bytes(b"orig")
+    web.db.ex("INSERT INTO trash(original_path, trash_path, size, created, kind) VALUES(?,?,4,0,'encode')",
+              (str(show_dir / "orig.mkv"), str(encode_trashed)))
+
+    r = client.post("/api/duplicates/excluded-dirs", json={"path": str(show_dir), "revert": True})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["restored"] == [str(show_dir / "old.mkv")]
+    assert (show_dir / "old.mkv").read_bytes() == b"old"
+    assert not (show_dir / "orig.mkv").exists()  # the encode trash entry is never touched
+    assert web.db.q1("SELECT * FROM trash WHERE kind='encode'") is not None
+    assert web.db.q1("SELECT * FROM trash WHERE kind='dedup'") is None
+
+
+def test_excluded_dir_add_without_revert_leaves_trash_alone(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    show_dir = tmp_path / "Show A"; show_dir.mkdir()
+    trash_dir = tmp_path / "trash"; trash_dir.mkdir()
+    dedup_trashed = trash_dir / "old.mkv"; dedup_trashed.write_bytes(b"old")
+    web.db.ex("INSERT INTO trash(original_path, trash_path, size, created, kind) VALUES(?,?,3,0,'dedup')",
+              (str(show_dir / "old.mkv"), str(dedup_trashed)))
+
+    r = client.post("/api/duplicates/excluded-dirs", json={"path": str(show_dir)})
+    assert r.status_code == 200
+    assert r.json()["restored"] == []
+    assert not (show_dir / "old.mkv").exists()
+    assert web.db.q1("SELECT * FROM trash WHERE kind='dedup'") is not None
+
+
+def test_excluded_dir_add_cancels_a_queued_job_touching_it(web_client, tmp_path, monkeypatch):
+    """Excluding a directory must stop anything still queued/running for it regardless of the
+    revert answer - letting a queued job keep moving files into a directory being excluded right
+    now would defeat the point of excluding it."""
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_resolve(*_a, **_k):
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(web, "_resolve_group", blocking_resolve)
+    show_dir = tmp_path / "Show A"; show_dir.mkdir()
+    a, b = show_dir / "ep1.mkv", show_dir / "ep1.alt.mkv"
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    for p in (a, b):
+        web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(p)))
+
+    job_holder = web._enqueue_resolve("group", {"group_id": 999, "keep_path": "x", "target_path": "x"})
+    assert started.wait(2)  # occupies the only worker thread
+    job_target = web._enqueue_resolve("group", {"group_id": gid, "keep_path": str(a), "target_path": str(a)})
+    assert web.db.q1("SELECT status FROM resolve_jobs WHERE id=?", (job_target,))["status"] == "queued"
+
+    r = client.post("/api/duplicates/excluded-dirs", json={"path": str(show_dir)})
+    assert r.status_code == 200
+    assert r.json()["canceled_jobs"] == [job_target]
+    row = web.db.q1("SELECT * FROM resolve_jobs WHERE id=?", (job_target,))
+    assert row["status"] == "canceled"
+
+    release.set()
+    _wait_for_resolve_jobs(client, [job_holder])
+
+
 def test_file_delete_file_and_dir(web_client, tmp_path, monkeypatch):
     client, web, *_ = web_client
     monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))

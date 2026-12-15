@@ -34,6 +34,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # frame comparison are much heavier than a probe, 0 = off
     "dedup_scan_interval_hours": 168,
     "dedup_similarity_threshold": 90,  # frame-comparison similarity (%) below which a pair is left ungrouped
+    # Folders no dedup scan may flag and no resolve/move may touch - distinct from library_roots
+    # (which only controls what's scanned for ENCODING candidates): a folder stays fully scanned
+    # and encoded as normal, it just never shows up as (or inside) a duplicate/stray suggestion.
+    "dedup_excluded_dirs": [],
     # When to encode
     "schedule_mode": "always",  # always | window
     "window_start": "01:00",
@@ -66,7 +70,11 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
 CREATE TABLE IF NOT EXISTS trash (
     id INTEGER PRIMARY KEY AUTOINCREMENT, original_path TEXT, trash_path TEXT,
-    size INTEGER, size_after INTEGER, created REAL
+    size INTEGER, size_after INTEGER, created REAL,
+    kind TEXT NOT NULL DEFAULT 'encode'  -- 'encode' (an original superseded by its encode) or
+                                          -- 'dedup' (a duplicate trashed by a resolve job) - lets
+                                          -- excluding a directory from dedup revert only ITS trash
+                                          -- entries without touching unrelated encode history.
 );
 CREATE TABLE IF NOT EXISTS dup_groups (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, confidence REAL, created REAL
@@ -109,6 +117,9 @@ _MIGRATIONS = [
     # _resolve_group/_move_stray) - distinct from `message`, which is only ever set once the job
     # reaches a terminal state (failed/canceled).
     "ALTER TABLE resolve_jobs ADD COLUMN step TEXT",
+    # See the trash table comment above - lets excluding a directory revert only its own dedup-
+    # resolve trash, never an unrelated encode's.
+    "ALTER TABLE trash ADD COLUMN kind TEXT NOT NULL DEFAULT 'encode'",
 ]
 
 

@@ -947,13 +947,52 @@ views.duplicates = async () => {
       <h2 style="margin:0 0 8px">Misplaced episodes</h2>
       <div class="muted small">A file whose name matches a show that otherwise lives together in one folder - probably downloaded loose and never filed away. Not a duplicate: moving one just relocates it, nothing gets trashed.</div>
       ${!strays.length ? '<div class="empty" style="margin-top:8px">None found.</div>' : strays.map(strayRowHtml).join("")}
+    </div>
+    <div class="card">
+      <h2 style="margin:0 0 8px">Excluded from deduping</h2>
+      <div class="muted small">Folders here are skipped by every scan and can't be moved or trashed by a resolve - anything already flagged inside one stays hidden until it's removed from this list. Separate from the library folders in Settings, which only control what's offered for encoding.</div>
+      <div class="row" style="margin-top:8px">
+        <input id="dupExcludeInput" style="flex:1" placeholder="/srv/media/Some Show">
+        <button id="dupExcludeAdd">Exclude</button>
+      </div>
+      <div style="margin-top:8px">
+        ${d.excluded_dirs.length ? d.excluded_dirs.map((dir) => `<div class="row" style="margin-top:4px">
+            <span class="small" style="flex:1;word-break:break-all">${esc(dir)}</span>
+            <button class="link danger" data-dupexcluderemove="${esc(dir)}">remove</button>
+          </div>`).join("") : '<div class="muted small">None.</div>'}
+      </div>
     </div>`;
     wireHandlers(clusters);
+    wireExcludedDirHandlers();
     renderResolveStatus(jobs);
     applyJobState(jobs, clusters);
     const st = await api("/api/duplicates/scan-status").catch(() => ({}));
     renderScanStatus(st);
     if (st.running) pollScan();
+  }
+
+  // Managing the dedup exclude list is a rare, deliberate action (not a polling tick), so a plain
+  // loadDuplicates() reload on add/remove is fine - no scroll/selection state worth preserving
+  // through it, unlike the routine background polling applyJobState exists to patch in place.
+  function wireExcludedDirHandlers() {
+    const input = $("#dupExcludeInput");
+    if (!input) return;
+    folderInput(input);
+    $("#dupExcludeAdd").onclick = async () => {
+      const path = input.value.trim();
+      if (!path) return;
+      const info = await act(() => api("/api/duplicates/excluded-dirs/check", { method: "POST", body: { path } }));
+      if (!info) return;
+      let revert = false;
+      if (info.revertible > 0) {
+        revert = confirm(`${info.revertible} file(s) already moved here by past dedup resolves haven't been permanently deleted yet. Revert them back to where they were?`);
+      }
+      const note = info.active_jobs > 0 ? ` - ${info.active_jobs} in-progress job(s) here were canceled and rolled back` : "";
+      if (await act(() => api("/api/duplicates/excluded-dirs", { method: "POST", body: { path, revert } }), `Excluded${note}`)) loadDuplicates();
+    };
+    $$("[data-dupexcluderemove]").forEach((b) => (b.onclick = async () => {
+      if (await act(() => api(`/api/duplicates/excluded-dirs?path=${encodeURIComponent(b.dataset.dupexcluderemove)}`, { method: "DELETE" }), "Removed")) loadDuplicates();
+    }));
   }
 
   await loadDuplicates();

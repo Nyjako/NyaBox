@@ -133,6 +133,18 @@ def _is_ancestor_or_same(a: str, b: str) -> bool:
     return a == b or b.startswith(a + "/") or a.startswith(b + "/")
 
 
+def under_excluded_dir(path: str, excluded_dirs: list[str] | None) -> bool:
+    """True if `path` sits at or under any of `excluded_dirs` - settings["dedup_excluded_dirs"],
+    folders no scan may flag and no resolve/move may touch (see web.py's add/remove endpoints).
+    Shared with web.py so a scan's own notion of "excluded" always matches what the dashboard
+    already hid/blocked."""
+    for d in excluded_dirs or ():
+        d = d.rstrip("/")
+        if path == d or path.startswith(d + "/"):
+            return True
+    return False
+
+
 def _normalize_folder_name(path: str) -> str:
     """Folder-name key for find_folder_duplicates - deliberately lighter-touch than
     normalize_name(): a folder stands for a whole show, so stripping bracketed suffixes or
@@ -150,7 +162,8 @@ def _normalize_folder_name(path: str) -> str:
     return re.sub(r"\s+", " ", stem).strip().lower()
 
 
-def find_folder_duplicates(progress: Callable[[int, int], None] | None = None) -> int:
+def find_folder_duplicates(progress: Callable[[int, int], None] | None = None,
+                            excluded_dirs: list[str] | None = None) -> int:
     """Whole-folder duplicates: two folders anywhere in the library with the same normalized name
     (see _normalize_folder_name) and exactly the same number of files are presumed to be the same
     show backed up in a second (or third) place - cheaper and far more robust than per-episode
@@ -172,7 +185,7 @@ def find_folder_duplicates(progress: Callable[[int, int], None] | None = None) -
     busy = busy_paths()
     by_dir: dict[str, list[str]] = {}
     for r in db.q("SELECT path FROM files"):
-        if r["path"] in busy:
+        if r["path"] in busy or under_excluded_dir(r["path"], excluded_dirs):
             continue
         by_dir.setdefault(os.path.dirname(r["path"]), []).append(r["path"])
 
@@ -234,7 +247,8 @@ def _title_prefix_match(file_key: str, folder_key: str) -> bool:
     return file_key == folder_key or file_key.startswith(folder_key + " ")
 
 
-def find_stray_episodes(progress: Callable[[int, int], None] | None = None) -> int:
+def find_stray_episodes(progress: Callable[[int, int], None] | None = None,
+                         excluded_dirs: list[str] | None = None) -> int:
     """A single loose file whose name matches a show that otherwise lives together in one other
     folder - normally because it was downloaded straight into a staging/"to watch" folder (or
     anywhere else) and never got filed away with the rest of its show. Judged purely by path and
@@ -245,7 +259,7 @@ def find_stray_episodes(progress: Callable[[int, int], None] | None = None) -> i
     busy = busy_paths()
     by_dir: dict[str, list[str]] = {}
     for r in db.q("SELECT path FROM files"):
-        if r["path"] in busy:
+        if r["path"] in busy or under_excluded_dir(r["path"], excluded_dirs):
             continue
         by_dir.setdefault(os.path.dirname(r["path"]), []).append(r["path"])
 
@@ -297,7 +311,7 @@ def find_stray_episodes(progress: Callable[[int, int], None] | None = None) -> i
 
 
 def find_exact_duplicates(progress: Callable[[int, int], None] | None = None,
-                           exclude: set[str] | None = None) -> int:
+                           exclude: set[str] | None = None, excluded_dirs: list[str] | None = None) -> int:
     """Group files already in the library (the regular scan's results - this never walks the
     filesystem or re-probes anything itself) by size (cheap), hash the ones that collide, and
     record any that come out byte-identical. Returns how many groups were found. `exclude` is
@@ -306,7 +320,8 @@ def find_exact_duplicates(progress: Callable[[int, int], None] | None = None,
     busy = busy_paths()
     exclude = exclude or set()
     rows = [r for r in db.q("SELECT path, size, content_hash FROM files")
-            if r["path"] not in busy and r["path"] not in exclude and r["size"]]
+            if r["path"] not in busy and r["path"] not in exclude and r["size"]
+            and not under_excluded_dir(r["path"], excluded_dirs)]
     by_size: dict[int, list[dict]] = {}
     for r in rows:
         by_size.setdefault(r["size"], []).append(r)
@@ -345,7 +360,7 @@ _DURATION_TOLERANCE_FLOOR_S = 3.0
 
 
 def find_name_duplicates(progress: Callable[[int, int], None] | None = None,
-                          exclude: set[str] | None = None) -> int:
+                          exclude: set[str] | None = None, excluded_dirs: list[str] | None = None) -> int:
     """Group files with the same normalized name anywhere in the library, split into clusters
     whose durations are all close to their neighbour's (catches different-quality copies of the
     same episode/movie; requiring duration closeness on top of the name match is what keeps two
@@ -355,7 +370,8 @@ def find_name_duplicates(progress: Callable[[int, int], None] | None = None,
     busy = busy_paths()
     exclude = exclude or set()
     rows = [r for r in db.q("SELECT path, duration FROM files")
-            if r["path"] not in busy and r["path"] not in exclude and r["duration"]]
+            if r["path"] not in busy and r["path"] not in exclude and r["duration"]
+            and not under_excluded_dir(r["path"], excluded_dirs)]
     if progress:
         progress(0, len(rows))
     by_key: dict[str, list[dict]] = {}
@@ -623,7 +639,8 @@ def _match_cluster_visually_large(cluster: list[dict], threshold: float,
 def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = VISUAL_SIMILARITY_THRESHOLD,
                             progress: Callable[[int, int], None] | None = None,
                             should_yield: Callable[[], bool] | None = None,
-                            yield_state: dict | None = None) -> int:
+                            yield_state: dict | None = None,
+                            excluded_dirs: list[str] | None = None) -> int:
     """Frame-similarity comparison for files with no usable name match. `exclude` is normally
     every path the exact/name passes already matched this scan - no point running the slowest,
     most expensive check on files already resolved by a cheaper one. Pairs scoring below
@@ -638,7 +655,8 @@ def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = V
     busy = busy_paths()
     exclude = exclude or set()
     rows = [r for r in db.q("SELECT path, duration, phash FROM files")
-            if r["path"] not in busy and r["path"] not in exclude and r["duration"]]
+            if r["path"] not in busy and r["path"] not in exclude and r["duration"]
+            and not under_excluded_dir(r["path"], excluded_dirs)]
     rows.sort(key=lambda r: r["duration"])
 
     clusters: list[list[dict]] = []
@@ -740,8 +758,9 @@ def run_dedup_scan(settings: dict | None = None, force: bool = False,
         def report(stage: str, checked: int, total: int) -> None:
             db.set_state("dedup_scan", {"running": True, "stage": stage, "checked": checked, "total": total})
 
+        excluded_dirs = settings.get("dedup_excluded_dirs", [])
         db.set_state("dedup_scan", {"running": True, "stage": "folder", "checked": 0, "total": 0})
-        stats["folder"] = find_folder_duplicates(lambda c, t: report("folder", c, t))
+        stats["folder"] = find_folder_duplicates(lambda c, t: report("folder", c, t), excluded_dirs=excluded_dirs)
         covered = {r["path"] for r in db.q("SELECT path FROM dup_members")}
 
         # Cheap (no ffmpeg) like the folder pass, and unrelated to duplicate-matching, so it's
@@ -749,18 +768,20 @@ def run_dedup_scan(settings: dict | None = None, force: bool = False,
         # yielded visual pass. Dismissals persist via stray_ignored, same idea as dup_ignored.
         db.ex("DELETE FROM stray_files")
         db.set_state("dedup_scan", {"running": True, "stage": "stray", "checked": 0, "total": 0})
-        stats["stray"] = find_stray_episodes(lambda c, t: report("stray", c, t))
+        stats["stray"] = find_stray_episodes(lambda c, t: report("stray", c, t), excluded_dirs=excluded_dirs)
 
         db.set_state("dedup_scan", {"running": True, "stage": "exact", "checked": 0, "total": 0})
-        stats["exact"] = find_exact_duplicates(lambda c, t: report("exact", c, t), exclude=covered)
-        stats["name"] = find_name_duplicates(lambda c, t: report("name", c, t), exclude=covered)
+        stats["exact"] = find_exact_duplicates(lambda c, t: report("exact", c, t), exclude=covered,
+                                                excluded_dirs=excluded_dirs)
+        stats["name"] = find_name_duplicates(lambda c, t: report("name", c, t), exclude=covered,
+                                              excluded_dirs=excluded_dirs)
         covered = {r["path"] for r in db.q("SELECT path FROM dup_members")}
         threshold = settings.get("dedup_similarity_threshold", VISUAL_SIMILARITY_THRESHOLD)
         yield_state = {"yielded": False}
         stats["visual"] = find_visual_duplicates(exclude=covered, threshold=threshold,
                                                  progress=lambda c, t: report("visual", c, t),
                                                  should_yield=None if force else should_yield,
-                                                 yield_state=yield_state)
+                                                 yield_state=yield_state, excluded_dirs=excluded_dirs)
         stats["yielded"] = yield_state["yielded"]
         db.set_state("dedup_scan_yielded", yield_state["yielded"])
     stats["finished"] = time.time()

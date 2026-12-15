@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from . import db, logs, logsetup, remote, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
-from .dedup import busy_paths, group_signature, quality_score, recommend_best
+from .dedup import busy_paths, group_signature, quality_score, recommend_best, under_excluded_dir
 from .encoder import EncodeError, move_to_trash, restore_from_trash
 from .subtitles import merge_missing_subtitles, relocate_subtitles
 from .scanner import is_already_efficient, is_candidate, queue_paths, savings_ratio
@@ -599,13 +599,24 @@ def trash_delete_batch(req: TrashBatchReq):
     return {"deleted": deleted, "failed": failed}
 
 
+def _excluded_dirs(settings: dict | None = None) -> list[str]:
+    return (settings or db.get_settings()).get("dedup_excluded_dirs", [])
+
+
+def _group_touches_excluded(paths: list[str], excluded: list[str]) -> bool:
+    return any(under_excluded_dir(p, excluded) for p in paths)
+
+
 # ------------------------------------------------------------------ duplicates
 @app.get("/api/duplicates", dependencies=[Depends(auth)])
 def duplicates():
+    excluded = _excluded_dirs()
     groups = db.q("SELECT * FROM dup_groups ORDER BY id")
     out = []
     for g in groups:
         members = db.q("SELECT path FROM dup_members WHERE group_id=? ORDER BY path", (g["id"],))
+        if _group_touches_excluded([m["path"] for m in members], excluded):
+            continue  # excluded from deduping - hidden until the directory is un-excluded
         files = [f for m in members if (f := db.q1("SELECT * FROM files WHERE path=?", (m["path"],)))]
         if len(files) < 2:
             continue  # a member vanished since the scan (moved/deleted outside the dashboard)
@@ -614,7 +625,7 @@ def duplicates():
         recommended = recommend_best(files) if g["kind"] != "exact" else None
         out.append({"id": g["id"], "kind": g["kind"], "confidence": g["confidence"], "files": files,
                     "recommended_path": recommended})
-    return {"groups": out, "last_scan": db.get_state("last_dedup_scan", 0)}
+    return {"groups": out, "last_scan": db.get_state("last_dedup_scan", 0), "excluded_dirs": excluded}
 
 
 @app.post("/api/duplicates/scan", dependencies=[Depends(auth)])
@@ -714,6 +725,12 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str,
         raise HTTPException(409, f"{names} queued or encoding right now - try again once that's done")
 
     settings = db.get_settings()
+    # Re-checked here for the same reason as the busy check above: a directory could have been
+    # excluded from deduping sometime between this job being enqueued and actually running.
+    excluded = _excluded_dirs(settings)
+    if _group_touches_excluded(members, excluded):
+        raise HTTPException(409, "this directory is excluded from deduping")
+
     undo: list = []
     unrecoverable: list[str] = []
 
@@ -737,7 +754,7 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str,
             _set_resolve_step(job_id, f"merging subtitles from {os.path.basename(target_path)}")
             merge_missing_subtitles(keep_path, target_path)
             _set_resolve_step(job_id, f"moving {os.path.basename(target_path)} to kept originals")
-            trashed = move_to_trash(target_path, settings)
+            trashed = move_to_trash(target_path, settings, kind="dedup")
             _trash_undo(trashed, unrecoverable, target_path, undo)
             db.ex("DELETE FROM files WHERE path=?", (target_path,))
 
@@ -765,7 +782,7 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str,
             _set_resolve_step(job_id, f"relocating subtitles for {os.path.basename(p)}")
             relocate_subtitles(p, target_path, undo)
             _set_resolve_step(job_id, f"moving {os.path.basename(p)} to kept originals")
-            trashed = move_to_trash(p, settings)
+            trashed = move_to_trash(p, settings, kind="dedup")
             _trash_undo(trashed, unrecoverable, p, undo)
         db.ex("DELETE FROM files WHERE path=?", (p,))
     checkpoint()
@@ -785,6 +802,9 @@ def _move_stray(path: str, home_dir: str, job_id: int | None = None, cancel_chec
         # Same reasoning as _resolve_group's own check: this file could have been queued for
         # encoding sometime between the scan that flagged it and this job actually running.
         raise ValueError(f"{os.path.basename(path)} is queued or encoding right now - try again once that's done")
+    excluded = _excluded_dirs()
+    if under_excluded_dir(path, excluded) or under_excluded_dir(home_dir, excluded):
+        raise ValueError("this directory is excluded from deduping")
     if cancel_check and cancel_check():
         raise ResolveCanceled()
     dest = os.path.join(home_dir, os.path.basename(path))
@@ -962,8 +982,11 @@ def dismiss_resolve_job(job_id: int):
 # ------------------------------------------------------------------ stray (misplaced) episodes
 @app.get("/api/strays", dependencies=[Depends(auth)])
 def strays():
+    excluded = _excluded_dirs()
     out = []
     for r in db.q("SELECT * FROM stray_files ORDER BY id"):
+        if under_excluded_dir(r["path"], excluded) or under_excluded_dir(r["home_dir"], excluded):
+            continue  # excluded from deduping - hidden until the directory is un-excluded
         f = db.q1("SELECT * FROM files WHERE path=?", (r["path"],))
         if not f:
             continue  # vanished since the scan (moved/deleted outside the dashboard)
@@ -976,6 +999,9 @@ def move_stray(stray_id: int):
     row = db.q1("SELECT * FROM stray_files WHERE id=?", (stray_id,))
     if not row:
         raise HTTPException(404)
+    excluded = _excluded_dirs()
+    if under_excluded_dir(row["path"], excluded) or under_excluded_dir(row["home_dir"], excluded):
+        raise HTTPException(409, "this directory is excluded from deduping")
     job_id = _enqueue_resolve("stray", {"path": row["path"], "home_dir": row["home_dir"]})
     return {"job_id": job_id}
 
@@ -988,6 +1014,107 @@ def dismiss_stray(stray_id: int):
     db.ex("INSERT OR IGNORE INTO stray_ignored(key, created) VALUES(?,?)", (row["path"], time.time()))
     db.ex("DELETE FROM stray_files WHERE id=?", (stray_id,))
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ dedup exclusions (own list -
+# deliberately separate from library_roots/skip_codecs, which only ever affect what's offered for
+# ENCODING; a folder listed here is still scanned and still gets encoded as normal, it just never
+# shows up as, or inside, a duplicate/stray suggestion, and nothing here can move or trash it)
+#
+# Registered before the parameterized /api/duplicates/{group_id} routes below, same reason as
+# folder-group/resolve just after this: Starlette matches by position, and {group_id} would
+# otherwise swallow DELETE /api/duplicates/excluded-dirs first, failing int parsing (422) instead
+# of ever reaching remove_excluded_dir.
+class ExcludedDirReq(BaseModel):
+    path: str
+
+
+class ExcludedDirAddReq(ExcludedDirReq):
+    revert: bool = False
+
+
+def _resolve_job_touches(job: dict, path: str) -> bool:
+    """Whether a queued/running/canceling job would move or trash anything under `path` - unlike
+    _resolve_job_subject (which only names ONE path, for display), this checks every member of a
+    "group" job's duplicate group, not just its keep_path/target_path, since any of the others is
+    just as much something _resolve_group would move into Kept originals."""
+    payload = json.loads(job["payload"])
+    if job["kind"] == "stray":
+        return (under_excluded_dir(payload.get("path", ""), [path])
+                or under_excluded_dir(payload.get("home_dir", ""), [path]))
+    members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (payload.get("group_id"),))]
+    if not members:  # the group's own rows are already gone - fall back to what the payload itself names
+        members = [p for p in (payload.get("keep_path"), payload.get("target_path")) if p]
+    return any(under_excluded_dir(p, [path]) for p in members)
+
+
+@app.post("/api/duplicates/excluded-dirs/check", dependencies=[Depends(auth)])
+def check_excluded_dir(req: ExcludedDirReq):
+    """What adding this directory to the exclude list would actually affect, so the dashboard can
+    ask before anything happens instead of after. `revertible`: trashed originals from a PAST
+    dedup resolve (never an encode's - see the trash table's `kind` column) with this directory as
+    their original home, still sitting in the trash and so still recoverable - but not once
+    keep_originals_days purges them. `active_jobs`: queued/running/being-canceled resolve jobs
+    about a file under this directory - these are always stopped and rolled back once the
+    directory is actually excluded (see add_excluded_dir), regardless of the revert answer."""
+    path = _check_dir(req.path)
+    revertible = sum(1 for r in db.q("SELECT original_path FROM trash WHERE kind='dedup'")
+                      if under_excluded_dir(r["original_path"], [path]))
+    active_rows = db.q("SELECT kind, payload FROM resolve_jobs WHERE status IN ('queued','running','canceling')")
+    active_jobs = sum(1 for j in active_rows if _resolve_job_touches(j, path))
+    return {"revertible": revertible, "active_jobs": active_jobs}
+
+
+@app.post("/api/duplicates/excluded-dirs", dependencies=[Depends(auth)])
+def add_excluded_dir(req: ExcludedDirAddReq):
+    """Excludes a directory from every future dedup scan and from ever being resolved/moved again
+    (see dedup.under_excluded_dir, and the checks in _resolve_group/_move_stray and the enqueue
+    endpoints above). Two side effects, both scoped to this one directory:
+      * any resolve job still queued/running/being-canceled for a file under it is stopped right
+        now - immediately if it hadn't started, rolled back if it had (same machinery as a manual
+        Cancel). This always happens, regardless of `revert`: letting one keep moving files into a
+        directory that's being excluded this very moment would defeat the point of excluding it.
+      * if `revert` is set, every trashed original from a PAST dedup resolve under this directory
+        (kind='dedup' only - an encode's own trashing is never touched) is restored to where it
+        came from, best-effort - one restore failing never stops the rest."""
+    path = _check_dir(req.path)
+    dirs = _excluded_dirs()
+    if path not in dirs:
+        db.set_settings({"dedup_excluded_dirs": dirs + [path]})
+
+    canceled = []
+    active_rows = db.q("SELECT id, kind, payload FROM resolve_jobs WHERE status IN ('queued','running','canceling')")
+    for j in active_rows:
+        if not _resolve_job_touches(j, path):
+            continue
+        try:
+            cancel_resolve_job(j["id"])
+            canceled.append(j["id"])
+        except HTTPException:
+            pass  # already reached a terminal state between the SELECT above and here
+
+    restored, errors = [], []
+    if req.revert:
+        for r in db.q("SELECT id, original_path FROM trash WHERE kind='dedup'"):
+            if not under_excluded_dir(r["original_path"], [path]):
+                continue
+            try:
+                restored.append(restore_from_trash(r["id"]))
+            except (EncodeError, OSError) as e:
+                errors.append(f"{r['original_path']}: {e}")
+
+    return {"dirs": _excluded_dirs(), "canceled_jobs": canceled, "restored": restored, "errors": errors}
+
+
+@app.delete("/api/duplicates/excluded-dirs", dependencies=[Depends(auth)])
+def remove_excluded_dir(path: str):
+    """Un-excludes a directory - the next scan (automatic or "Scan now") picks it back up on its
+    own, nothing to do here beyond forgetting it. Excluding never deleted anything, so there's
+    nothing to redo in this direction either."""
+    p = os.path.normpath(path)
+    dirs = [d for d in _excluded_dirs() if d != p]
+    db.set_settings({"dedup_excluded_dirs": dirs})
+    return {"dirs": dirs}
 
 
 class ResolveFolderGroupReq(BaseModel):
@@ -1008,12 +1135,15 @@ def resolve_folder_group(req: ResolveFolderGroupReq):
     made here, synchronously (cheap - no file I/O); only the actual move is deferred to the
     background queue, one group at a time."""
     target_dir = os.path.normpath(req.target_dir)
+    excluded = _excluded_dirs()
     queued, failed = [], []
     for gid in req.group_ids:
         try:
             members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (gid,))]
             if not members:
                 raise ValueError("group not found")
+            if _group_touches_excluded(members, excluded) or under_excluded_dir(target_dir, excluded):
+                raise ValueError("this directory is excluded from deduping")
             target_member = next((p for p in members if os.path.dirname(p) == target_dir), None)
             if not target_member:
                 raise ValueError("no member of this group is in that folder")
@@ -1045,6 +1175,8 @@ def resolve_duplicate(group_id: int, req: ResolveDupReq):
         raise HTTPException(400, "keep_path isn't a member of this group")
     if target_path not in members:
         raise HTTPException(400, "target_path isn't a member of this group")
+    if _group_touches_excluded(members, _excluded_dirs()):
+        raise HTTPException(409, "this directory is excluded from deduping")
     job_id = _enqueue_resolve("group", {"group_id": group_id, "keep_path": keep_path, "target_path": target_path})
     return {"job_id": job_id}
 
