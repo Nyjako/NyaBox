@@ -71,10 +71,15 @@ CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
 CREATE TABLE IF NOT EXISTS trash (
     id INTEGER PRIMARY KEY AUTOINCREMENT, original_path TEXT, trash_path TEXT,
     size INTEGER, size_after INTEGER, created REAL,
-    kind TEXT NOT NULL DEFAULT 'encode'  -- 'encode' (an original superseded by its encode) or
-                                          -- 'dedup' (a duplicate trashed by a resolve job) - lets
-                                          -- excluding a directory from dedup revert only ITS trash
-                                          -- entries without touching unrelated encode history.
+    kind TEXT NOT NULL DEFAULT 'encode',  -- 'encode' (an original superseded by its encode) or
+                                           -- 'dedup' (a duplicate trashed by a resolve job) - lets
+                                           -- excluding a directory from dedup revert only ITS trash
+                                           -- entries without touching unrelated encode history.
+    peer_path TEXT  -- kind='dedup' only: where the copy that replaced this one ended up living.
+                     -- original_path is wherever THIS file happened to be (could be any drive);
+                     -- peer_path is the OTHER side of the same resolve, the survivor's final
+                     -- location - needed because excluding the DESTINATION directory must still
+                     -- revert a duplicate that was trashed from some other, unrelated folder.
 );
 CREATE TABLE IF NOT EXISTS dup_groups (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, confidence REAL, created REAL
@@ -120,6 +125,9 @@ _MIGRATIONS = [
     # See the trash table comment above - lets excluding a directory revert only its own dedup-
     # resolve trash, never an unrelated encode's.
     "ALTER TABLE trash ADD COLUMN kind TEXT NOT NULL DEFAULT 'encode'",
+    # See the trash table comment above - the OTHER side of a dedup resolve, so excluding the
+    # destination directory can still find and revert a duplicate trashed from elsewhere.
+    "ALTER TABLE trash ADD COLUMN peer_path TEXT",
 ]
 
 

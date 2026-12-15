@@ -985,7 +985,7 @@ views.duplicates = async () => {
       if (!info) return;
       let revert = false;
       if (info.revertible > 0) {
-        revert = confirm(`${info.revertible} file(s) already moved here by past dedup resolves haven't been permanently deleted yet. Revert them back to where they were?`);
+        revert = confirm(`${info.revertible} duplicate file(s) already removed by past dedup resolves involving this folder (as the copy kept, or the one discarded) haven't been permanently deleted yet. Revert them back to where they were?`);
       }
       const note = info.active_jobs > 0 ? ` - ${info.active_jobs} in-progress job(s) here were canceled and rolled back` : "";
       if (await act(() => api("/api/duplicates/excluded-dirs", { method: "POST", body: { path, revert } }), `Excluded${note}`)) loadDuplicates();

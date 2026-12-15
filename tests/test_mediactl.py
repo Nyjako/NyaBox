@@ -3069,6 +3069,44 @@ def test_excluded_dir_add_cancels_a_queued_job_touching_it(web_client, tmp_path,
     _wait_for_resolve_jobs(client, [job_holder])
 
 
+def test_excluded_dir_revert_restores_cross_drive_duplicate_trashed_elsewhere(web_client, tmp_path, monkeypatch):
+    """The scenario that matters in practice: deduping /driveA/Show/ep1.mkv against
+    /driveB/Show/ep1.mkv and keeping driveB's copy trashes driveA's original from a folder that has
+    nothing to do with driveB. Excluding driveB (the destination that was actually kept) with
+    revert must still find and restore that driveA original - not just a trash entry that
+    physically lived under driveB itself."""
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    drive_a = tmp_path / "driveA" / "Show"; drive_a.mkdir(parents=True)
+    drive_b = tmp_path / "driveB" / "Show"; drive_b.mkdir(parents=True)
+    a = drive_a / "ep1.mkv"; a.write_bytes(b"a-content")
+    b = drive_b / "ep1.mkv"; b.write_bytes(b"b-content")
+    for p in (a, b):
+        web.db.ex("INSERT INTO files(path, root, size) VALUES(?,?,?)", (str(p), str(tmp_path), 1))
+    gid = web.db.ex("INSERT INTO dup_groups(kind, created) VALUES('exact', 0)")
+    for p in (a, b):
+        web.db.ex("INSERT INTO dup_members(group_id, path) VALUES(?,?)", (gid, str(p)))
+
+    r = client.post(f"/api/duplicates/{gid}/resolve", json={"keep_path": str(b)})
+    assert r.status_code == 200
+    job = _wait_for_resolve_jobs(client, [r.json()["job_id"]])[0]
+    assert job["status"] == "done"
+    assert not a.exists() and b.read_bytes() == b"b-content"
+
+    trash_row = web.db.q1("SELECT * FROM trash WHERE kind='dedup'")
+    assert trash_row["original_path"] == str(a) and trash_row["peer_path"] == str(b)
+
+    check = client.post("/api/duplicates/excluded-dirs/check", json={"path": str(drive_b)})
+    assert check.json()["revertible"] == 1
+
+    resp = client.post("/api/duplicates/excluded-dirs", json={"path": str(drive_b), "revert": True})
+    assert resp.status_code == 200
+    assert resp.json()["restored"] == [str(a)]
+    assert a.exists() and a.read_bytes() == b"a-content"
+    assert web.db.q("SELECT * FROM trash WHERE kind='dedup'") == []
+
+
 def test_file_delete_file_and_dir(web_client, tmp_path, monkeypatch):
     client, web, *_ = web_client
     monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))

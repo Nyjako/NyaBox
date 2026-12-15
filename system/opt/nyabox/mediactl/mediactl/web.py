@@ -754,7 +754,7 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str,
             _set_resolve_step(job_id, f"merging subtitles from {os.path.basename(target_path)}")
             merge_missing_subtitles(keep_path, target_path)
             _set_resolve_step(job_id, f"moving {os.path.basename(target_path)} to kept originals")
-            trashed = move_to_trash(target_path, settings, kind="dedup")
+            trashed = move_to_trash(target_path, settings, kind="dedup", peer_path=target_path)
             _trash_undo(trashed, unrecoverable, target_path, undo)
             db.ex("DELETE FROM files WHERE path=?", (target_path,))
 
@@ -782,7 +782,7 @@ def _resolve_group(group_id: int, keep_path: str, target_path: str,
             _set_resolve_step(job_id, f"relocating subtitles for {os.path.basename(p)}")
             relocate_subtitles(p, target_path, undo)
             _set_resolve_step(job_id, f"moving {os.path.basename(p)} to kept originals")
-            trashed = move_to_trash(p, settings, kind="dedup")
+            trashed = move_to_trash(p, settings, kind="dedup", peer_path=target_path)
             _trash_undo(trashed, unrecoverable, p, undo)
         db.ex("DELETE FROM files WHERE path=?", (p,))
     checkpoint()
@@ -1033,6 +1033,15 @@ class ExcludedDirAddReq(ExcludedDirReq):
     revert: bool = False
 
 
+def _trash_row_under(row: dict, path: str) -> bool:
+    """Whether a dedup-trash row belongs to `path`: either the trashed file itself lived there
+    (original_path), or it was trashed in favor of a copy that ended up living there (peer_path) -
+    the duplicate on the OTHER drive from a cross-drive resolve, which excluding just the
+    destination directory must still be able to find and revert."""
+    return under_excluded_dir(row["original_path"], [path]) or (
+        row.get("peer_path") and under_excluded_dir(row["peer_path"], [path]))
+
+
 def _resolve_job_touches(job: dict, path: str) -> bool:
     """Whether a queued/running/canceling job would move or trash anything under `path` - unlike
     _resolve_job_subject (which only names ONE path, for display), this checks every member of a
@@ -1052,14 +1061,16 @@ def _resolve_job_touches(job: dict, path: str) -> bool:
 def check_excluded_dir(req: ExcludedDirReq):
     """What adding this directory to the exclude list would actually affect, so the dashboard can
     ask before anything happens instead of after. `revertible`: trashed originals from a PAST
-    dedup resolve (never an encode's - see the trash table's `kind` column) with this directory as
-    their original home, still sitting in the trash and so still recoverable - but not once
-    keep_originals_days purges them. `active_jobs`: queued/running/being-canceled resolve jobs
-    about a file under this directory - these are always stopped and rolled back once the
-    directory is actually excluded (see add_excluded_dir), regardless of the revert answer."""
+    dedup resolve (never an encode's - see the trash table's `kind` column) that either lived here
+    themselves or were trashed in favor of a copy that ended up here (see _trash_row_under - a
+    cross-drive resolve's duplicate can be sitting in a completely different folder), still
+    sitting in the trash and so still recoverable - but not once keep_originals_days purges them.
+    `active_jobs`: queued/running/being-canceled resolve jobs about a file under this directory -
+    these are always stopped and rolled back once the directory is actually excluded (see
+    add_excluded_dir), regardless of the revert answer."""
     path = _check_dir(req.path)
-    revertible = sum(1 for r in db.q("SELECT original_path FROM trash WHERE kind='dedup'")
-                      if under_excluded_dir(r["original_path"], [path]))
+    revertible = sum(1 for r in db.q("SELECT original_path, peer_path FROM trash WHERE kind='dedup'")
+                      if _trash_row_under(r, path))
     active_rows = db.q("SELECT kind, payload FROM resolve_jobs WHERE status IN ('queued','running','canceling')")
     active_jobs = sum(1 for j in active_rows if _resolve_job_touches(j, path))
     return {"revertible": revertible, "active_jobs": active_jobs}
@@ -1074,9 +1085,11 @@ def add_excluded_dir(req: ExcludedDirAddReq):
         now - immediately if it hadn't started, rolled back if it had (same machinery as a manual
         Cancel). This always happens, regardless of `revert`: letting one keep moving files into a
         directory that's being excluded this very moment would defeat the point of excluding it.
-      * if `revert` is set, every trashed original from a PAST dedup resolve under this directory
-        (kind='dedup' only - an encode's own trashing is never touched) is restored to where it
-        came from, best-effort - one restore failing never stops the rest."""
+      * if `revert` is set, every trashed original from a PAST dedup resolve belonging to this
+        directory - see _trash_row_under, which also catches a duplicate trashed from some other
+        folder entirely in favor of a copy that ended up here (kind='dedup' only - an encode's own
+        trashing is never touched) - is restored to where it came from, best-effort - one restore
+        failing never stops the rest."""
     path = _check_dir(req.path)
     dirs = _excluded_dirs()
     if path not in dirs:
@@ -1095,8 +1108,8 @@ def add_excluded_dir(req: ExcludedDirAddReq):
 
     restored, errors = [], []
     if req.revert:
-        for r in db.q("SELECT id, original_path FROM trash WHERE kind='dedup'"):
-            if not under_excluded_dir(r["original_path"], [path]):
+        for r in db.q("SELECT id, original_path, peer_path FROM trash WHERE kind='dedup'"):
+            if not _trash_row_under(r, path):
                 continue
             try:
                 restored.append(restore_from_trash(r["id"]))

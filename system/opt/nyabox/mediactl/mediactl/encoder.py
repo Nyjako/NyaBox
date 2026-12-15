@@ -136,7 +136,8 @@ def library_root_for(path: str, roots: list[str]) -> str:
     return best or os.path.dirname(path)
 
 
-def move_to_trash(path: str, settings: dict, size_after: int | None = None, kind: str = "encode") -> str | None:
+def move_to_trash(path: str, settings: dict, size_after: int | None = None, kind: str = "encode",
+                   peer_path: str | None = None) -> str | None:
     if settings["keep_originals_days"] <= 0:
         os.remove(path)
         return None
@@ -149,8 +150,8 @@ def move_to_trash(path: str, settings: dict, size_after: int | None = None, kind
     if dest.exists():
         dest = dest.with_name(f"{dest.stem}.{int(time.time())}{dest.suffix}")
     shutil.move(path, dest)
-    db.ex("INSERT INTO trash(original_path,trash_path,size,size_after,created,kind) VALUES(?,?,?,?,?,?)",
-          (path, str(dest), dest.stat().st_size, size_after, time.time(), kind))
+    db.ex("INSERT INTO trash(original_path,trash_path,size,size_after,created,kind,peer_path) VALUES(?,?,?,?,?,?,?)",
+          (path, str(dest), dest.stat().st_size, size_after, time.time(), kind, peer_path))
     return str(dest)
 
 
