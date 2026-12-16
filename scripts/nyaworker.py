@@ -9,9 +9,9 @@ It then asks for the dashboard's password (the same one you log into the dashboa
 separate account needed) and starts asking the server for queued encode jobs. Stop it any time
 with Ctrl+C; whatever it was working on just goes back into the server's queue.
 
-Requirements on THIS machine: Python 3.9+, ffmpeg + ffprobe on PATH, and (on Linux/macOS) the
-`smbclient` command (Debian/Ubuntu: `apt install smbclient`, Arch: `pacman -S smbclient`, macOS:
-`brew install samba`) to reach the server's SMB share. Windows has everything it needs built in.
+Requirements on THIS machine: just Python 3.9+ and ffmpeg + ffprobe on PATH - source/result files
+move over the same plain HTTP connection as everything else, so there's no SMB client, no share to
+mount, nothing OS-specific to install.
 
 Software (libx265) encoding by default - add --encoder vaapi to use this machine's own GPU
 (AMD or Intel, Linux only) instead; the quality/preset numbers still come from the server either
@@ -26,7 +26,6 @@ import base64
 import getpass
 import json
 import os
-import platform
 import shutil
 import socket
 import subprocess
@@ -37,19 +36,20 @@ import time
 import urllib.error
 import urllib.request
 
-SHARE_NAME = "nyabox"
-SHARE_USER = "nyabox"
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 RENDER_DEVICE = os.environ.get("RENDER_DEVICE", "/dev/dri/renderD128")
 MKV_INCOMPATIBLE_SUBS = {"mov_text", "eia_608"}
+_CHUNK = 4 * 1024 * 1024
 
 
 class WorkerError(Exception):
     """Something this script can't recover from on its own - reported back as a failed job."""
 
 
-# ---------------------------------------------------------------------- dashboard API
+# ---------------------------------------------------------------------- dashboard API + transfer
+# File transfer is just two more calls on this same HTTP connection/credentials - no share to
+# mount, no OS-specific client, nothing to clean up if this script is killed mid-job.
 class Api:
     def __init__(self, server: str, port: int, name: str, password: str):
         self.base = f"http://{server}:{port}"
@@ -57,15 +57,12 @@ class Api:
         auth = base64.b64encode(f"{name}:{password}".encode()).decode()
         self.headers = {"Authorization": f"Basic {auth}", "Content-Type": "application/json"}
 
-    def _call(self, method: str, path: str, body: dict | None = None) -> dict:
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(self.base + path, data=data, headers=self.headers, method=method)
+    def _open(self, req: urllib.request.Request, timeout: float):
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return json.loads(r.read() or b"{}")
+            return urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")
-            raise WorkerError(f"{method} {path} -> {e.code}: {detail[:300]}") from e
+            raise WorkerError(f"{req.get_method()} {req.full_url} -> {e.code}: {detail[:300]}") from e
         except urllib.error.URLError as e:
             raise WorkerError(f"can't reach {self.base}: {e}") from e
         except TimeoutError as e:
@@ -73,7 +70,13 @@ class Api:
             # itself succeeded but the server just never answered in time - a slow/overloaded
             # server, not something this script can do anything about beyond retrying later, same
             # as the URLError case just above.
-            raise WorkerError(f"{self.base}{path} timed out waiting for a response: {e}") from e
+            raise WorkerError(f"{req.full_url} timed out waiting for a response: {e}") from e
+
+    def _call(self, method: str, path: str, body: dict | None = None) -> dict:
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, headers=self.headers, method=method)
+        with self._open(req, timeout=30) as r:
+            return json.loads(r.read() or b"{}")
 
     def next_job(self) -> dict | None:
         return self._call("GET", "/api/remote/jobs/next").get("job")
@@ -82,49 +85,27 @@ class Api:
         self._call("POST", f"/api/remote/jobs/{jid}/heartbeat",
                    {"progress": progress, "speed": speed, "eta": eta})
 
+    def download_source(self, jid: int, dest_path: str) -> None:
+        req = urllib.request.Request(self.base + f"/api/remote/jobs/{jid}/source",
+                                     headers=self.headers, method="GET")
+        with self._open(req, timeout=1800) as r, open(dest_path, "wb") as f:
+            while chunk := r.read(_CHUNK):
+                f.write(chunk)
+
+    def upload_result(self, jid: int, local_path: str) -> None:
+        headers = {**self.headers, "Content-Type": "application/octet-stream",
+                   "Content-Length": str(os.path.getsize(local_path))}
+        with open(local_path, "rb") as f:
+            req = urllib.request.Request(self.base + f"/api/remote/jobs/{jid}/result",
+                                         data=f, headers=headers, method="POST")
+            with self._open(req, timeout=1800) as r:
+                r.read()
+
     def done(self, jid: int) -> None:
         self._call("POST", f"/api/remote/jobs/{jid}/done")
 
     def failed(self, jid: int, message: str) -> None:
         self._call("POST", f"/api/remote/jobs/{jid}/failed", {"message": message})
-
-
-# ---------------------------------------------------------------------- SMB file transfer
-# No persistent mount, no root/admin privileges needed: each transfer is its own short-lived
-# connection, which also means there's nothing to clean up if this script is killed mid-job.
-def smb_get(server: str, password: str, rel_path: str, local_path: str) -> None:
-    if platform.system() == "Windows":
-        _net_use(server, password)
-        shutil.copyfile(_unc(server, rel_path), local_path)
-    else:
-        _smbclient(server, password, f'get "{rel_path}" "{local_path}"')
-
-
-def smb_put(server: str, password: str, local_path: str, rel_path: str) -> None:
-    if platform.system() == "Windows":
-        _net_use(server, password)
-        shutil.copyfile(local_path, _unc(server, rel_path))
-    else:
-        _smbclient(server, password, f'put "{local_path}" "{rel_path}"')
-
-
-def _unc(server: str, rel_path: str) -> str:
-    return f"\\\\{server}\\{SHARE_NAME}\\" + rel_path.replace("/", "\\")
-
-
-def _net_use(server: str, password: str) -> None:
-    subprocess.run(["net", "use", f"\\\\{server}\\{SHARE_NAME}", password, f"/user:{SHARE_USER}"],
-                    capture_output=True, text=True)  # ignore errors - e.g. "already connected"
-
-
-def _smbclient(server: str, password: str, command: str) -> None:
-    if not shutil.which("smbclient"):
-        raise WorkerError("smbclient not found - install it (see the top of this script) or run this on Windows")
-    env = {**os.environ, "PASSWD": password}
-    r = subprocess.run(["smbclient", f"//{server}/{SHARE_NAME}", "-U", SHARE_USER, "-c", command],
-                        capture_output=True, text=True, env=env, timeout=1800)
-    if r.returncode != 0:
-        raise WorkerError(f"smbclient {command.split()[0]} failed: {(r.stderr or r.stdout).strip()[-300:]}")
 
 
 # ---------------------------------------------------------------------- probing + encoding
@@ -237,11 +218,11 @@ def run_encode(cmd: list[str], duration: float, on_progress) -> None:
 
 
 # ---------------------------------------------------------------------- main loop
-def run_job(api: Api, server: str, password: str, job: dict, encoder: str = "cpu") -> None:
+def run_job(api: Api, job: dict, encoder: str = "cpu") -> None:
     jid = job["job_id"]
-    print(f"[{jid}] claimed {job['source_rel']}")
+    print(f"[{jid}] claimed {job.get('name', jid)}")
     with tempfile.TemporaryDirectory(prefix="nyaworker-") as tmp:
-        src = os.path.join(tmp, "source" + os.path.splitext(job["source_rel"])[1])
+        src = os.path.join(tmp, "source" + os.path.splitext(job.get("name", ""))[1])
         out = os.path.join(tmp, f"job{jid}.mkv")
         # The downloaded source and the encoded output sit side by side in the same tmp dir at
         # once - checked here, before touching the network, so a job that can't possibly fit
@@ -251,7 +232,7 @@ def run_job(api: Api, server: str, password: str, job: dict, encoder: str = "cpu
         if size is not None and shutil.disk_usage(tmp).free < size * 2.2:
             raise WorkerError(f"not enough free space here for this job ({size / 1e9:.1f} GB source)")
         print(f"[{jid}] downloading…")
-        smb_get(server, password, job["source_rel"], src)
+        api.download_source(jid, src)
         api.heartbeat(jid, 0.0, None, None)  # renew the lease - the download alone can take a while
         info = probe(src)
         if info["codec"] in job["skip_codecs"]:
@@ -265,7 +246,7 @@ def run_job(api: Api, server: str, password: str, job: dict, encoder: str = "cpu
         print(f"[{jid}] encoding…")
         run_encode(cmd, info["duration"], on_progress)
         print(f"[{jid}] uploading result…")
-        smb_put(server, password, out, job["output_rel"])
+        api.upload_result(jid, out)
     api.done(jid)
     print(f"[{jid}] done")
 
@@ -299,7 +280,7 @@ def main() -> None:
             time.sleep(args.poll_interval)
             continue
         try:
-            run_job(api, args.server, password, job, args.encoder)
+            run_job(api, job, args.encoder)
         except WorkerError as e:
             print(f"[{job['job_id']}] failed: {e}")
             try:

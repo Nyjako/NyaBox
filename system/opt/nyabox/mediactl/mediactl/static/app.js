@@ -1286,7 +1286,7 @@ views.settings = async () => {
   <div class="card" id="sec-remote"><h2>Remote encode workers</h2><div class="form">
     <div class="full"><label><input type="checkbox" name="remote_workers_enabled" ${s.remote_workers_enabled ? "checked" : ""}> Let another computer on this network help with encoding</label>
       <div class="help">On that computer (needs Python 3 and ffmpeg), run:<br><code>python3 nyaworker.py --server ${esc(location.hostname)}</code><br>
-      and enter this dashboard's password when it asks - no separate account to set up. It picks up queued encode jobs whenever it's running, over the same SMB share as above (shared automatically once this is on). You can stop it any time; its current job just goes back in the queue.
+      and enter this dashboard's password when it asks - no separate account to set up, no SMB share involved. It picks up queued encode jobs whenever it's running, downloading and uploading straight over the same connection. You can stop it any time; its current job just goes back in the queue.
       <br>Got a GPU on that computer (AMD or Intel, Linux only)? Add <code>--encoder vaapi</code> to use it instead of software encoding.</div></div>
   </div></div>
   <div class="card" id="sec-services"><h2>Jellyfin & qBittorrent</h2><div class="form">

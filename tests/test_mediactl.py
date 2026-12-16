@@ -73,16 +73,11 @@ def env(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def remote_env(tmp_path, monkeypatch):
-    """Like `env`, but also wired up for remote.py: its own share.conf (share.py needs
-    NYABOX_SHARE_CONF set before mediactl.share is imported) and remote workers turned on."""
+    """Like `env`, but with remote workers turned on."""
     monkeypatch.setenv("MEDIACTL_DATA", str(tmp_path / "data"))
-    monkeypatch.setenv("NYABOX_SHARE_CONF", str(tmp_path / "share.conf"))
     for m in [m for m in sys.modules if m.startswith("mediactl")]:
         del sys.modules[m]
-    from mediactl import db, share
-    # share.py only allows sharing folders under /srv or /mnt (same as the file browser) - widen
-    # that just for this test run so tmp_path (pytest's own tempdir) qualifies too.
-    monkeypatch.setattr(share, "SHARE_ROOTS", (*share.SHARE_ROOTS, str(tmp_path)))
+    from mediactl import db
     db._local.__dict__.clear()
     lib = tmp_path / "srv" / "media"
     lib.mkdir(parents=True)
@@ -366,26 +361,6 @@ def test_install_output_cleans_up_partial_on_cross_fs_copy_failure(tmp_path, mon
 
 
 # ------------------------------------------------------------------ remote encode workers
-def test_share_relative_translates_paths_under_shared_folders():
-    from mediactl.remote import _share_relative
-    shared = ["/mnt/nas_kacper_anime", "/srv/scratch"]
-    assert _share_relative("/mnt/nas_kacper_anime/show/ep01.mkv", shared) == "nas_kacper_anime/show/ep01.mkv"
-    assert _share_relative("/srv/scratch", shared) == "scratch"
-    assert _share_relative("/mnt/other/ep01.mkv", shared) is None
-    assert _share_relative("/mnt/nas_kacper_anime2/ep01.mkv", shared) is None  # not a real prefix match
-
-
-def test_ensure_shared_adds_library_roots_and_scratch_dir(remote_env):
-    from mediactl import db, remote, share
-    assert share.get_settings() == {"enabled": False, "paths": []}
-    result = remote.ensure_shared(db.get_settings())
-    assert result["enabled"] is True
-    assert str(remote_env) in result["paths"]
-    assert db.get_settings()["scratch_dir"] in result["paths"]
-    # Idempotent: calling it again with nothing new to add doesn't re-touch an already-correct config.
-    assert remote.ensure_shared(db.get_settings()) == result
-
-
 def _queue_one_file(lib_dir):
     from mediactl import db, scanner
     src = lib_dir / "ep01.mkv"
@@ -400,8 +375,8 @@ def test_claim_next_job_assigns_worker_and_lease(remote_env):
     from mediactl import db, remote
     src = _queue_one_file(remote_env)
     claimed = remote.claim_next_job("my-pc")
-    assert claimed["source_rel"] == f"{remote_env.name}/ep01.mkv"
-    assert claimed["output_rel"] == f"scratch/job{claimed['job_id']}.mkv"
+    assert claimed["name"] == "ep01.mkv"
+    assert claimed["source_size"] == src.stat().st_size
     row = db.q1("SELECT * FROM jobs WHERE id=?", (claimed["job_id"],))
     assert row["status"] == "running" and row["worker"] == "my-pc" and row["lease_expires"] > time.time()
     assert row["path"] == str(src)
@@ -465,20 +440,11 @@ def test_mark_failed_from_the_wrong_worker_only_cleans_up(remote_env):
     assert row["status"] == "running"  # not this worker's job to fail - left alone
 
 
-def test_smb_safe_flags_illegal_characters_and_names():
-    from mediactl import remote
-    assert remote._smb_safe("Show/ep01.mkv") is True
-    assert remote._smb_safe("Show: Subtitle/ep01.mkv") is False  # colon in a folder name
-    assert remote._smb_safe("Show/Title: ep01.mkv") is False  # colon in the filename
-    assert remote._smb_safe("Show/ep01.") is False  # trailing period - Windows can't address it
-    assert remote._smb_safe("Show/con.mkv") is False  # reserved device name
-    assert remote._smb_safe("Show/concert.mkv") is True  # "con" is only reserved as the whole stem
-
-
-def _queue_file_with_illegal_smb_chars(lib_dir):
-    """Same idea as _queue_one_file, but under a folder whose name itself contains a colon - the
-    SMB protocol can never carry that as a literal path component (see remote._smb_safe), which is
-    exactly what claim_next_job's staged-copy fallback exists for."""
+def _queue_file_with_a_weird_name(lib_dir):
+    """A filename SMB could never carry as a literal path component (`:` is the NTFS alternate-
+    data-stream separator at the wire level) - exactly the case that used to need a sanitized
+    staged copy. Over plain HTTP (job_source_path/job_result_path, see remote.py), the path never
+    goes over any wire protocol at all, so this is no longer special in any way."""
     from mediactl import db, scanner
     show = lib_dir / "Show: Subtitle"
     show.mkdir()
@@ -490,107 +456,13 @@ def _queue_file_with_illegal_smb_chars(lib_dir):
     return src
 
 
-def test_claim_next_job_returns_none_for_an_illegal_path_with_no_staged_copy_yet(remote_env):
-    """The actual regression this guards against: claim_next_job must NEVER make the staged copy
-    itself inline (that used to be a multi-GB shutil.copy2 happening inside the HTTP request a
-    worker expects back in seconds - it worked, but could make the request itself time out). With
-    nothing staged yet (stage_worker_loop's own background thread hasn't gotten to it), this must
-    return None immediately and leave the job queued, not block."""
+def test_claim_next_job_handles_a_path_with_characters_illegal_over_smb(remote_env):
     from mediactl import remote
-    _queue_file_with_illegal_smb_chars(remote_env)
-    assert remote.claim_next_job("my-pc") is None
-    assert not (remote_env / remote.REMOTE_XFER_DIR).exists()  # nothing was created inline either
-
-
-def test_stage_pending_copies_makes_the_safe_copy_in_the_background(remote_env):
-    from mediactl import db, remote
-    src = _queue_file_with_illegal_smb_chars(remote_env)
-    assert remote.stage_pending_copies() == 1
-    jid = db.q1("SELECT id FROM jobs WHERE path=?", (str(src),))["id"]
-    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
-    assert staged.exists() and staged.read_bytes() == b"fake video bytes"
-    assert src.exists() and src.read_bytes() == b"fake video bytes"  # copied, not moved
-    # idempotent - already staged, nothing more to do
-    assert remote.stage_pending_copies() == 0
-
-
-def test_stage_pending_copies_does_nothing_with_remote_workers_disabled(remote_env):
-    from mediactl import db, remote
-    _queue_file_with_illegal_smb_chars(remote_env)
-    db.set_settings({"remote_workers_enabled": False})
-    assert remote.stage_pending_copies() == 0
-    assert not (remote_env / remote.REMOTE_XFER_DIR).exists()
-
-
-def test_claim_next_job_uses_a_copy_staged_ahead_of_time(remote_env):
-    from mediactl import remote
-    src = _queue_file_with_illegal_smb_chars(remote_env)
-    assert remote.stage_pending_copies() == 1
+    src = _queue_file_with_a_weird_name(remote_env)
     claimed = remote.claim_next_job("my-pc")
     assert claimed is not None
-    jid = claimed["job_id"]
-    assert claimed["source_rel"] == f"{remote_env.name}/{remote.REMOTE_XFER_DIR}/job{jid}.mkv"
-    assert src.exists()  # the original is untouched throughout
-
-
-def test_mark_failed_cleans_up_the_staged_smb_copy(remote_env):
-    from mediactl import db, remote
-    _queue_file_with_illegal_smb_chars(remote_env)
-    remote.stage_pending_copies()
-    jid = remote.claim_next_job("my-pc")["job_id"]
-    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
-    assert staged.exists()
-    remote.mark_failed(jid, "my-pc", "boom")
-    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
-    assert row["status"] == "failed"
-    assert not staged.exists()
-
-
-def test_release_expired_leases_cleans_up_the_staged_smb_copy(remote_env):
-    from mediactl import db, remote
-    _queue_file_with_illegal_smb_chars(remote_env)
-    remote.stage_pending_copies()
-    jid = remote.claim_next_job("my-pc")["job_id"]
-    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
-    assert staged.exists()
-    db.ex("UPDATE jobs SET lease_expires=? WHERE id=?", (time.time() - 1, jid))
-    remote.release_expired_leases()
-    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
-    assert row["status"] == "queued"
-    assert not staged.exists()
-
-
-@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
-def test_mark_done_installs_at_the_real_illegal_path_and_cleans_up_the_staged_copy(remote_env):
-    """End-to-end: the worker only ever sees/fetches the sanitized staged copy, but the result is
-    still verified, installed, and recorded against the file's REAL (colon-containing) path - the
-    staging copy is purely a download-step workaround, invisible everywhere else."""
-    from mediactl import db, remote
-    show = remote_env / "Show: Subtitle"; show.mkdir()
-    src = show / "ep01.mp4"
-    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
-    db.ex("""INSERT INTO files(path, root, size) VALUES (?, ?, ?)""",
-          (str(src), str(remote_env), src.stat().st_size))
-    db.set_settings({"min_saving_pct": 1})
-    jid = db.ex("""INSERT INTO jobs(path, status, priority, created) VALUES (?, 'queued', 0, ?)""",
-                (str(src), time.time()))
-    assert remote.stage_pending_copies() == 1
-    claimed = remote.claim_next_job("my-pc")
-    assert claimed["job_id"] == jid
-    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mp4"
-    assert staged.exists()  # this, not the real colon-containing path, is what the worker fetched
-
-    scratch = Path(db.get_settings()["scratch_dir"]); scratch.mkdir(parents=True, exist_ok=True)
-    out = scratch / f"job{jid}.mkv"
-    _make(out, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2",
-                "-c:v", "libx265", "-crf", "35", "-x265-params", "log-level=error"])
-
-    remote.mark_done(jid, "my-pc")
-    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
-    assert row["status"] == "done"
-    final = show / "ep01.mkv"
-    assert final.exists() and not src.exists()
-    assert not staged.exists()
+    assert claimed["name"] == "ep01.mkv"
+    assert remote.job_source_path(claimed["job_id"], "my-pc") == str(src)
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
@@ -706,6 +578,103 @@ def test_remote_api_needs_the_right_password_and_the_feature_on(web_client):
     web.db.set_settings({"remote_workers_enabled": True})
     r = client.get("/api/remote/jobs/next", headers=basic("pc1", "changeme"))
     assert r.status_code == 200 and r.json() == {"job": None}  # nothing queued yet
+
+
+def _remote_auth(user="pc1", pw="changeme"):
+    import base64
+    return {"Authorization": "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode()}
+
+
+def test_remote_source_streams_the_real_file_and_result_writes_to_scratch(web_client, tmp_path):
+    """The actual replacement for SMB: both source and result are just an octet stream on this
+    same HTTP connection - no share, no mount, and (see the next test) no restriction on what the
+    path looks like."""
+    client, web, *_ = web_client
+    web.db.set_settings({"remote_workers_enabled": True, "scratch_dir": str(tmp_path / "scratch")})
+    show = tmp_path / "Show: Subtitle"; show.mkdir()
+    src = show / "ep01.mkv"; src.write_bytes(b"fake video bytes")
+    web.db.ex("INSERT INTO files(path, root, size, codec) VALUES (?, ?, ?, 'h264')",
+              (str(src), str(tmp_path), src.stat().st_size))
+    from mediactl import scanner
+    scanner.queue_paths([str(src)])
+    headers = _remote_auth()
+
+    claimed = client.get("/api/remote/jobs/next", headers=headers).json()["job"]
+    jid = claimed["job_id"]
+    assert claimed["name"] == "ep01.mkv"
+
+    r = client.get(f"/api/remote/jobs/{jid}/source", headers=headers)
+    assert r.status_code == 200 and r.content == b"fake video bytes"
+
+    r = client.post(f"/api/remote/jobs/{jid}/result", headers=headers, content=b"fake encoded bytes")
+    assert r.status_code == 200
+    scratch = Path(web.db.get_settings()["scratch_dir"])
+    assert (scratch / f"job{jid}.mkv").read_bytes() == b"fake encoded bytes"
+
+
+def test_remote_source_404_once_the_file_is_gone(web_client, tmp_path):
+    client, web, *_ = web_client
+    web.db.set_settings({"remote_workers_enabled": True})
+    src = tmp_path / "ep01.mkv"; src.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size, codec) VALUES (?, ?, ?, 'h264')", (str(src), str(tmp_path), 1))
+    from mediactl import scanner
+    scanner.queue_paths([str(src)])
+    headers = _remote_auth()
+    jid = client.get("/api/remote/jobs/next", headers=headers).json()["job"]["job_id"]
+    src.unlink()
+    r = client.get(f"/api/remote/jobs/{jid}/source", headers=headers)
+    assert r.status_code == 404
+
+
+def test_remote_source_and_result_refuse_a_worker_that_does_not_own_the_job(web_client, tmp_path):
+    client, web, *_ = web_client
+    web.db.set_settings({"remote_workers_enabled": True})
+    src = tmp_path / "ep01.mkv"; src.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size, codec) VALUES (?, ?, ?, 'h264')", (str(src), str(tmp_path), 1))
+    from mediactl import scanner
+    scanner.queue_paths([str(src)])
+    jid = client.get("/api/remote/jobs/next", headers=_remote_auth("pc1")).json()["job"]["job_id"]
+    other = _remote_auth("someone-else")
+    assert client.get(f"/api/remote/jobs/{jid}/source", headers=other).status_code == 409
+    assert client.post(f"/api/remote/jobs/{jid}/result", headers=other, content=b"x").status_code == 409
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_remote_worker_http_flow_handles_a_path_with_characters_illegal_over_smb(web_client, tmp_path):
+    """End-to-end over the real HTTP endpoints: a colon in the path - something SMB could never
+    carry as a literal path component - needs no special handling at all now that transfer is
+    plain HTTP."""
+    client, web, *_ = web_client
+    web.db.set_settings({"remote_workers_enabled": True, "min_saving_pct": 1,
+                          "scratch_dir": str(tmp_path / "scratch")})
+    show = tmp_path / "Show: Subtitle"; show.mkdir()
+    src = show / "ep01.mp4"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    web.db.ex("INSERT INTO files(path, root, size) VALUES (?, ?, ?)", (str(src), str(tmp_path), src.stat().st_size))
+    web.db.ex("INSERT INTO jobs(path, status, priority, created) VALUES (?, 'queued', 0, ?)",
+              (str(src), time.time()))
+    headers = _remote_auth()
+
+    claimed = client.get("/api/remote/jobs/next", headers=headers).json()["job"]
+    jid = claimed["job_id"]
+    assert claimed["name"] == "ep01.mp4"
+
+    r = client.get(f"/api/remote/jobs/{jid}/source", headers=headers)
+    assert r.status_code == 200
+    downloaded = tmp_path / "downloaded.mp4"
+    downloaded.write_bytes(r.content)
+
+    encoded = tmp_path / "encoded.mkv"
+    _make(encoded, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2",
+                    "-c:v", "libx265", "-crf", "35", "-x265-params", "log-level=error"])
+    assert client.post(f"/api/remote/jobs/{jid}/result", headers=headers,
+                        content=encoded.read_bytes()).status_code == 200
+    assert client.post(f"/api/remote/jobs/{jid}/done", headers=headers).status_code == 200
+
+    row = web.db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "done"
+    final = show / "ep01.mkv"
+    assert final.exists() and not src.exists()
 
 
 # ------------------------------------------------------------------ dashboard auth / credentials

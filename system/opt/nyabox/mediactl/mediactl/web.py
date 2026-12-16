@@ -116,7 +116,6 @@ async def lifespan(_app):
     threading.Thread(target=_init_qbit, daemon=True).start()
     threading.Thread(target=_init_jellyfin, daemon=True).start()
     threading.Thread(target=_resolve_worker_loop, daemon=True).start()
-    threading.Thread(target=remote.stage_worker_loop, daemon=True).start()
     yield
 
 
@@ -1475,13 +1474,26 @@ def share_set(req: ShareReq):
 
 # ------------------------------------------------------------------ remote encode workers
 # See remote.py for the actual claim/lease/finalize logic - these just expose it over HTTP,
-# authenticated with the same admin password as everything else (worker_auth above).
+# authenticated with the same admin password as everything else (worker_auth above). File
+# transfer (source/result below) is plain HTTP too, over this same connection - no SMB/share
+# involved, and no restriction on what the path looks like.
 @app.get("/api/remote/jobs/next")
 def remote_next_job(worker: str = Depends(worker_auth)):
     try:
         return {"job": remote.claim_next_job(worker)}
     except remote.RemoteError as e:
         raise HTTPException(409, str(e)) from e
+
+
+@app.get("/api/remote/jobs/{jid}/source")
+def remote_source(jid: int, worker: str = Depends(worker_auth)):
+    try:
+        path = remote.job_source_path(jid, worker)
+    except remote.RemoteError as e:
+        raise HTTPException(409, str(e)) from e
+    if not os.path.exists(path):
+        raise HTTPException(404, "source file no longer exists")
+    return FileResponse(path, filename=os.path.basename(path), media_type="application/octet-stream")
 
 
 class RemoteHeartbeat(BaseModel):
@@ -1496,6 +1508,32 @@ def remote_heartbeat(jid: int, req: RemoteHeartbeat, worker: str = Depends(worke
         remote.heartbeat(jid, worker, req.progress, req.speed, req.eta)
     except remote.RemoteError as e:
         raise HTTPException(409, str(e)) from e
+    return {"ok": True}
+
+
+@app.post("/api/remote/jobs/{jid}/result")
+async def remote_upload_result(jid: int, request: Request, worker: str = Depends(worker_auth)):
+    """Streams the worker's encoded output straight to the scratch path mark_done expects it at -
+    written to a `.part` sibling first and renamed into place once complete, so a connection drop
+    mid-upload can never leave a truncated file sitting at the real path for mark_done to trip
+    over."""
+    try:
+        dest = remote.job_result_path(jid, worker)
+    except remote.RemoteError as e:
+        raise HTTPException(409, str(e)) from e
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp = dest + ".part"
+    try:
+        with open(tmp, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return {"ok": True}
 
 
