@@ -465,6 +465,100 @@ def test_mark_failed_from_the_wrong_worker_only_cleans_up(remote_env):
     assert row["status"] == "running"  # not this worker's job to fail - left alone
 
 
+def test_smb_safe_flags_illegal_characters_and_names():
+    from mediactl import remote
+    assert remote._smb_safe("Show/ep01.mkv") is True
+    assert remote._smb_safe("Show: Subtitle/ep01.mkv") is False  # colon in a folder name
+    assert remote._smb_safe("Show/Title: ep01.mkv") is False  # colon in the filename
+    assert remote._smb_safe("Show/ep01.") is False  # trailing period - Windows can't address it
+    assert remote._smb_safe("Show/con.mkv") is False  # reserved device name
+    assert remote._smb_safe("Show/concert.mkv") is True  # "con" is only reserved as the whole stem
+
+
+def _queue_file_with_illegal_smb_chars(lib_dir):
+    """Same idea as _queue_one_file, but under a folder whose name itself contains a colon - the
+    SMB protocol can never carry that as a literal path component (see remote._smb_safe), which is
+    exactly what claim_next_job's staged-copy fallback exists for."""
+    from mediactl import db, scanner
+    show = lib_dir / "Show: Subtitle"
+    show.mkdir()
+    src = show / "ep01.mkv"
+    src.write_bytes(b"fake video bytes")
+    db.ex("""INSERT INTO files(path, root, size, codec) VALUES (?, ?, ?, 'h264')""",
+          (str(src), str(lib_dir), src.stat().st_size))
+    scanner.queue_paths([str(src)])
+    return src
+
+
+def test_claim_next_job_stages_a_safe_copy_for_an_illegal_path(remote_env):
+    from mediactl import remote
+    src = _queue_file_with_illegal_smb_chars(remote_env)
+    claimed = remote.claim_next_job("my-pc")
+    assert claimed is not None
+    jid = claimed["job_id"]
+    assert claimed["source_rel"] == f"{remote_env.name}/{remote.REMOTE_XFER_DIR}/job{jid}.mkv"
+    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
+    assert staged.exists() and staged.read_bytes() == b"fake video bytes"
+    assert src.exists() and src.read_bytes() == b"fake video bytes"  # copied, not moved
+
+
+def test_mark_failed_cleans_up_the_staged_smb_copy(remote_env):
+    from mediactl import db, remote
+    _queue_file_with_illegal_smb_chars(remote_env)
+    jid = remote.claim_next_job("my-pc")["job_id"]
+    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
+    assert staged.exists()
+    remote.mark_failed(jid, "my-pc", "boom")
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "failed"
+    assert not staged.exists()
+
+
+def test_release_expired_leases_cleans_up_the_staged_smb_copy(remote_env):
+    from mediactl import db, remote
+    _queue_file_with_illegal_smb_chars(remote_env)
+    jid = remote.claim_next_job("my-pc")["job_id"]
+    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
+    assert staged.exists()
+    db.ex("UPDATE jobs SET lease_expires=? WHERE id=?", (time.time() - 1, jid))
+    remote.release_expired_leases()
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "queued"
+    assert not staged.exists()
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_mark_done_installs_at_the_real_illegal_path_and_cleans_up_the_staged_copy(remote_env):
+    """End-to-end: the worker only ever sees/fetches the sanitized staged copy, but the result is
+    still verified, installed, and recorded against the file's REAL (colon-containing) path - the
+    staging copy is purely a download-step workaround, invisible everywhere else."""
+    from mediactl import db, remote
+    show = remote_env / "Show: Subtitle"; show.mkdir()
+    src = show / "ep01.mp4"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    db.ex("""INSERT INTO files(path, root, size) VALUES (?, ?, ?)""",
+          (str(src), str(remote_env), src.stat().st_size))
+    db.set_settings({"min_saving_pct": 1})
+    jid = db.ex("""INSERT INTO jobs(path, status, priority, created) VALUES (?, 'queued', 0, ?)""",
+                (str(src), time.time()))
+    claimed = remote.claim_next_job("my-pc")
+    assert claimed["job_id"] == jid
+    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mp4"
+    assert staged.exists()  # this, not the real colon-containing path, is what the worker fetched
+
+    scratch = Path(db.get_settings()["scratch_dir"]); scratch.mkdir(parents=True, exist_ok=True)
+    out = scratch / f"job{jid}.mkv"
+    _make(out, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2",
+                "-c:v", "libx265", "-crf", "35", "-x265-params", "log-level=error"])
+
+    remote.mark_done(jid, "my-pc")
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "done"
+    final = show / "ep01.mkv"
+    assert final.exists() and not src.exists()
+    assert not staged.exists()
+
+
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
 def test_mark_done_finalizes_exactly_like_a_local_job(remote_env):
     from mediactl import db, remote
@@ -1219,6 +1313,59 @@ def test_cancel_all_queued(web_client):
     r = client.delete("/api/jobs/queued")
     assert r.status_code == 200 and r.json()["canceled"] == 3
     assert {row["status"] for row in web.db.q("SELECT status FROM jobs")} == {"running", "canceled"}
+
+
+def test_dismiss_job_removes_a_failed_row(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    jid = web.db.ex("INSERT INTO jobs(path,status,priority,created,finished,message) VALUES"
+                     "('/srv/media/a.mkv','failed',0,0,0,'smb error')")
+
+    r = client.delete(f"/api/jobs/{jid}")
+    assert r.status_code == 200
+    assert web.db.q("SELECT * FROM jobs") == []
+
+
+def test_dismiss_job_refuses_a_done_row(web_client):
+    """'done' is load-bearing for the Overview page's Storage savings total (see
+    test_overview_includes_savings_stats) - a single stale job is dismissed this way, never a
+    real one, which still needs the blunter "clear all" button if that's really what's wanted."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    jid = web.db.ex("INSERT INTO jobs(path,status,size_before,size_after,created,finished) "
+                     "VALUES('/srv/media/a.mkv','done',1000,400,0,0)")
+
+    r = client.delete(f"/api/jobs/{jid}")
+    assert r.status_code == 409
+    assert web.db.q1("SELECT * FROM jobs WHERE id=?", (jid,)) is not None
+
+
+def test_dismiss_job_404_for_unknown_id(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.delete("/api/jobs/9999").status_code == 404
+
+
+def test_clear_history_scoped_to_one_status_leaves_the_rest(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.ex("INSERT INTO jobs(path,status,size_before,size_after,created,finished) "
+              "VALUES('/srv/media/done.mkv','done',1000,400,0,0)")
+    web.db.ex("INSERT INTO jobs(path,status,created,finished,message) "
+              "VALUES('/srv/media/f1.mkv','failed',0,0,'smb error')")
+    web.db.ex("INSERT INTO jobs(path,status,created,finished,message) "
+              "VALUES('/srv/media/f2.mkv','failed',0,0,'smb error')")
+
+    r = client.delete("/api/jobs/history?status=failed")
+    assert r.status_code == 200
+    rows = web.db.q("SELECT path, status FROM jobs")
+    assert {row["status"] for row in rows} == {"done"}  # the 'done' row survives
+
+
+def test_clear_history_rejects_an_unknown_status(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.delete("/api/jobs/history?status=queued").status_code == 400
 
 
 def test_overview_includes_savings_stats(web_client):

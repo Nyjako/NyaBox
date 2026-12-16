@@ -429,7 +429,8 @@ views.queue = () => every(3000, async () => {
   </div>
   <div class="card"><div class="row" style="margin-bottom:8px">
     <h2 style="margin:0">History <span class="muted small">${d.history.length}</span></h2><span class="spacer"></span>
-    ${d.history.length ? '<button class="link" id="clr">clear</button>' : ""}</div>
+    ${d.history.some((j) => j.status === "failed") ? '<button class="link" id="clrFailed">clear failed</button>' : ""}
+    ${d.history.length ? '<button class="link" id="clr">clear all</button>' : ""}</div>
     ${!d.history.length ? '<div class="muted">Nothing encoded yet.</div>' : (() => {
       const groups = new Map();
       for (const j of d.history) {
@@ -449,7 +450,8 @@ views.queue = () => every(3000, async () => {
             <td><span class="pill ${statusPill[j.status] || ""}">${esc(j.status)}</span> <span class="muted small">${esc(j.message || "")}</span></td>
             <td class="num">${bytes(j.size_before)}</td><td class="num">${j.size_after ? bytes(j.size_after) : "–"}</td>
             <td class="muted small hide-sm">${ago(j.finished)}</td>
-            <td>${j.status !== "done" ? `<button class="link" data-retry="${j.id}">retry</button>` : ""}</td></tr>`).join("")}</table></div>` : ""}
+            <td style="white-space:nowrap">${j.status !== "done" ? `<button class="link" data-retry="${j.id}">retry</button>
+              <button class="link danger" data-dismissjob="${j.id}">remove</button>` : ""}</td></tr>`).join("")}</table></div>` : ""}
         </div>`;
       }).join("");
     })()}
@@ -468,7 +470,10 @@ views.queue = () => every(3000, async () => {
       : '<div class="muted small">Originals of encoded files are kept here for the number of days set in Settings.</div>'}
   </div>`;
   $("#pz").onclick = () => act(() => api("/api/encoding/pause", { method: "POST", body: { paused: !d.encoding_paused } })).then(views.queue);
-  $("#clr") && ($("#clr").onclick = () => act(() => api("/api/jobs/history", { method: "DELETE" })).then(views.queue));
+  $("#clr") && ($("#clr").onclick = () => confirm("Clear the whole encode history, including successful ones? This also resets the Overview page's lifetime Storage savings total.") &&
+    act(() => api("/api/jobs/history", { method: "DELETE" })).then(views.queue));
+  $("#clrFailed") && ($("#clrFailed").onclick = () => act(() => api("/api/jobs/history?status=failed", { method: "DELETE" }), "Cleared").then(views.queue));
+  $$("[data-dismissjob]").forEach((b) => (b.onclick = () => act(() => api(`/api/jobs/${b.dataset.dismissjob}`, { method: "DELETE" }), "Removed").then(views.queue)));
   $$("[data-hgroup]").forEach((el) => (el.onclick = () => {
     const r = el.dataset.hgroup;
     if (historyExpanded.has(r)) historyExpanded.delete(r); else historyExpanded.add(r);

@@ -476,8 +476,32 @@ def prioritize_root(req: PrioritizeRootReq):
 
 
 @app.delete("/api/jobs/history", dependencies=[Depends(auth)])
-def clear_history():
-    db.ex("DELETE FROM jobs WHERE status IN ('done','failed','canceled','skipped')")
+def clear_history(status: str | None = None):
+    """Clears the encode history. `status`, if given, scopes this to just that one status (e.g.
+    "failed", to clear out a pile of stale failures without also losing 'done' history - see
+    dismiss_job below, which protects 'done' the same way for a single row); omitted, this keeps
+    its original behavior of clearing everything, 'done' included."""
+    if status is not None and status not in ("done", "failed", "canceled", "skipped"):
+        raise HTTPException(400, "unknown status")
+    if status is None:
+        db.ex("DELETE FROM jobs WHERE status IN ('done','failed','canceled','skipped')")
+    else:
+        db.ex("DELETE FROM jobs WHERE status=?", (status,))
+    return {"ok": True}
+
+
+@app.delete("/api/jobs/{jid}", dependencies=[Depends(auth)])
+def dismiss_job(jid: int):
+    """Removes one history row - failed/canceled/skipped only. 'done' is refused (unlike the bulk
+    clear_history above) since it's what the Overview page's Storage savings total and
+    savings_ratio() are actually computed from; a single stale failure shouldn't need the blunter
+    "clear everything" button just to go away."""
+    j = db.q1("SELECT status FROM jobs WHERE id=?", (jid,))
+    if not j:
+        raise HTTPException(404)
+    if j["status"] not in ("failed", "canceled", "skipped"):
+        raise HTTPException(409, "only a failed/canceled/skipped job can be dismissed this way")
+    db.ex("DELETE FROM jobs WHERE id=?", (jid,))
     return {"ok": True}
 
 

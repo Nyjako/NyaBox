@@ -17,15 +17,83 @@ a remote worker is always as simple as closing it; nothing needs to be told "I'm
 """
 from __future__ import annotations
 
+import logging
 import os
+import shutil
 import time
 from pathlib import Path
 
 from . import db, share
-from .encoder import Skip, finalize_job
+from .encoder import Skip, finalize_job, library_root_for
 from .probe import probe
 
+log = logging.getLogger("mediactl.remote")
+
 LEASE_SECONDS = 180  # generous margin for a slow download of a large file before the first heartbeat
+
+REMOTE_XFER_DIR = ".nyabox-remote-xfer"  # staged SMB-safe copies, see _stage_for_smb - one
+# per library root, same "dotfolder next to the data" idea as encoder.TRASH_DIR.
+
+# Characters/forms the SMB protocol itself can never carry as a literal path component, for ANY
+# client, regardless of Samba's own name-mangling settings - `:` especially is the NTFS alternate-
+# data-stream separator at the wire level, not just a Windows display convention, so a mangled
+# short name doesn't save it either. See _stage_for_smb for what happens instead.
+_SMB_RESERVED_CHARS = set('<>:"\\|?*') | {chr(c) for c in range(32)}
+_SMB_RESERVED_NAMES = ({"con", "prn", "aux", "nul"} | {f"com{d}" for d in "123456789"}
+                        | {f"lpt{d}" for d in "123456789"})
+
+
+def _smb_safe_component(name: str) -> bool:
+    if not name or name != name.rstrip(" ."):  # a trailing space/period - Windows can't address it
+        return False
+    if any(c in _SMB_RESERVED_CHARS for c in name):
+        return False
+    return name.rsplit(".", 1)[0].lower() not in _SMB_RESERVED_NAMES
+
+
+def _smb_safe(rel_path: str) -> bool:
+    """Whether every component of a share-relative path is addressable over SMB at all - checked
+    independently of Samba's mangling settings, since illegal characters are a protocol-level
+    restriction a mangled short name can't work around (see _SMB_RESERVED_CHARS)."""
+    return all(_smb_safe_component(part) for part in rel_path.split("/"))
+
+
+def _xfer_path(job_id: int, src: str, settings: dict) -> Path:
+    root = library_root_for(src, settings["library_roots"])
+    ext = os.path.splitext(src)[1]
+    return Path(root) / REMOTE_XFER_DIR / f"job{job_id}{ext}"
+
+
+def _cleanup_xfer_copy(job: dict) -> None:
+    """Removes this job's staged SMB-safe copy (see _stage_for_smb below), if it ever needed one -
+    a harmless no-op otherwise. Called once a job leaves 'running' one way or another (done,
+    failed, skipped, or its lease simply expiring) so a staged copy never outlives the job it was
+    made for."""
+    try:
+        _xfer_path(job["id"], job["path"], db.get_settings()).unlink(missing_ok=True)
+    except OSError as e:
+        log.warning("could not remove staged SMB-safe copy for job %s: %s", job["id"], e)
+
+
+def _stage_for_smb(job: dict, settings: dict) -> str | None:
+    """Makes a plain, sanitized copy of `job["path"]` - at `job{id}<ext>`, directly under its own
+    library root, bypassing every original (possibly illegal) folder/file name component at once -
+    and returns ITS path, for claim_next_job to hand to the worker instead of the real one. Only
+    called once _smb_safe has already said the real share-relative path can't go over SMB as-is;
+    every bit of local bookkeeping (verify/install/trash, in finalize_job) still acts on the
+    ORIGINAL job["path"] once the worker reports done - this copy only ever matters for the
+    download step itself. Returns None (leaving the job queued for the local worker instead, which
+    never goes over SMB at all) if the copy itself can't be made."""
+    staging = _xfer_path(job["id"], job["path"], settings)
+    try:
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        (staging.parent / ".ignore").touch(exist_ok=True)  # tells Jellyfin to skip this folder
+        staging.unlink(missing_ok=True)  # a stale copy from an earlier, abandoned attempt
+        shutil.copy2(job["path"], staging)
+    except OSError as e:
+        log.warning("could not stage an SMB-safe copy of %s: %s", job["path"], e)
+        return None
+    return str(staging)
 
 
 class RemoteError(Exception):
@@ -33,6 +101,10 @@ class RemoteError(Exception):
 
 
 def release_expired_leases() -> None:
+    expired = db.q("SELECT * FROM jobs WHERE status='running' AND worker IS NOT NULL AND lease_expires < ?",
+                    (time.time(),))
+    for job in expired:
+        _cleanup_xfer_copy(job)
     db.ex("UPDATE jobs SET status='queued', worker=NULL, lease_expires=NULL "
           "WHERE status='running' AND worker IS NOT NULL AND lease_expires < ?", (time.time(),))
 
@@ -94,6 +166,14 @@ def claim_next_job(worker_name: str) -> dict | None:
     except OSError:
         return None  # vanished since being queued - leave it for the local worker to skip cleanly
 
+    if not _smb_safe(source_rel):
+        staged = _stage_for_smb(job, settings)
+        if staged is None:
+            return None  # leave it queued - the local worker reads the real file directly, no SMB involved
+        source_rel = _share_relative(staged, shared)
+        if source_rel is None:
+            return None
+
     lease = time.time() + LEASE_SECONDS
     db.ex("""UPDATE jobs SET status='running', worker=?, lease_expires=?, started=?, progress=0,
              message=NULL WHERE id=?""", (worker_name, lease, time.time(), job["id"]))
@@ -146,6 +226,8 @@ def mark_done(job_id: int, worker_name: str) -> None:
               (time.time(), str(e), job_id))
     except Exception as e:  # noqa: BLE001 - a bad report from a worker must never leave the job stuck
         mark_failed(job_id, worker_name, str(e)[:500])
+    finally:
+        _cleanup_xfer_copy(job)
 
 
 def mark_failed(job_id: int, worker_name: str, message: str) -> None:
@@ -153,6 +235,7 @@ def mark_failed(job_id: int, worker_name: str, message: str) -> None:
     if job and job["worker"] == worker_name:
         db.ex("UPDATE jobs SET status='failed', finished=?, message=? WHERE id=?",
               (time.time(), message[:500], job_id))
+        _cleanup_xfer_copy(job)
     tmp = Path(db.get_settings()["scratch_dir"]) / f"job{job_id}.mkv"
     if tmp.exists():
         tmp.unlink(missing_ok=True)
