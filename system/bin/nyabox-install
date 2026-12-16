@@ -11,6 +11,7 @@
 #   nyabox install --config FILE --yes  fully unattended
 #
 # Options: --disk /dev/nvme0n1 --hostname NAME --user NAME --timezone TZ --keymap pl --locale en_US.UTF-8
+#          --extras (also install onto the disk what iso/packages.exclude trimmed from the live ISO)
 set -euo pipefail
 MS_LIB=${MS_LIB:-/usr/local/lib/nyabox}
 # shellcheck source=../lib/nyabox/common.sh
@@ -20,7 +21,7 @@ source "$MS_LIB/storage.sh"
 # shellcheck source=../lib/nyabox/firewall.sh
 source "$MS_LIB/firewall.sh"
 
-DISK="" HOSTNAME_NEW="" USERNAME="" USER_PASSWORD="" TIMEZONE="" KEYMAP="" LOCALE="" ASSUME_YES=0 CONFIG_FILE=""
+DISK="" HOSTNAME_NEW="" USERNAME="" USER_PASSWORD="" TIMEZONE="" KEYMAP="" LOCALE="" EXTRAS="" ASSUME_YES=0 CONFIG_FILE=""
 TARGET=/install-target
 
 while [[ $# -gt 0 ]]; do
@@ -32,8 +33,9 @@ while [[ $# -gt 0 ]]; do
         --timezone) TIMEZONE=$2; shift 2 ;;
         --keymap) KEYMAP=$2; shift 2 ;;
         --locale) LOCALE=$2; shift 2 ;;
+        --extras) EXTRAS=yes; shift ;;
         --yes) ASSUME_YES=1; shift ;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         *) die "unknown option $1" ;;
     esac
 done
@@ -79,6 +81,10 @@ default_disk=$(lsblk -dpno NAME,TRAN | awk '$2!="usb"{print $1}' | grep -E 'nvme
 [[ -n $TIMEZONE ]] || TIMEZONE=$( interactive && ask "Timezone" Europe/Warsaw || echo Europe/Warsaw)
 [[ -n $KEYMAP ]] || KEYMAP=$( interactive && ask "Console keymap" pl || echo pl)
 [[ -n $LOCALE ]] || LOCALE=$( interactive && ask "Locale" en_US.UTF-8 || echo en_US.UTF-8)
+if [[ -z $EXTRAS ]]; then
+    if interactive && ask_yn "Also install optional extras NyaBox itself doesn't need (Wi-Fi, disk-recovery tools, a few more editors - trimmed from the live ISO to keep it small)?" n
+    then EXTRAS=yes; else EXTRAS=no; fi
+fi
 [[ $USERNAME =~ ^[a-z_][a-z0-9_-]*$ ]] || die "invalid user name"
 [[ $HOSTNAME_NEW =~ ^[a-zA-Z0-9-]{1,63}$ ]] || die "invalid hostname"
 [[ -f /usr/share/zoneinfo/$TIMEZONE ]] || die "unknown timezone $TIMEZONE"
@@ -125,6 +131,7 @@ cat <<EOF
   Hostname:  $HOSTNAME_NEW      User: $USERNAME      Timezone: $TIMEZONE   Keymap: $KEYMAP
   Firewall:  $(load_conf; echo "$FIREWALL")   LAN: $(load_conf; echo "$LAN_SUBNETS")
   Storage:   $(storage_names | xargs || true)
+  Extras:    $EXTRAS
 EOF
 lsblk "$DISK"
 if interactive; then
@@ -150,6 +157,10 @@ mount --mkdir -o fmask=0077,dmask=0077 "$EFI_PART" "$TARGET/boot"
 
 info "Installing packages (needs internet)"
 mapfile -t PKGS < <(grep -vE '^\s*(#|$)' "$MS_SHARE/install-packages.txt")
+if [[ $EXTRAS == yes && -f $SRC_DIR/iso/packages.exclude ]]; then
+    mapfile -t EXTRA_PKGS < <(grep -vE '^\s*(#|$)' "$SRC_DIR/iso/packages.exclude")
+    PKGS+=("${EXTRA_PKGS[@]}")
+fi
 pacstrap -K "$TARGET" "${PKGS[@]}"
 genfstab -U "$TARGET" >> "$TARGET/etc/fstab"
 

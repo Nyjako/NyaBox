@@ -1,0 +1,131 @@
+# Dropped from the official releng package list before building - it's a general-purpose Arch
+# install medium meant to handle any hardware/filesystem/network a human installer might hit,
+# and most of that is never exercised by nyabox-install (one disk, GPT: a 1G FAT32 /boot + ext4
+# root via sgdisk/mkfs.fat/mkfs.ext4/arch-install-scripts - see system/bin/nyabox-install) or by
+# anything else on this live system. Grep the repo before adding anything back here - if a script
+# actually calls it, it stays.
+#
+# Boot infrastructure (grub, syslinux, efibootmgr, edk2-shell, refind, memtest86+,
+# mkinitcpio-archiso, squashfs-tools, ...) is deliberately NOT touched here - that's how the ISO
+# itself boots at all, a different concern from "extra install-medium conveniences".
+
+# Wi-Fi / mobile / legacy network protocols - NyaBox is wired-Ethernet-only (no Wi-Fi setup step
+# anywhere in nyabox-install, no wifi/wireless mention in the repo); its own VPN feature is a
+# WireGuard client only (vpn.sh), so none of the other VPN protocol clients apply either.
+iwd
+wpa_supplicant
+iw
+wireless_tools
+wireless-regdb
+b43-fwcutter
+linux-firmware-marvell
+modemmanager
+ppp
+pptpclient
+xl2tpd
+openconnect
+vpnc
+openvpn
+wvdial
+ethtool
+ndisc6
+dnsmasq
+bolt
+bind
+
+# Virtual-machine guest integration - real target hardware is a bare-metal mini PC; QEMU testing
+# (scripts/vm.sh) uses virtio devices, which are built into the `linux` kernel package already and
+# need none of these.
+hyperv
+open-vm-tools
+virtualbox-guest-utils-nox
+qemu-guest-agent
+
+# Filesystem/RAID/LVM/encryption tooling beyond what nyabox-install and storage.sh actually need:
+# only mkfs.fat (EFI) and mkfs.ext4 (root) ever format anything; an existing NAS/USB drive is only
+# ever MOUNTED (kernel-level support, e.g. exfat/ntfs3/btrfs/xfs/f2fs), never created, by either -
+# see the fstype case statements in storage.sh/usb-automount.
+btrfs-progs
+xfsprogs
+f2fs-tools
+jfsutils
+nilfs-utils
+bcachefs-tools
+exfatprogs
+ntfsprogs
+mdadm
+lvm2
+cryptsetup
+dmraid
+gpart
+fatresize
+mmc-utils
+usb_modeswitch
+usbmuxd
+open-iscsi
+sg3_utils
+sdparm
+lsscsi
+# NOT nbd / mkinitcpio-nfs-utils: archiso's own mkinitcpio.conf unconditionally wires in PXE-boot
+# hooks (archiso_pxe_nbd, archiso_pxe_nfs) that need nbd-client/ipconfig/nfsmount from these two -
+# removing them made mkinitcpio log "errors were encountered during the build. The image may not
+# be complete." Harmless for a USB-booted ISO in practice (that's all PXE-netboot fallback code,
+# never exercised here), but not worth risking for two packages this small.
+
+# Disk recovery/cloning/forensics - nyabox-install always does a clean wipe + reinstall, never a
+# repair/recovery flow.
+clonezilla
+fsarchiver
+partimage
+testdisk
+ddrescue
+
+# The official Arch TUI installer - nyabox-install is its own wizard, never uses this.
+archinstall
+
+# Smartcard / FIDO2 / TPM / PGP-card hardware security - not used anywhere in this project.
+libfido2
+openpgp-card-tools
+pcsclite
+sequoia-sq
+tpm2-tools
+tpm2-tss
+
+# Local audio playback - a headless media *server*; ffmpeg transcoding never touches a physical
+# audio device.
+alsa-utils
+sof-firmware
+livecd-sounds
+
+# General install-medium extras this project's own scripts never call.
+cloud-init
+dmidecode
+darkhttpd
+nmap
+tcpdump
+irssi
+lynx
+lftp
+zsh
+grml-zsh-config
+mc
+screen
+tmux
+reflector
+gpm
+ldns
+usbutils
+
+# Terminal-emulator terminfo entries for terminal apps unrelated to this project (cosmetic only -
+# a user SSHing in from one of these just falls back to a close-enough $TERM).
+foot-terminfo
+ghostty-terminfo
+kitty-terminfo
+kmscon-terminfo
+rxvt-unicode-terminfo
+
+# Accessibility (screen reader / braille display support for the installer) - dropped for size
+# along with everything else above; flagged on its own since, unlike the rest of this file, it's
+# a real feature loss for a visually-impaired installer, not just an unused convenience.
+brltty
+espeakup

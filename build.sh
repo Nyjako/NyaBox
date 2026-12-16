@@ -95,7 +95,10 @@ for u in docker.service sshd.service; do
 done
 ln -sf /etc/systemd/system/var-lib-docker.mount "$sysd/local-fs.target.wants/var-lib-docker.mount"
 
-# 5. Packages.
+# 5. Packages: drop what this project never uses from the official releng list (see
+# iso/packages.exclude for why each one), then add what it does.
+grep -vxFf <(grep -vE '^\s*(#|$)' iso/packages.exclude) "$PROFILE/packages.x86_64" > "$PROFILE/packages.x86_64.tmp"
+mv "$PROFILE/packages.x86_64.tmp" "$PROFILE/packages.x86_64"
 grep -vE '^\s*(#|$)' iso/packages.extra >> "$PROFILE/packages.x86_64"
 sort -u -o "$PROFILE/packages.x86_64" "$PROFILE/packages.x86_64"
 

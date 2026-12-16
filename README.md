@@ -263,7 +263,7 @@ The ISO then boots with your NAS mounted and your settings in place. That's hand
 ### Installing: `nyabox install`
 
 A four-step wizard:
-1. **System:** disk, hostname, user, timezone, keymap
+1. **System:** disk, hostname, user, timezone, keymap, and whether to also install the extras trimmed from the live ISO (Wi-Fi, disk-recovery tools, a few more editors - see `iso/packages.exclude`; skipped by default, nothing here is needed to run NyaBox)
 2. **Network & firewall**
 3. **Storage:** add shares and disks now, each one mounted and checked immediately
 4. **Confirm**
