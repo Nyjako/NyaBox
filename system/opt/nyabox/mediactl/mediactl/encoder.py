@@ -217,9 +217,14 @@ def finalize_job(jid: int, src: str, tmp: str, info: dict, settings: dict, start
     final = install_output(tmp, src, settings)
     db.ex("DELETE FROM files WHERE path=?", (src,))
     upsert_file(final, library_root_for(final, settings["library_roots"]), os.stat(final))
-    db.ex("""UPDATE jobs SET status='done', progress=100, finished=?, size_after=?, output_path=?,
-             message=? WHERE id=?""",
-          (time.time(), size_after, final, f"saved {saving:.0f}% in {(time.time()-started)/60:.0f} min", jid))
+    # size_before is written here too, not just by run_job's own pre-encode UPDATE - a remote
+    # worker's job (see remote.py's mark_done) never goes through run_job at all, so without this
+    # its jobs row would keep size_before NULL forever, silently dropping it from both the Storage
+    # savings total (web.py's overview()) and savings_ratio()'s average, which both key off it.
+    db.ex("""UPDATE jobs SET status='done', progress=100, finished=?, size_before=?, size_after=?,
+             output_path=?, message=? WHERE id=?""",
+          (time.time(), size_before, size_after, final,
+           f"saved {saving:.0f}% in {(time.time()-started)/60:.0f} min", jid))
     db.set_state("library_changed", True)
 
 

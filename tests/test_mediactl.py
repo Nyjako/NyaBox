@@ -482,12 +482,46 @@ def test_mark_done_finalizes_exactly_like_a_local_job(remote_env):
     _make(out, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2",
                 "-c:v", "libx265", "-crf", "35", "-x265-params", "log-level=error"])
 
+    src_size = src.stat().st_size
     remote.mark_done(jid, "my-pc")
     row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
     assert row["status"] == "done"
     final = Path(src).with_suffix(".mkv")
     assert final.exists() and not src.exists()
     assert not out.exists()  # moved into place, not left behind in scratch
+    # size_before must land in the jobs row from finalize_job itself, not just from run_job's own
+    # pre-encode write (a remote job never goes through run_job) - otherwise it silently drops out
+    # of both the Storage savings total and savings_ratio()'s average, which both key off it.
+    assert row["size_before"] == src_size
+    assert row["size_after"] and 0 < row["size_after"] < row["size_before"]
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
+def test_mark_done_counts_toward_storage_savings(remote_env):
+    """The actual, user-visible symptom this guards against: a job finished by a remote worker
+    must contribute to the Overview page's Storage savings total and to savings_ratio()'s running
+    average exactly like a local one does - not silently vanish from both because its jobs row
+    never got a size_before."""
+    from mediactl import db, remote, scanner
+    src = remote_env / "ep01.mp4"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    db.ex("""INSERT INTO files(path, root, size) VALUES (?, ?, ?)""",
+          (str(src), str(remote_env), src.stat().st_size))
+    db.set_settings({"min_saving_pct": 1})
+    jid = db.ex("""INSERT INTO jobs(path, status, priority, created) VALUES (?, 'queued', 0, ?)""",
+                (str(src), time.time()))
+    remote.claim_next_job("my-pc")
+    scratch = Path(db.get_settings()["scratch_dir"]); scratch.mkdir(parents=True, exist_ok=True)
+    out = scratch / f"job{jid}.mkv"
+    _make(out, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2",
+                "-c:v", "libx265", "-crf", "35", "-x265-params", "log-level=error"])
+    remote.mark_done(jid, "my-pc")
+
+    row = db.q1("SELECT * FROM jobs WHERE id=?", (jid,))
+    saved = db.q1("SELECT COALESCE(SUM(size_before-size_after),0) s, COUNT(*) n FROM jobs WHERE status='done'")
+    assert saved["n"] == 1
+    assert saved["s"] == row["size_before"] - row["size_after"] > 0
+    assert scanner.savings_ratio() == pytest.approx(1 - row["size_after"] / row["size_before"])
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
