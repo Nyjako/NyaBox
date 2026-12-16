@@ -116,6 +116,7 @@ async def lifespan(_app):
     threading.Thread(target=_init_qbit, daemon=True).start()
     threading.Thread(target=_init_jellyfin, daemon=True).start()
     threading.Thread(target=_resolve_worker_loop, daemon=True).start()
+    threading.Thread(target=remote.stage_worker_loop, daemon=True).start()
     yield
 
 

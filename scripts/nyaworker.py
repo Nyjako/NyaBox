@@ -68,6 +68,12 @@ class Api:
             raise WorkerError(f"{method} {path} -> {e.code}: {detail[:300]}") from e
         except urllib.error.URLError as e:
             raise WorkerError(f"can't reach {self.base}: {e}") from e
+        except TimeoutError as e:
+            # Raised directly by the socket layer (not wrapped in URLError) when the connection
+            # itself succeeded but the server just never answered in time - a slow/overloaded
+            # server, not something this script can do anything about beyond retrying later, same
+            # as the URLError case just above.
+            raise WorkerError(f"{self.base}{path} timed out waiting for a response: {e}") from e
 
     def next_job(self) -> dict | None:
         return self._call("GET", "/api/remote/jobs/next").get("job")

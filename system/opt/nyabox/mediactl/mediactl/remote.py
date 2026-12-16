@@ -83,17 +83,60 @@ def _stage_for_smb(job: dict, settings: dict) -> str | None:
     every bit of local bookkeeping (verify/install/trash, in finalize_job) still acts on the
     ORIGINAL job["path"] once the worker reports done - this copy only ever matters for the
     download step itself. Returns None (leaving the job queued for the local worker instead, which
-    never goes over SMB at all) if the copy itself can't be made."""
+    never goes over SMB at all) if the copy itself can't be made.
+
+    Copies to a `.partial` name first, then renames into place - this can run from
+    stage_worker_loop's own background thread well ahead of any claim, concurrently with
+    claim_next_job checking (from a request) whether a copy already exists; a reader must never be
+    able to see (and hand a worker) a copy that's still only half written."""
     staging = _xfer_path(job["id"], job["path"], settings)
+    partial = staging.with_suffix(staging.suffix + ".partial")
     try:
         staging.parent.mkdir(parents=True, exist_ok=True)
         (staging.parent / ".ignore").touch(exist_ok=True)  # tells Jellyfin to skip this folder
-        staging.unlink(missing_ok=True)  # a stale copy from an earlier, abandoned attempt
-        shutil.copy2(job["path"], staging)
+        shutil.copy2(job["path"], partial)
+        os.replace(partial, staging)
     except OSError as e:
         log.warning("could not stage an SMB-safe copy of %s: %s", job["path"], e)
+        partial.unlink(missing_ok=True)
         return None
     return str(staging)
+
+
+def stage_pending_copies(limit: int = 1) -> int:
+    """Proactively makes the SMB-safe staged copy (see _stage_for_smb) for queued jobs whose real
+    path can't go over SMB as-is, so claim_next_job (see its own comment) never has to make one
+    inline. Looks at the same front-of-the-queue window claim_next_job would actually hand out
+    next; a job further back than that has plenty of local-encoding time ahead of it for a later
+    call to catch up, as the queue drains and it moves up. Returns how many copies were made this
+    call - stage_worker_loop uses that to pace itself."""
+    settings = db.get_settings()
+    if not settings.get("remote_workers_enabled"):
+        return 0
+    staged = 0
+    for job in db.q("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, id LIMIT 50"):
+        if staged >= limit:
+            break
+        if _smb_safe(job["path"]):
+            continue
+        if _xfer_path(job["id"], job["path"], settings).exists() or not os.path.exists(job["path"]):
+            continue
+        if _stage_for_smb(job, settings) is not None:
+            staged += 1
+    return staged
+
+
+def stage_worker_loop() -> None:
+    """Runs stage_pending_copies forever on its own background thread (started by web.py's
+    lifespan, entirely independent of request handling) - see claim_next_job and
+    stage_pending_copies for why the actual copying can never happen inline in an HTTP request."""
+    while True:
+        try:
+            n = stage_pending_copies()
+        except Exception:  # noqa: BLE001 - must never kill this loop
+            log.exception("staging an SMB-safe copy failed")
+            n = 0
+        time.sleep(0.2 if n else 5)
 
 
 class RemoteError(Exception):
@@ -167,10 +210,17 @@ def claim_next_job(worker_name: str) -> dict | None:
         return None  # vanished since being queued - leave it for the local worker to skip cleanly
 
     if not _smb_safe(source_rel):
-        staged = _stage_for_smb(job, settings)
-        if staged is None:
-            return None  # leave it queued - the local worker reads the real file directly, no SMB involved
-        source_rel = _share_relative(staged, shared)
+        # The actual copy has no business happening inline in this request - it can be a multi-GB
+        # file, and this is serving an HTTP response a worker expects back in seconds (it used to
+        # be made right here, which worked but could make claim_next_job itself time out a
+        # worker's request). stage_worker_loop keeps these topped up ahead of time from its own
+        # background thread (see web.py's lifespan), so this only ever has to check whether one is
+        # already sitting there - if it isn't (yet, or ever - sharing off, disk full, ...), the job
+        # is simply left queued for the local worker instead, which needs no SMB at all.
+        staged = _xfer_path(job["id"], job["path"], settings)
+        if not staged.exists():
+            return None
+        source_rel = _share_relative(str(staged), shared)
         if source_rel is None:
             return None
 
@@ -242,4 +292,5 @@ def mark_failed(job_id: int, worker_name: str, message: str) -> None:
 
 
 __all__ = ["RemoteError", "release_expired_leases", "ensure_shared", "claim_next_job",
-           "heartbeat", "mark_done", "mark_failed", "LEASE_SECONDS"]
+           "heartbeat", "mark_done", "mark_failed", "LEASE_SECONDS",
+           "stage_pending_copies", "stage_worker_loop", "REMOTE_XFER_DIR"]

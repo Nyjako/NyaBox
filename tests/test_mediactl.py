@@ -490,21 +490,53 @@ def _queue_file_with_illegal_smb_chars(lib_dir):
     return src
 
 
-def test_claim_next_job_stages_a_safe_copy_for_an_illegal_path(remote_env):
+def test_claim_next_job_returns_none_for_an_illegal_path_with_no_staged_copy_yet(remote_env):
+    """The actual regression this guards against: claim_next_job must NEVER make the staged copy
+    itself inline (that used to be a multi-GB shutil.copy2 happening inside the HTTP request a
+    worker expects back in seconds - it worked, but could make the request itself time out). With
+    nothing staged yet (stage_worker_loop's own background thread hasn't gotten to it), this must
+    return None immediately and leave the job queued, not block."""
+    from mediactl import remote
+    _queue_file_with_illegal_smb_chars(remote_env)
+    assert remote.claim_next_job("my-pc") is None
+    assert not (remote_env / remote.REMOTE_XFER_DIR).exists()  # nothing was created inline either
+
+
+def test_stage_pending_copies_makes_the_safe_copy_in_the_background(remote_env):
+    from mediactl import db, remote
+    src = _queue_file_with_illegal_smb_chars(remote_env)
+    assert remote.stage_pending_copies() == 1
+    jid = db.q1("SELECT id FROM jobs WHERE path=?", (str(src),))["id"]
+    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
+    assert staged.exists() and staged.read_bytes() == b"fake video bytes"
+    assert src.exists() and src.read_bytes() == b"fake video bytes"  # copied, not moved
+    # idempotent - already staged, nothing more to do
+    assert remote.stage_pending_copies() == 0
+
+
+def test_stage_pending_copies_does_nothing_with_remote_workers_disabled(remote_env):
+    from mediactl import db, remote
+    _queue_file_with_illegal_smb_chars(remote_env)
+    db.set_settings({"remote_workers_enabled": False})
+    assert remote.stage_pending_copies() == 0
+    assert not (remote_env / remote.REMOTE_XFER_DIR).exists()
+
+
+def test_claim_next_job_uses_a_copy_staged_ahead_of_time(remote_env):
     from mediactl import remote
     src = _queue_file_with_illegal_smb_chars(remote_env)
+    assert remote.stage_pending_copies() == 1
     claimed = remote.claim_next_job("my-pc")
     assert claimed is not None
     jid = claimed["job_id"]
     assert claimed["source_rel"] == f"{remote_env.name}/{remote.REMOTE_XFER_DIR}/job{jid}.mkv"
-    staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
-    assert staged.exists() and staged.read_bytes() == b"fake video bytes"
-    assert src.exists() and src.read_bytes() == b"fake video bytes"  # copied, not moved
+    assert src.exists()  # the original is untouched throughout
 
 
 def test_mark_failed_cleans_up_the_staged_smb_copy(remote_env):
     from mediactl import db, remote
     _queue_file_with_illegal_smb_chars(remote_env)
+    remote.stage_pending_copies()
     jid = remote.claim_next_job("my-pc")["job_id"]
     staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
     assert staged.exists()
@@ -517,6 +549,7 @@ def test_mark_failed_cleans_up_the_staged_smb_copy(remote_env):
 def test_release_expired_leases_cleans_up_the_staged_smb_copy(remote_env):
     from mediactl import db, remote
     _queue_file_with_illegal_smb_chars(remote_env)
+    remote.stage_pending_copies()
     jid = remote.claim_next_job("my-pc")["job_id"]
     staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mkv"
     assert staged.exists()
@@ -541,6 +574,7 @@ def test_mark_done_installs_at_the_real_illegal_path_and_cleans_up_the_staged_co
     db.set_settings({"min_saving_pct": 1})
     jid = db.ex("""INSERT INTO jobs(path, status, priority, created) VALUES (?, 'queued', 0, ?)""",
                 (str(src), time.time()))
+    assert remote.stage_pending_copies() == 1
     claimed = remote.claim_next_job("my-pc")
     assert claimed["job_id"] == jid
     staged = remote_env / remote.REMOTE_XFER_DIR / f"job{jid}.mp4"
@@ -3390,3 +3424,23 @@ def test_unidentified_with_key_calls_jellyfin(web_client, monkeypatch):
     body = client.get("/api/unidentified").json()
     assert body == {"has_jellyfin_key": True,
                      "items": [{"name": "Foo", "path": "/srv/media/Foo", "type": "Series"}]}
+
+
+# ------------------------------------------------------------------ scripts/nyaworker.py
+# A standalone script meant to run on a separate machine (not part of the mediactl package), so
+# it gets its own sys.path entry rather than sharing the one at the top of this file.
+def test_nyaworker_call_wraps_a_response_timeout_as_a_worker_error(monkeypatch):
+    """Regression test: urlopen() only wraps a CONNECTION failure in URLError - a server that
+    accepts the connection but then just never answers in time (e.g. busy handling another
+    request) raises a bare TimeoutError instead, which _call used to let escape uncaught past
+    main()'s own WorkerError-handling retry loop and crash the whole script."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import nyaworker
+
+    def raise_timeout(*_a, **_k):
+        raise TimeoutError("timed out")
+
+    api = nyaworker.Api("example.invalid", 80, "my-pc", "pw")
+    monkeypatch.setattr(nyaworker.urllib.request, "urlopen", raise_timeout)
+    with pytest.raises(nyaworker.WorkerError, match="timed out"):
+        api.next_job()
