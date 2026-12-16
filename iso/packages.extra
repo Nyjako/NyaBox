@@ -11,6 +11,7 @@ intel-gpu-tools
 cifs-utils
 nfs-utils
 samba
+vsftpd
 smartmontools
 hdparm
 ncdu

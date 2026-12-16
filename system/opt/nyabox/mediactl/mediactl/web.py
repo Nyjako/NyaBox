@@ -1453,7 +1453,7 @@ def storage_remove(name: str):
     return {"ok": True}
 
 
-# ------------------------------------------------------------------ sharing (SMB export)
+# ------------------------------------------------------------------ sharing (SMB and/or FTP export)
 @app.get("/api/share", dependencies=[Depends(auth)])
 def share_settings():
     return share.get_settings()
@@ -1462,12 +1462,13 @@ def share_settings():
 class ShareReq(BaseModel):
     enabled: bool
     paths: list[str] = []
+    ftp_enabled: bool = False
 
 
 @app.put("/api/share", dependencies=[Depends(auth)])
 def share_set(req: ShareReq):
     try:
-        return share.set_settings(req.enabled, req.paths)
+        return share.set_settings(req.enabled, req.paths, req.ftp_enabled)
     except share.ShareError as e:
         raise HTTPException(400, str(e)) from e
 

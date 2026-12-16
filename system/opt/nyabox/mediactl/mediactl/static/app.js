@@ -1300,7 +1300,7 @@ views.settings = async () => {
   <div class="row" style="margin-top:14px"><button class="primary" type="submit">Save settings</button></div>
   </form>
   <div class="card" id="sec-storage" style="margin-top:14px"><h2>Network drives</h2><div id="stb" class="muted">Loading…</div></div>
-  <div class="card"><h2>Sharing (SMB)</h2><div id="shb" class="muted">Loading…</div></div>
+  <div class="card"><h2>Sharing</h2><div id="shb" class="muted">Loading…</div></div>
   <div class="card" id="sec-system" style="margin-top:14px"><h2>System</h2>
     <div class="row">
       <button type="button" id="sysUpdate">Check for updates</button><span class="spacer"></span>
@@ -1466,7 +1466,7 @@ async function storageSettings() {
   };
 }
 
-// ---------------------------------------------------------------- sharing (SMB export) card
+// ---------------------------------------------------------------- sharing (SMB/FTP export) card
 async function shareSettings() {
   let s;
   try { s = await api("/api/share"); } catch (e) { $("#shb").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
@@ -1474,14 +1474,17 @@ async function shareSettings() {
   $("#shb").outerHTML = `<div class="form" id="shb">
     <div class="full"><label><input type="checkbox" name="sh_enabled" ${s.enabled ? "checked" : ""}> Share the folders below over the network (SMB)</label>
       <div class="help">Connect with this dashboard's login - Windows: <code>\\\\${esc(host)}\\nyabox</code> · macOS/Linux: <code>smb://${esc(host)}/nyabox</code></div></div>
+    <div class="full"><label><input type="checkbox" name="sh_ftp_enabled" ${s.ftp_enabled ? "checked" : ""}> Also share them over FTP</label>
+      <div class="help">Same login, same folders - connect with <code>ftp://${esc(host)}/</code>. Useful for a file whose name SMB can't carry as-is (a colon especially - Windows reads it as something else entirely) and shows up there as a mangled short name instead; FTP has no such restriction and shows every name exactly as it is on disk. LAN only - reach it remotely with <code>nyabox vpn</code> instead, same as Jellyfin.</div></div>
     <div class="full"><label>Folders to share (one per line)</label><textarea name="sh_paths" placeholder="/srv/media&#10;/mnt/nas_kacper_anime">${esc(s.paths.join("\n"))}</textarea>
-      <div class="help">Each one appears as its own subfolder in that one shared location - e.g. /mnt/nas_kacper_anime shows up as "nas_kacper_anime". Must be under /srv or /mnt.</div></div>
+      <div class="help">Each one appears as its own subfolder in that one shared location - e.g. /mnt/nas_kacper_anime shows up as "nas_kacper_anime". Must be under /srv or /mnt. Shared the same way for both protocols above.</div></div>
     <div class="full"><button class="primary" type="button" id="shsave">Save sharing settings</button></div>
   </div>`;
   const box = $("#shb");
   box.querySelector("#shsave").onclick = async () => {
     const body = {
       enabled: box.querySelector("[name=sh_enabled]").checked,
+      ftp_enabled: box.querySelector("[name=sh_ftp_enabled]").checked,
       paths: box.querySelector("[name=sh_paths]").value.split("\n").map((x) => x.trim()).filter(Boolean),
     };
     // Only re-render (which rebuilds this form, clearing it) on success - same reason as the

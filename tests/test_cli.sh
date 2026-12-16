@@ -283,10 +283,11 @@ source "$MS_LIB/common.sh"; source "$MS_LIB/commands/share.sh"; share_sync_passw
 check "commands/share.sh wires up what share_sync_password needs (load_env)" \
     bash -c '! grep -qi "command not found" <<<"$1"' _ "$out"
 
-export SMB_CONF=$T/smb.conf
+export SMB_CONF=$T/smb.conf VSFTPD_CONF=$T/vsftpd.conf FTP_USERLIST=$T/vsftpd.nyabox_userlist
 SRC1=$T/share-src1; SRC2=$T/share-src2; mkdir -p "$SRC1" "$SRC2"
 cat > "$ETC_DIR/share.conf" <<EOF
 ENABLED="yes"
+FTP_ENABLED="yes"
 PATHS=(
 "$SRC1"
 "$SRC2"
@@ -307,8 +308,16 @@ check "mount unit written for first folder" grep -qx "What=$SRC1" "$U1"
 check "mount unit written for second folder" grep -qx "What=$SRC2" "$U2"
 check "firewall opens smb to the LAN once enabled" bash -c "'$MS' firewall show 2>/dev/null | grep -q 'tcp dport 445 accept comment \"smb\"'"
 
+check "vsftpd.conf points at the same combined share root" grep -qx "local_root=$DATA_DIR/share" "$VSFTPD_CONF"
+check "vsftpd.conf restricts to the share user only" grep -qx 'userlist_deny=NO' "$VSFTPD_CONF"
+check "vsftpd userlist contains only the share user" test "$(cat "$FTP_USERLIST")" = nyabox
+check "firewall opens ftp to the LAN once enabled" bash -c "'$MS' firewall show 2>/dev/null | grep -q 'tcp dport 21 accept comment \"ftp\"'"
+check "firewall opens the ftp passive range to the LAN once enabled" \
+    bash -c "'$MS' firewall show 2>/dev/null | grep -q 'tcp dport 30000-30100 accept comment \"ftp-passive\"'"
+
 cat > "$ETC_DIR/share.conf" <<EOF
 ENABLED="no"
+FTP_ENABLED="no"
 PATHS=(
 "$SRC1"
 )
@@ -317,6 +326,7 @@ EOF
 check "unit for a folder no longer selected is removed" test ! -e "$U2"
 check "unit for a folder still selected stays" test -e "$U1"
 check "firewall closes smb once disabled" bash -c "! '$MS' firewall show 2>/dev/null | grep -q 'tcp dport 445 accept comment \"smb\"'"
+check "firewall closes ftp once disabled" bash -c "! '$MS' firewall show 2>/dev/null | grep -q 'tcp dport 21 accept comment \"ftp\"'"
 
 mkdir -p "$T/other-src/$(basename "$SRC1")"
 cat > "$ETC_DIR/share.conf" <<EOF

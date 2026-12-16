@@ -1144,7 +1144,7 @@ def test_smb_share_strips_surrounding_slashes(web_client):
 def test_share_get_defaults_to_disabled(web_client):
     client, _web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})
-    assert client.get("/api/share").json() == {"enabled": False, "paths": []}
+    assert client.get("/api/share").json() == {"enabled": False, "ftp_enabled": False, "paths": []}
 
 
 def test_share_set_persists_and_round_trips(web_client, tmp_path, monkeypatch):
@@ -1155,13 +1155,14 @@ def test_share_set_persists_and_round_trips(web_client, tmp_path, monkeypatch):
     (tmp_path / "media").mkdir()
     paths = [str(tmp_path / "anime"), str(tmp_path / "media")]
 
-    r = client.put("/api/share", json={"enabled": True, "paths": paths})
+    r = client.put("/api/share", json={"enabled": True, "ftp_enabled": True, "paths": paths})
     assert r.status_code == 200, r.text
-    assert r.json() == {"enabled": True, "paths": paths}
-    assert client.get("/api/share").json() == {"enabled": True, "paths": paths}
+    assert r.json() == {"enabled": True, "ftp_enabled": True, "paths": paths}
+    assert client.get("/api/share").json() == {"enabled": True, "ftp_enabled": True, "paths": paths}
 
     text = web.share.SHARE_CONF.read_text()
     assert 'ENABLED="yes"' in text
+    assert 'FTP_ENABLED="yes"' in text
     assert f'"{tmp_path / "anime"}"' in text
 
 

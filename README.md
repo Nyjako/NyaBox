@@ -42,7 +42,7 @@
   everything at, and each file ends up there with whichever copy is actually better quality (or
   whichever one needed no move, if they're the same) - no need to click through every episode.
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
-- **File sharing**: re-share any combination of local/mounted folders as one SMB share for other devices on the LAN, from the dashboard's Settings page
+- **File sharing**: re-share any combination of local/mounted folders over SMB and/or FTP for other devices on the LAN, from the dashboard's Settings page
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.
 - **Remote access** via `nyabox vpn`: dials out to a WireGuard relay (e.g. a cheap cloud VPS) so you can reach it from outside even without a static IP or port forwarding.
 
@@ -193,14 +193,21 @@ TYPE="smb"  SERVER="192.168.1.110"  SHARE="Konrad"  SMB_VERSION="3.0"  LIBRARY="
 
 USB drives you plug in get mounted at `/mnt/usb/<label>` automatically. NTFS and exFAT are writable by the media server. A disk you want permanently is better added with `storage add disk`: it gets a fixed name and doesn't block boot when unplugged.
 
-### Sharing folders out over SMB: dashboard → Settings → Sharing
+### Sharing folders out over SMB and/or FTP: dashboard → Settings → Sharing
 
 The dashboard can go the other way too: pick any combination of local and mounted folders
 (`/srv/media`, a NAS share you've mounted at `/mnt/nas_kacper_anime`, a USB drive, ...) and they
-show up to other devices on your LAN as one SMB share, each folder appearing under its own name
+show up to other devices on your LAN as one shared tree, each folder appearing under its own name
 (so `/mnt/nas_kacper_anime` shows up as `nas_kacper_anime`). Connect with this dashboard's own
 login - Windows: `\\<server-ip>\nyabox`, macOS/Linux: `smb://<server-ip>/nyabox`. It's read-write
 and off by default; a change in Settings reaches Samba in a second or two, no restart needed.
+
+There's an FTP toggle right next to it, serving those exact same folders - turn it on too if a
+file's name has something SMB can't carry as a literal path component (a colon especially: it's
+the NTFS alternate-data-stream separator at the wire level, so Samba mangles it into an unreadable
+short name instead of just showing it). FTP has no such restriction and shows every name exactly
+as it is on disk: `ftp://<server-ip>/`, same login. LAN only - for remote access use `nyabox vpn`
+instead, same as Jellyfin.
 
 ```bash
 nyabox share status   # on/off and what's currently shared

@@ -21,11 +21,19 @@ fw_services() {
     echo "torrent|$TORRENT_PORT|tcp|$TORRENT_FROM|ctr"
     echo "torrent|$TORRENT_PORT|udp|$TORRENT_FROM|ctr"
     echo "mdns|5353|udp|lan|host"
-    # file sharing (SMB) is opt-in from the dashboard - share.conf doesn't exist until then
-    local ENABLED=no PATHS=()
+    # file sharing (SMB/FTP) is opt-in from the dashboard - share.conf doesn't exist until then.
+    # FTP is LAN-only (no "from" choice like ssh/jellyfin get) - passive-mode FTP through NAT to
+    # the open internet is enough of a headache that a WireGuard tunnel (see `nyabox vpn`) is the
+    # supported way to reach it remotely, same as this project already recommends for Jellyfin.
+    local ENABLED=no FTP_ENABLED=no PATHS=()
     # shellcheck disable=SC1090
     [[ -f $ETC_DIR/share.conf ]] && source "$ETC_DIR/share.conf" 2>/dev/null
     echo "smb|445|tcp|$([[ $ENABLED == yes ]] && echo lan || echo off)|host"
+    local ftp_from; ftp_from=$([[ $FTP_ENABLED == yes ]] && echo lan || echo off)
+    echo "ftp|21|tcp|$ftp_from|host"
+    # Range must match share.sh's own FTP_PASV_MIN/FTP_PASV_MAX (vsftpd's pasv_min/max_port) -
+    # hardcoded here too rather than sourcing share.sh just for two numbers.
+    echo "ftp-passive|30000-30100|tcp|$ftp_from|host"
     : "${PATHS[*]:-}"
     local p
     for p in $EXTRA_TCP_LAN; do echo "extra|$p|tcp|lan|ctr"; done
@@ -62,11 +70,19 @@ fw_lan6() {
 }
 
 fw_render() {
-    local lan4 lan6 name port proto from kind
+    local lan4 lan6 name port proto from kind lo hi
     lan4=$(fw_lan_subnets); lan6=$(fw_lan6)
     local -a in_rules=() any_tcp=() any_udp=() off_tcp=() off_udp=()
     while IFS='|' read -r name port proto from kind; do
-        [[ $port =~ ^[0-9]+$ && $port -ge 1 && $port -le 65535 ]] || die "bad port '$port' for $name in nyabox.conf"
+        # A port here is either a single number or a "low-high" range (e.g. vsftpd's passive
+        # port range) - nftables' own `dport` accepts either form verbatim, in a rule or inside a
+        # set literal, so nothing downstream needs to know which one this is.
+        if [[ $port =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            lo=${BASH_REMATCH[1]}; hi=${BASH_REMATCH[2]}
+            [[ $lo -ge 1 && $hi -le 65535 && $lo -le $hi ]] || die "bad port range '$port' for $name in nyabox.conf"
+        else
+            [[ $port =~ ^[0-9]+$ && $port -ge 1 && $port -le 65535 ]] || die "bad port '$port' for $name in nyabox.conf"
+        fi
         case $from in
             lan) in_rules+=("ip saddr @lan4 $proto dport $port accept comment \"$name\""
                             "ip6 saddr @lan6 $proto dport $port accept comment \"$name\"") ;;
