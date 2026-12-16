@@ -29,10 +29,36 @@ jobs:
           name: nyabox-iso
           path: out/*.iso
           compression-level: 0
+      # A ~1.5 GB ISO upload to the release API occasionally stalls partway through and comes back
+      # with a generic GitHub error page instead of a clean failure (hit this on v0.1.2, after a
+      # successful build) rather than anything wrong with the build itself - retried here instead
+      # of needing a human to notice and manually re-run the whole ~20 minute job. overwrite_files
+      # makes a retry safe: it just replaces whatever partial asset made it up the first time.
       - name: Attach ISO to the release
         if: startsWith(github.ref, 'refs/tags/')
+        id: release1
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
           name: NyaBox ${{ github.ref_name }}
           generate_release_notes: true
+          overwrite_files: true
+          files: out/*.iso
+      - name: Attach ISO to the release (retry 1)
+        if: startsWith(github.ref, 'refs/tags/') && steps.release1.outcome == 'failure'
+        id: release2
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          name: NyaBox ${{ github.ref_name }}
+          generate_release_notes: true
+          overwrite_files: true
+          files: out/*.iso
+      - name: Attach ISO to the release (retry 2)
+        if: startsWith(github.ref, 'refs/tags/') && steps.release1.outcome == 'failure' && steps.release2.outcome == 'failure'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: NyaBox ${{ github.ref_name }}
+          generate_release_notes: true
+          overwrite_files: true
           files: out/*.iso
