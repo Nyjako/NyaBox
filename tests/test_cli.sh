@@ -283,7 +283,7 @@ source "$MS_LIB/common.sh"; source "$MS_LIB/commands/share.sh"; share_sync_passw
 check "commands/share.sh wires up what share_sync_password needs (load_env)" \
     bash -c '! grep -qi "command not found" <<<"$1"' _ "$out"
 
-export SMB_CONF=$T/smb.conf VSFTPD_CONF=$T/vsftpd.conf FTP_USERLIST=$T/vsftpd.nyabox_userlist
+export SMB_CONF=$T/smb.conf VSFTPD_CONF=$T/vsftpd.conf FTP_USERLIST=$T/vsftpd.nyabox_userlist PAM_VSFTPD=$T/pam.d-vsftpd
 SRC1=$T/share-src1; SRC2=$T/share-src2; mkdir -p "$SRC1" "$SRC2"
 cat > "$ETC_DIR/share.conf" <<EOF
 ENABLED="yes"
@@ -311,6 +311,12 @@ check "firewall opens smb to the LAN once enabled" bash -c "'$MS' firewall show 
 check "vsftpd.conf points at the same combined share root" grep -qx "local_root=$DATA_DIR/share" "$VSFTPD_CONF"
 check "vsftpd.conf restricts to the share user only" grep -qx 'userlist_deny=NO' "$VSFTPD_CONF"
 check "vsftpd userlist contains only the share user" test "$(cat "$FTP_USERLIST")" = nyabox
+# Regression: vsftpd's own default /etc/pam.d/vsftpd includes `pam_shells.so`, which refuses any
+# account whose shell isn't in /etc/shells - $SHARE_USER's nologin shell isn't, so every FTP
+# login would fail with "530 Login incorrect" regardless of password unless this line is dropped.
+check "vsftpd's PAM config does not reject the share user's nologin shell" \
+    bash -c '! grep -qE "^[^#]*pam_shells" "$1"' _ "$PAM_VSFTPD"
+check "vsftpd's PAM config still checks the password" grep -q pam_unix.so "$PAM_VSFTPD"
 check "firewall opens ftp to the LAN once enabled" bash -c "'$MS' firewall show 2>/dev/null | grep -q 'tcp dport 21 accept comment \"ftp\"'"
 check "firewall opens the ftp passive range to the LAN once enabled" \
     bash -c "'$MS' firewall show 2>/dev/null | grep -q 'tcp dport 30000-30100 accept comment \"ftp-passive\"'"
