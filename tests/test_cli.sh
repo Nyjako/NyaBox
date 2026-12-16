@@ -283,7 +283,7 @@ source "$MS_LIB/common.sh"; source "$MS_LIB/commands/share.sh"; share_sync_passw
 check "commands/share.sh wires up what share_sync_password needs (load_env)" \
     bash -c '! grep -qi "command not found" <<<"$1"' _ "$out"
 
-export SMB_CONF=$T/smb.conf VSFTPD_CONF=$T/vsftpd.conf FTP_USERLIST=$T/vsftpd.nyabox_userlist PAM_VSFTPD=$T/pam.d-vsftpd
+export SMB_CONF=$T/smb.conf VSFTPD_CONF=$T/vsftpd.conf FTP_USERLIST=$T/vsftpd.nyabox_userlist PAM_VSFTPD=$T/pam.d-vsftpd PAM_FTP=$T/pam.d-ftp
 SRC1=$T/share-src1; SRC2=$T/share-src2; mkdir -p "$SRC1" "$SRC2"
 cat > "$ETC_DIR/share.conf" <<EOF
 ENABLED="yes"
@@ -317,6 +317,14 @@ check "vsftpd userlist contains only the share user" test "$(cat "$FTP_USERLIST"
 check "vsftpd's PAM config does not reject the share user's nologin shell" \
     bash -c '! grep -qE "^[^#]*pam_shells" "$1"' _ "$PAM_VSFTPD"
 check "vsftpd's PAM config still checks the password" grep -q pam_unix.so "$PAM_VSFTPD"
+# Regression: vsftpd.conf's own `pam_service_name` directive turned out not to actually change
+# which PAM service vsftpd authenticates against on a real box - its journal kept logging
+# service=[ftp] regardless, which (with no /etc/pam.d/ftp ever written) fell through to
+# /etc/pam.d/other's unconditional deny. The fix has to land at *that* path too, not just vsftpd.
+check "the same fixed PAM config is also written under vsftpd's real default service name (ftp)" \
+    test "$(cat "$PAM_FTP")" = "$(cat "$PAM_VSFTPD")"
+check "vsftpd.conf no longer claims a pam_service_name override that doesn't actually work" \
+    bash -c '! grep -q pam_service_name "$1"' _ "$VSFTPD_CONF"
 check "firewall opens ftp to the LAN once enabled" bash -c "'$MS' firewall show 2>/dev/null | grep -q 'tcp dport 21 accept comment \"ftp\"'"
 check "firewall opens the ftp passive range to the LAN once enabled" \
     bash -c "'$MS' firewall show 2>/dev/null | grep -q 'tcp dport 30000-30100 accept comment \"ftp-passive\"'"
