@@ -3607,6 +3607,37 @@ def test_rss_completion_watcher_moves_encodes_and_removes(web_client, monkeypatc
     assert deleted == {"abc123": False}
 
 
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+def test_rss_completion_watcher_cancels_a_stale_job_queued_before_the_move(web_client, monkeypatch, tmp_path):
+    """Regression test: the download folder can itself sit inside a scanned library root (a
+    common setup - e.g. save_path=/srv/media/<Name>), so if auto_queue is also on, the regular
+    library scan can queue the file at its pre-move path moments before this watcher gets to move
+    it - leaving a queued job pointing at a file that no longer exists once the move happens."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    dl, done = tmp_path / "dl", tmp_path / "done"
+    dl.mkdir()
+    web.db.ex("INSERT INTO settings(key,value) VALUES('library_roots', ?)", (f'["{done}"]',))
+    web.db.set_settings({"min_size_mb": 0, "min_saving_pct": 1})
+    src = dl / "Episode.mkv"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
+    # simulate the regular scanner having already queued it at the pre-move path
+    web.db.ex("INSERT INTO files(path,root,size,mtime) VALUES(?,?,?,0)", (str(src), str(dl), src.stat().st_size))
+    from mediactl import scanner
+    scanner.queue_paths([str(src)])
+    assert web.db.q1("SELECT status FROM jobs WHERE path=?", (str(src),))["status"] == "queued"
+
+    monkeypatch.setattr(web.qbit, "delete", lambda h, delete_files: None)
+    rule = {"save_path": str(dl), "finish_path": str(done), "auto_move": 1, "auto_encode": 1, "auto_remove": 1}
+    torrent = {"name": "Episode.mkv", "save_path": str(dl), "hash": "abc123", "progress": 1}
+    web._handle_completed_torrent(torrent, rule)
+
+    stale = web.db.q1("SELECT status FROM jobs WHERE path=?", (str(src),))
+    assert stale["status"] == "canceled"
+    assert not web.db.q1("SELECT 1 FROM files WHERE path=?", (str(src),))
+    assert web.db.q1("SELECT status FROM jobs WHERE path=?", (str(done / "Episode.mkv"),))["status"] == "queued"
+
+
 def test_rss_completion_watcher_auto_remove_only_keeps_file_in_place(web_client, monkeypatch, tmp_path):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})

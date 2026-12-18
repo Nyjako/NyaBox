@@ -1469,6 +1469,22 @@ def _rss_watch_loop() -> None:
             log.exception("RSS completion watcher failed")
 
 
+def _forget_stale_jobs_under(path: str) -> None:
+    """A file/folder was just moved by RSS auto-move - cancel any queued/running encode job and
+    drop any `files` row still pointing at the OLD location, so nothing is left referencing a
+    path that no longer exists. Needed because the regular library scan can queue a file at its
+    download-folder path before this watcher gets around to moving it, whenever that folder also
+    happens to sit inside a scanned library root and auto_queue is on - same cleanup
+    _forget_library_root does for a whole root being removed, just for one moved path/subtree."""
+    prefix = path.rstrip("/")
+    now = time.time()
+    db.ex("UPDATE jobs SET status='canceled', finished=? WHERE status='queued' AND (path=? OR path LIKE ? || '/%')",
+          (now, prefix, prefix))
+    db.ex("UPDATE jobs SET status='canceling' WHERE status IN ('running','paused') AND (path=? OR path LIKE ? || '/%')",
+          (prefix, prefix))
+    db.ex("DELETE FROM files WHERE path=? OR path LIKE ? || '/%'", (prefix, prefix))
+
+
 def _handle_completed_torrent(t: dict, rule: dict) -> None:
     name, save_path = t["name"], (t.get("save_path") or "").rstrip("/")
     src = os.path.join(save_path, name)
@@ -1486,6 +1502,7 @@ def _handle_completed_torrent(t: dict, rule: dict) -> None:
             else:
                 shutil.move(src, dest)
                 moved_to = dest
+                _forget_stale_jobs_under(src)
     if rule["auto_encode"]:
         settings = db.get_settings()
         exts = {e.lower() for e in settings["video_exts"]}
