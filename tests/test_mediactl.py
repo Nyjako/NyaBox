@@ -694,7 +694,7 @@ def test_account_status_reflects_defaults(web_client):
     client.post("/api/login", json={"password": "changeme"})
     r = client.get("/api/account")
     assert r.status_code == 200
-    assert r.json() == {"must_change_password": True, "qbit_username": "admin", "jellyfin_username": "nyabox"}
+    assert r.json() == {"role": "admin", "must_change_password": True, "qbit_username": "admin", "jellyfin_username": "nyabox"}
 
 
 def test_change_credentials_persists_and_clears_must_change(web_client):
@@ -3394,6 +3394,269 @@ def test_unidentified_with_key_calls_jellyfin(web_client, monkeypatch):
     body = client.get("/api/unidentified").json()
     assert body == {"has_jellyfin_key": True,
                      "items": [{"name": "Foo", "path": "/srv/media/Foo", "type": "Series"}]}
+
+
+# ------------------------------------------------------------------ library root removal
+def test_removing_library_root_purges_queue_and_files(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"library_roots": ["/srv/media", "/mnt/nas"]})
+    web.db.ex("INSERT INTO files(path,root,size,mtime) VALUES('/mnt/nas/a.mkv','/mnt/nas',1,0)")
+    web.db.ex("INSERT INTO files(path,root,size,mtime) VALUES('/srv/media/b.mkv','/srv/media',1,0)")
+    web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/mnt/nas/queued.mkv','queued',0,0)")
+    web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/mnt/nas/running.mkv','running',0,0)")
+    web.db.ex("INSERT INTO jobs(path,status,priority,created) VALUES('/srv/media/keep.mkv','queued',0,0)")
+
+    r = client.put("/api/settings", json={"library_roots": ["/srv/media"]})
+    assert r.status_code == 200
+
+    paths = {row["path"] for row in web.db.q("SELECT path FROM files")}
+    assert paths == {"/srv/media/b.mkv"}
+    jobs = {row["path"]: row["status"] for row in web.db.q("SELECT path, status FROM jobs")}
+    assert jobs["/mnt/nas/queued.mkv"] == "canceled"
+    assert jobs["/mnt/nas/running.mkv"] == "canceling"
+    assert jobs["/srv/media/keep.mkv"] == "queued"
+
+
+def test_removing_library_root_leaves_other_roots_alone(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"library_roots": ["/srv/media", "/mnt/nas"]})
+    r = client.put("/api/settings", json={"quality": 20})  # library_roots not touched
+    assert r.status_code == 200
+    assert web.db.get_settings()["library_roots"] == ["/srv/media", "/mnt/nas"]
+
+
+# ------------------------------------------------------------------ RSS presets + auto-* feeds
+def test_rss_presets_crud(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/rss/presets", json={"name": "Anime", "save_template": "/srv/media/%Name%",
+                                              "finish_template": "/mnt/archive/%Name%",
+                                              "must_contain": "1080p", "must_not_contain": "720p"})
+    assert r.status_code == 200
+    presets = client.get("/api/rss/presets").json()
+    assert len(presets) == 1 and presets[0]["name"] == "Anime" and presets[0]["save_template"] == "/srv/media/%Name%"
+
+    # saving again with the same name updates in place, not a duplicate
+    client.post("/api/rss/presets", json={"name": "Anime", "save_template": "/srv/media/%Name%/new"})
+    presets = client.get("/api/rss/presets").json()
+    assert len(presets) == 1 and presets[0]["save_template"] == "/srv/media/%Name%/new"
+
+    assert client.delete("/api/rss/presets/Anime").status_code == 200
+    assert client.get("/api/rss/presets").json() == []
+
+
+def _mock_qbit_rss(web, monkeypatch, feeds=None, rules=None):
+    """A minimal stand-in for qBittorrent's RSS state, stateful enough that set_rule/add_feed
+    calls made through the API actually show up in a later feeds()/rules() call, like the real
+    qBittorrent WebUI would (rss_list()'s result is what several tests assert on)."""
+    feeds, rules = dict(feeds or {}), dict(rules or {})
+
+    def set_rule(name, url, save_path, must_contain, must_not_contain, use_regex, enabled):
+        rules[name] = {"enabled": enabled, "mustContain": must_contain, "mustNotContain": must_not_contain,
+                       "useRegex": use_regex, "affectedFeeds": [url],
+                       "torrentParams": {"save_path": save_path}}
+
+    # Fresh copies each call, like the real client (each a brand-new dict parsed from a GET) -
+    # so a caller iterating one snapshot while another call mutates the underlying state (e.g.
+    # rss_delete looping feeds() while calling remove_item()) behaves the same as against the
+    # genuine qBittorrent WebUI API.
+    monkeypatch.setattr(web.qbit, "feeds", lambda: dict(feeds))
+    monkeypatch.setattr(web.qbit, "rules", lambda: dict(rules))
+    monkeypatch.setattr(web.qbit, "add_feed", lambda url, name: feeds.setdefault(name, {"url": url, "articles": []}))
+    monkeypatch.setattr(web.qbit, "set_rule", set_rule)
+    monkeypatch.setattr(web.qbit, "remove_rule", lambda name: rules.pop(name, None))
+    monkeypatch.setattr(web.qbit, "remove_item", lambda name: feeds.pop(name, None))
+    return feeds, rules
+
+
+def test_rss_add_resolves_preset_template_with_feed_name(web_client, monkeypatch, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    _mock_qbit_rss(web, monkeypatch)
+    client.post("/api/rss/presets", json={"name": "Anime", "save_template": f"{tmp_path}/dl/%Name%",
+                                          "finish_template": f"{tmp_path}/done/%Name%"})
+
+    r = client.post("/api/rss", json={"name": "Frieren S2", "url": "https://example.com/feed",
+                                      "preset": "Anime", "auto_move": True, "auto_encode": True, "auto_remove": True})
+    assert r.status_code == 200, r.text
+
+    rules = client.get("/api/rss").json()["rules"]
+    assert len(rules) == 1
+    rule = rules[0]
+    assert rule["save_path"] == f"{tmp_path}/dl/Frieren S2"
+    assert rule["finish_path"] == f"{tmp_path}/done/Frieren S2"
+    assert rule["auto_move"] and rule["auto_encode"] and rule["auto_remove"]
+    assert os.path.isdir(rule["save_path"]) and os.path.isdir(rule["finish_path"])
+
+
+def test_rss_add_twice_edits_in_place(web_client, monkeypatch, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    _mock_qbit_rss(web, monkeypatch)
+    client.post("/api/rss", json={"name": "Show", "url": "https://example.com/feed",
+                                  "save_path": f"{tmp_path}/a"})
+    client.post("/api/rss", json={"name": "Show", "url": "https://example.com/feed",
+                                  "save_path": f"{tmp_path}/b", "auto_remove": True})
+    rows = web.db.q("SELECT * FROM feed_rules")
+    assert len(rows) == 1
+    assert rows[0]["save_path"] == f"{tmp_path}/b" and rows[0]["auto_remove"] == 1
+
+
+def test_rss_delete_removes_feed_rules_row(web_client, monkeypatch, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    _mock_qbit_rss(web, monkeypatch)
+    client.post("/api/rss", json={"name": "Show", "url": "https://example.com/feed", "save_path": f"{tmp_path}/a"})
+    assert web.db.q("SELECT * FROM feed_rules")
+    assert client.delete("/api/rss/Show").status_code == 200
+    assert web.db.q("SELECT * FROM feed_rules") == []
+
+
+def test_rss_add_rejects_unknown_preset(web_client, monkeypatch, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    _mock_qbit_rss(web, monkeypatch)
+    r = client.post("/api/rss", json={"name": "Show", "url": "https://example.com/feed", "preset": "nope"})
+    assert r.status_code == 400
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+def test_rss_completion_watcher_moves_encodes_and_removes(web_client, monkeypatch, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    dl, done = tmp_path / "dl", tmp_path / "done"
+    dl.mkdir()
+    # library_roots must live under /srv or /mnt; bypass that validation for the temp dir (see
+    # the `env` fixture above, which does the same thing for the same reason).
+    web.db.ex("INSERT INTO settings(key,value) VALUES('library_roots', ?)", (f'["{done}"]',))
+    web.db.set_settings({"min_size_mb": 0, "min_saving_pct": 1})
+    _make(dl / "Episode.mkv", ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
+
+    deleted = {}
+    monkeypatch.setattr(web.qbit, "delete", lambda h, delete_files: deleted.setdefault(h, delete_files))
+    rule = {"save_path": str(dl), "finish_path": str(done), "auto_move": 1, "auto_encode": 1, "auto_remove": 1}
+    torrent = {"name": "Episode.mkv", "save_path": str(dl), "hash": "abc123", "progress": 1}
+
+    web._handle_completed_torrent(torrent, rule)
+
+    assert not (dl / "Episode.mkv").exists()
+    assert (done / "Episode.mkv").exists()
+    assert web.db.q1("SELECT * FROM files WHERE path=?", (str(done / "Episode.mkv"),))
+    assert web.db.q1("SELECT * FROM jobs WHERE path=?", (str(done / "Episode.mkv"),))["status"] == "queued"
+    assert deleted == {"abc123": False}
+
+
+def test_rss_completion_watcher_auto_remove_only_keeps_file_in_place(web_client, monkeypatch, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    dl = tmp_path / "dl"
+    dl.mkdir()
+    (dl / "Episode.mkv").write_bytes(b"not a real video, just needs to exist")
+
+    deleted = {}
+    monkeypatch.setattr(web.qbit, "delete", lambda h, delete_files: deleted.setdefault(h, delete_files))
+    rule = {"save_path": str(dl), "finish_path": "", "auto_move": 0, "auto_encode": 0, "auto_remove": 1}
+    torrent = {"name": "Episode.mkv", "save_path": str(dl), "hash": "xyz", "progress": 1}
+
+    web._handle_completed_torrent(torrent, rule)
+
+    assert (dl / "Episode.mkv").exists()  # auto_move off - file stays put
+    assert deleted == {"xyz": False}  # keeps the file, just stops qBittorrent tracking it
+    assert web.db.q1("SELECT * FROM feed_handled WHERE hash='xyz'")
+
+
+# ------------------------------------------------------------------ limited/VPN viewer role
+@pytest.fixture()
+def viewer_client(web_client):
+    client, web, env_file, _rij = web_client
+    web.VIEWER_PASSWORD = "viewerpw123"
+    return client, web, env_file
+
+
+def test_viewer_login_gets_viewer_role(viewer_client):
+    client, _web, _env = viewer_client
+    r = client.post("/api/login", json={"password": "viewerpw123"})
+    assert r.status_code == 200 and r.json()["role"] == "viewer" and r.json()["must_change_password"] is False
+    assert client.get("/api/account").json() == {"role": "viewer", "must_change_password": False}
+
+
+def test_viewer_disabled_by_default(web_client):
+    client, _web, *_ = web_client
+    r = client.post("/api/login", json={"password": "anything-not-set"})
+    assert r.status_code == 401
+
+
+def test_viewer_can_read_but_not_mutate(viewer_client):
+    client, _web, _env = viewer_client
+    client.post("/api/login", json={"password": "viewerpw123"})
+    assert client.get("/api/overview").status_code == 200
+    assert client.get("/api/jobs").status_code == 200
+    assert client.delete("/api/jobs/queued").status_code == 403
+    assert client.put("/api/settings", json={"quality": 20}).status_code == 403
+    assert client.post("/api/account/credentials", json={"admin_password": "whatever1"}).status_code == 403
+
+
+def test_viewer_settings_are_redacted(viewer_client):
+    client, web, _env = viewer_client
+    client.post("/api/login", json={"password": "changeme"})  # log in as admin first to confirm full shape
+    full = client.get("/api/settings").json()
+    assert "_qbit_password" in full
+    client.post("/api/logout")
+
+    client.post("/api/login", json={"password": "viewerpw123"})
+    reduced = client.get("/api/settings").json()
+    assert reduced == {"default_save_root": web.db.get_settings()["default_save_root"]}
+
+
+def test_viewer_can_add_torrent_but_not_pause_or_delete(viewer_client, monkeypatch):
+    client, web, _env = viewer_client
+    added = {}
+    monkeypatch.setattr(web.qbit, "add_magnet", lambda urls, save_path: added.setdefault("urls", urls))
+    client.post("/api/login", json={"password": "viewerpw123"})
+    r = client.post("/api/torrents", json={"magnet": "magnet:?xt=urn:btih:deadbeef"})
+    assert r.status_code == 200 and added["urls"] == "magnet:?xt=urn:btih:deadbeef"
+    assert client.post("/api/torrents/abc/pause").status_code == 403
+
+
+def test_viewer_can_add_rss_feed_but_not_edit_existing_one(viewer_client, monkeypatch, tmp_path):
+    client, web, _env = viewer_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    _mock_qbit_rss(web, monkeypatch, rules={"Existing": {"affectedFeeds": ["https://example.com/old"]}})
+    client.post("/api/login", json={"password": "viewerpw123"})
+
+    r = client.post("/api/rss", json={"name": "New Show", "url": "https://example.com/feed", "save_path": f"{tmp_path}/a"})
+    assert r.status_code == 200, r.text
+
+    r = client.post("/api/rss", json={"name": "Existing", "url": "https://example.com/old", "save_path": f"{tmp_path}/b"})
+    assert r.status_code == 403
+
+
+def test_disabling_viewer_password_logs_out_future_logins(web_client):
+    client, web, _env_file, _rij = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    client.post("/api/account/credentials", json={"viewer_password": "viewerpw123"})
+    assert web.VIEWER_PASSWORD == "viewerpw123"
+    client.post("/api/logout")
+    assert client.post("/api/login", json={"password": "viewerpw123"}).status_code == 200
+
+    client.post("/api/login", json={"password": "changeme"})
+    client.post("/api/account/credentials", json={"viewer_password": ""})
+    assert web.VIEWER_PASSWORD == ""
+    client.post("/api/logout")
+    assert client.post("/api/login", json={"password": "viewerpw123"}).status_code == 401
+
+
+def test_viewer_password_must_differ_from_admin_password(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/account/credentials", json={"viewer_password": "changeme"})
+    assert r.status_code == 400
 
 
 # ------------------------------------------------------------------ scripts/nyaworker.py

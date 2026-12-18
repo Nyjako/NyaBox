@@ -99,6 +99,26 @@ CREATE TABLE IF NOT EXISTS stray_files (
     id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, home_dir TEXT NOT NULL, created REAL
 );
 CREATE TABLE IF NOT EXISTS stray_ignored (key TEXT PRIMARY KEY, created REAL);
+-- RSS feed presets: reusable path/filter templates (see web.py's RSS section). %Name% in the
+-- templates is substituted with the feed's own rule name when a preset is applied.
+CREATE TABLE IF NOT EXISTS feed_presets (
+    name TEXT PRIMARY KEY, save_template TEXT NOT NULL DEFAULT '', finish_template TEXT NOT NULL DEFAULT '',
+    must_contain TEXT NOT NULL DEFAULT '', must_not_contain TEXT NOT NULL DEFAULT '',
+    use_regex INTEGER NOT NULL DEFAULT 0
+);
+-- NyaBox-side metadata for an RSS rule that qBittorrent's own rule JSON has no room for (and
+-- doesn't persist across a rule edit, which replaces the whole rule). save_path is kept here too
+-- (duplicating what's pushed to qBittorrent) so the completion watcher can match a finished
+-- torrent back to the rule that downloaded it, by save_path, without needing a qBittorrent
+-- category round-trip.
+CREATE TABLE IF NOT EXISTS feed_rules (
+    name TEXT PRIMARY KEY, save_path TEXT NOT NULL DEFAULT '', finish_path TEXT NOT NULL DEFAULT '',
+    preset TEXT NOT NULL DEFAULT '',
+    auto_move INTEGER NOT NULL DEFAULT 0, auto_encode INTEGER NOT NULL DEFAULT 0, auto_remove INTEGER NOT NULL DEFAULT 0
+);
+-- Torrent hashes the RSS completion watcher has already handled, so a torrent left behind after
+-- auto_move/auto_encode without auto_remove isn't moved/queued again on the next poll.
+CREATE TABLE IF NOT EXISTS feed_handled (hash TEXT PRIMARY KEY, handled REAL NOT NULL);
 """
 
 _local = threading.local()

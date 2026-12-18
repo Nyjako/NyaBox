@@ -86,6 +86,7 @@ tr:hover td { background: color-mix(in srgb, var(--panel2) 50%, transparent); }
 
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: grid; place-items: center; z-index: 20; }
 .hidden { display: none !important; }
+body.viewer .admin-only { display: none !important; }
 .login { width: min(360px, 92vw); display: grid; gap: 12px; }
 .err { color: var(--bad); min-height: 1em; margin: 0; }
 #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 30; }

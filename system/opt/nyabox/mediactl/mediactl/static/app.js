@@ -62,6 +62,7 @@ function showForcePw() { $("#forcepw").classList.remove("hidden"); clearInterval
 async function afterAuth() {
   let st;
   try { st = await api("/api/account"); } catch { return; } // 401 already called showLogin()
+  document.body.classList.toggle("viewer", st.role === "viewer");
   $("#login").classList.add("hidden");
   if (st.must_change_password) {
     $("#fpQbitUser").value = st.qbit_username; $("#fpJellyfinUser").textContent = st.jellyfin_username;
@@ -99,9 +100,10 @@ $("#forcePwForm").addEventListener("submit", async (e) => {
 
 // ---------------------------------------------------------------- router
 const views = {};
+const ADMIN_ONLY_VIEWS = new Set(["duplicates", "logs", "settings"]);
 function route() {
   const name = (location.hash || "#overview").slice(1);
-  view = views[name] ? name : "overview";
+  view = views[name] && !(document.body.classList.contains("viewer") && ADMIN_ONLY_VIEWS.has(name)) ? name : "overview";
   $$("#nav a").forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + view));
   clearInterval(timer);
   main.innerHTML = `<div class="empty">Loading…</div>`;
@@ -1022,33 +1024,107 @@ function folderInput(input) {
 // ---------------------------------------------------------------- RSS
 views.rss = async () => {
   const s = await api("/api/settings");
+  let presets = [];
+  let editing = null; // name of the feed currently being edited, or null for "add new"
   main.innerHTML = `
-  <div class="card"><h2>Add RSS feed</h2>
+  <div class="card"><h2 id="rf-title">Add RSS feed</h2>
     <form id="rf" class="form">
       <div><label>Name</label><input name="name" required placeholder="e.g. Frieren S2"></div>
       <div class="full"><label>Feed URL</label><input name="url" required placeholder="https://…/rss?q=…"></div>
+      <div class="full"><label>Preset</label><select name="preset"><option value="">(none – fill in manually)</option></select>
+        <div class="help">Fills the fields below from a saved preset (see "Feed presets" below) – %Name% becomes this feed's own Name.</div></div>
       <div class="full"><label>Save new episodes to</label><input name="save_path" required value="${esc(s.default_save_root)}/">
         <div class="help">Folder under /srv or /mnt (NAS). It's created if missing – point your Jellyfin library at the parent folder.</div></div>
+      <div class="full"><label>When finished, move to</label><input name="finish_path" placeholder="(leave blank to keep it where it downloaded)">
+        <div class="help">Moved here once the torrent completes – only takes effect if "Move when finished" below is checked.</div></div>
       <div><label>Must contain</label><input name="must_contain" placeholder="1080p"><div class="help">Space = AND, | = OR (qBittorrent syntax)</div></div>
       <div><label>Must not contain</label><input name="must_not_contain" placeholder="720p|480p"></div>
       <div><label><input type="checkbox" name="use_regex"> Filters are regular expressions</label></div>
-      <div class="full"><button class="primary" type="submit">Add feed</button></div>
+      <div class="full"><label><input type="checkbox" name="auto_move"> Move when finished</label>
+        <label><input type="checkbox" name="auto_encode"> Queue for encoding when finished (if it's worth it)</label>
+        <label><input type="checkbox" name="auto_remove"> Remove from qBittorrent when finished (keeps the file, stops seeding/won't redownload)</label></div>
+      <div class="full"><button class="primary" type="submit">Add feed</button> <button type="button" id="rf-cancel" class="hidden">Cancel edit</button></div>
     </form></div>
-  <div class="card"><h2>Feeds</h2><div id="rl"><div class="empty">Loading…</div></div></div>`;
+  <div class="card"><h2>Feeds</h2><div id="rl"><div class="empty">Loading…</div></div></div>
+  <div class="card"><h2>Feed presets</h2>
+    <div class="help" style="margin-bottom:8px">A reusable template you can pick from the "Preset" dropdown above. %Name% in either path becomes the feed's own Name.</div>
+    <form id="pf" class="form">
+      <div><label>Preset name</label><input name="name" required placeholder="e.g. Anime (encode + archive)"></div>
+      <div class="full"><label>Save new episodes to</label><input name="save_template" placeholder="/srv/media/%Name%"></div>
+      <div class="full"><label>When finished, move to</label><input name="finish_template" placeholder="/mnt/archive/%Name%"></div>
+      <div><label>Must contain</label><input name="must_contain" placeholder="1080p"></div>
+      <div><label>Must not contain</label><input name="must_not_contain" placeholder="720p|480p"></div>
+      <div><label><input type="checkbox" name="use_regex"> Filters are regular expressions</label></div>
+      <div class="full"><button class="primary" type="submit">Save preset</button></div>
+    </form>
+    <div id="pl" style="margin-top:10px"><div class="empty">Loading…</div></div>
+  </div>`;
   folderInput($("#rf [name=save_path]"));
+  folderInput($("#rf [name=finish_path]"));
+  folderInput($("#pf [name=save_template]"));
+  folderInput($("#pf [name=finish_template]"));
+
+  function resetForm() {
+    editing = null;
+    $("#rf").reset();
+    $("#rf [name=save_path]").value = `${s.default_save_root}/`;
+    $("#rf [name=name]").disabled = false;
+    $("#rf-title").textContent = "Add RSS feed";
+    $("#rf button[type=submit]").textContent = "Add feed";
+    $("#rf-cancel").classList.add("hidden");
+  }
+  $("#rf-cancel").onclick = resetForm;
+
+  $("#rf [name=preset]").onchange = (e) => {
+    const p = presets.find((x) => x.name === e.target.value);
+    if (!p) return;
+    const name = $("#rf [name=name]").value.trim() || "%Name%";
+    if (p.save_template) $("#rf [name=save_path]").value = p.save_template.replaceAll("%Name%", name);
+    if (p.finish_template) $("#rf [name=finish_path]").value = p.finish_template.replaceAll("%Name%", name);
+    $("#rf [name=must_contain]").value = p.must_contain || "";
+    $("#rf [name=must_not_contain]").value = p.must_not_contain || "";
+    $("#rf [name=use_regex]").checked = !!p.use_regex;
+  };
+
   $("#rf").onsubmit = async (e) => {
     e.preventDefault();
-    const f = Object.fromEntries(new FormData(e.target)); f.use_regex = !!f.use_regex;
-    if (await act(() => api("/api/rss", { method: "POST", body: f }), "Feed added – qBittorrent checks it every 15 min")) { e.target.reset(); list(); }
+    const f = Object.fromEntries(new FormData(e.target));
+    f.use_regex = !!e.target.use_regex.checked; f.auto_move = !!e.target.auto_move.checked;
+    f.auto_encode = !!e.target.auto_encode.checked; f.auto_remove = !!e.target.auto_remove.checked;
+    if (editing) f.name = editing;
+    if (await act(() => api("/api/rss", { method: "POST", body: f }),
+        editing ? "Feed updated" : "Feed added – qBittorrent checks it every 15 min")) { resetForm(); list(); }
   };
+
+  $("#pf").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target)); f.use_regex = !!e.target.use_regex.checked;
+    if (await act(() => api("/api/rss/presets", { method: "POST", body: f }), "Preset saved")) { e.target.reset(); loadPresets(); }
+  };
+
+  async function loadPresets() {
+    presets = await api("/api/rss/presets");
+    $("#rf [name=preset]").innerHTML = '<option value="">(none – fill in manually)</option>' +
+      presets.map((p) => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
+    $("#pl").innerHTML = presets.length ? presets.map((p) => `<div class="row">
+      <span style="flex:1">${esc(p.name)}</span><span class="muted small">${esc(p.save_template)}</span>
+      <button class="link danger" data-pdel="${esc(p.name)}">delete</button></div>`).join("")
+      : '<div class="muted">No presets yet.</div>';
+    $$("[data-pdel]").forEach((b) => (b.onclick = () => confirm(`Delete preset "${b.dataset.pdel}"? Feeds already using it keep their current settings.`) &&
+      act(() => api(`/api/rss/presets/${encodeURIComponent(b.dataset.pdel)}`, { method: "DELETE" }), "Deleted").then(loadPresets)));
+  }
+
   async function list() {
     let d;
     try { d = await api("/api/rss"); } catch (e) { $("#rl").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
     $("#rl").innerHTML = d.rules.length ? d.rules.map((r) => `<div class="job">
       <div class="row"><b style="flex:1">${esc(r.name)}</b>${r.has_error ? '<span class="pill bad">feed error</span>' : ""}
+        ${r.auto_move ? '<span class="pill">auto-move</span>' : ""}${r.auto_encode ? '<span class="pill">auto-encode</span>' : ""}${r.auto_remove ? '<span class="pill">auto-remove</span>' : ""}
         <span class="pill">${r.articles} items</span>
+        <button class="link" data-edit="${esc(r.name)}">edit</button>
         <button class="link" data-prev="${esc(r.name)}">preview</button><button class="link danger" data-del="${esc(r.name)}">delete</button></div>
       <div class="kv small" style="margin-top:6px"><span class="k">Folder</span><span>${esc(r.save_path)}</span>
+        ${r.finish_path ? `<span class="k">Moves to</span><span>${esc(r.finish_path)}</span>` : ""}
         <span class="k">Feed</span><span style="word-break:break-all">${esc(r.feed_url)}</span>
         ${r.must_contain ? `<span class="k">Contains</span><span>${esc(r.must_contain)}</span>` : ""}
         ${r.must_not_contain ? `<span class="k">Excludes</span><span>${esc(r.must_not_contain)}</span>` : ""}
@@ -1057,6 +1133,27 @@ views.rss = async () => {
       : '<div class="muted">No feeds yet.</div>';
     $$("[data-del]").forEach((b) => (b.onclick = () => confirm(`Delete feed "${b.dataset.del}"? Downloaded files stay.`) &&
       act(() => api(`/api/rss/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" }), "Deleted").then(list)));
+    $$("[data-edit]").forEach((b) => (b.onclick = () => {
+      const r = d.rules.find((x) => x.name === b.dataset.edit);
+      if (!r) return;
+      editing = r.name;
+      const feedUrlInput = $("#rf [name=url]");
+      $("#rf [name=name]").value = r.name; $("#rf [name=name]").disabled = true;
+      feedUrlInput.value = r.feed_url;
+      $("#rf [name=save_path]").value = r.save_path;
+      $("#rf [name=finish_path]").value = r.finish_path || "";
+      $("#rf [name=must_contain]").value = r.must_contain || "";
+      $("#rf [name=must_not_contain]").value = r.must_not_contain || "";
+      $("#rf [name=use_regex]").checked = r.use_regex;
+      $("#rf [name=preset]").value = r.preset || "";
+      $("#rf [name=auto_move]").checked = r.auto_move;
+      $("#rf [name=auto_encode]").checked = r.auto_encode;
+      $("#rf [name=auto_remove]").checked = r.auto_remove;
+      $("#rf-title").textContent = `Edit feed: ${r.name}`;
+      $("#rf button[type=submit]").textContent = "Save changes";
+      $("#rf-cancel").classList.remove("hidden");
+      $("#rf").scrollIntoView({ behavior: "smooth" });
+    }));
     $$("[data-prev]").forEach((b) => (b.onclick = async () => {
       const out = $(`[data-out="${CSS.escape(b.dataset.prev)}"]`); out.textContent = "Checking feed…";
       const r = await act(() => api(`/api/rss/${encodeURIComponent(b.dataset.prev)}/preview`, { method: "POST" }));
@@ -1066,6 +1163,7 @@ views.rss = async () => {
         : '<div class="muted" style="margin-top:6px">No items match the filters right now.</div>';
     }));
   }
+  loadPresets();
   list();
 };
 
@@ -1314,6 +1412,10 @@ views.settings = async () => {
     <div><label>qBittorrent username</label><input name="qbit_username" value="${esc(s._qbit_user)}" autocomplete="username"></div>
     <div><label>New qBittorrent password</label><input type="password" name="qbit_password" autocomplete="new-password" placeholder="leave empty to keep it"></div>
     <div><label>New Jellyfin password (username: ${esc(s._jellyfin_user)})</label><input type="password" name="jellyfin_password" autocomplete="new-password" placeholder="leave empty to keep it"></div>
+    <div class="full"><label>Limited/VPN login ${s._viewer_enabled ? '<span class="pill ok">enabled</span>' : '<span class="pill">disabled</span>'}</label>
+      <input type="password" name="viewer_password" autocomplete="new-password" placeholder="leave empty to keep it">
+      <div class="help">A second, separate password with read-only access (plus adding torrents/RSS feeds) - meant to be handed out to someone connecting over the VPN instead of the real dashboard password.</div></div>
+    <div><label><input type="checkbox" name="viewer_disable"> Disable the limited/VPN login</label></div>
     <div class="full"><button class="primary" type="submit">Update credentials</button></div>
   </div></form>
   <form id="qf" class="card" style="margin-top:14px"><h2>qBittorrent</h2><div id="qfb" class="muted">Loading…</div></form>`;
@@ -1340,8 +1442,9 @@ views.settings = async () => {
     await act(() => api("/api/account/credentials", { method: "POST", body: {
       admin_password: el.admin_password.value, qbit_username: el.qbit_username.value, qbit_password: el.qbit_password.value,
       jellyfin_password: el.jellyfin_password.value,
+      viewer_password: el.viewer_disable.checked ? "" : (el.viewer_password.value || null),
     } }), "Credentials updated");
-    el.admin_password.value = ""; el.qbit_password.value = ""; el.jellyfin_password.value = "";
+    el.admin_password.value = ""; el.qbit_password.value = ""; el.jellyfin_password.value = ""; el.viewer_password.value = ""; el.viewer_disable.checked = false;
     views.settings();
   };
   $("#sysPoweroff").onclick = () => confirm("Power off the server now? Everyone loses access until you turn it back on.") &&

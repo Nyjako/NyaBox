@@ -24,12 +24,16 @@ from .clients import Jellyfin, QBit, ServiceError
 from .dedup import busy_paths, group_signature, quality_score, recommend_best, under_excluded_dir
 from .encoder import EncodeError, move_to_trash, restore_from_trash
 from .subtitles import merge_missing_subtitles, relocate_subtitles
-from .scanner import is_already_efficient, is_candidate, queue_paths, savings_ratio
+from .scanner import is_already_efficient, is_candidate, iter_videos, queue_paths, savings_ratio, upsert_file
 
 logsetup.configure()
 log = logging.getLogger("mediactl.web")
 STATIC = Path(__file__).parent / "static"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+# A second, optional, less-privileged login - meant to be handed out over the VPN (see
+# `nyabox vpn`) for someone to check in on the server without holding the real admin password.
+# Empty (the default) means the role doesn't exist - no password can log in as "viewer".
+VIEWER_PASSWORD = os.environ.get("VIEWER_PASSWORD", "")
 SECRET = (os.environ.get("SESSION_SECRET") or ADMIN_PASSWORD or "dev").encode()
 COOKIE = "mediactl_session"
 SESSION_DAYS = 30
@@ -116,6 +120,7 @@ async def lifespan(_app):
     threading.Thread(target=_init_qbit, daemon=True).start()
     threading.Thread(target=_init_jellyfin, daemon=True).start()
     threading.Thread(target=_resolve_worker_loop, daemon=True).start()
+    threading.Thread(target=_rss_watch_loop, daemon=True).start()
     yield
 
 
@@ -123,27 +128,39 @@ app = FastAPI(title="mediactl", docs_url=None, redoc_url=None, lifespan=lifespan
 
 
 # ------------------------------------------------------------------ auth
-def _sign(exp: int) -> str:
-    return hmac.new(SECRET, str(exp).encode(), hashlib.sha256).hexdigest()
+# Two roles: "admin" (everything) and "viewer" (read-only, plus the couple of additive actions
+# rss_add/torrent_add allow below - see require_admin and those two handlers).
+def _sign(exp: int, role: str) -> str:
+    return hmac.new(SECRET, f"{exp}.{role}".encode(), hashlib.sha256).hexdigest()
 
 
-def make_token() -> str:
+def make_token(role: str) -> str:
     exp = int(time.time()) + SESSION_DAYS * 86400
-    return f"{exp}.{_sign(exp)}"
+    return f"{exp}.{role}.{_sign(exp, role)}"
 
 
-def valid_token(tok: str | None) -> bool:
-    if not tok or "." not in tok:
-        return False
-    exp, sig = tok.split(".", 1)
-    return exp.isdigit() and int(exp) > time.time() and hmac.compare_digest(sig, _sign(int(exp)))
+def valid_token(tok: str | None) -> str | None:
+    if not tok or tok.count(".") != 2:
+        return None
+    exp, role, sig = tok.split(".", 2)
+    if not (exp.isdigit() and int(exp) > time.time() and role in ("admin", "viewer")):
+        return None
+    return role if hmac.compare_digest(sig, _sign(int(exp), role)) else None
 
 
-def auth(request: Request) -> None:
+def auth(request: Request) -> str:
     if not ADMIN_PASSWORD:
-        return  # dev mode
-    if not valid_token(request.cookies.get(COOKIE)):
+        return "admin"  # dev mode
+    role = valid_token(request.cookies.get(COOKIE))
+    if not role:
         raise HTTPException(401, "login required")
+    return role
+
+
+def require_admin(role: str = Depends(auth)) -> str:
+    if role != "admin":
+        raise HTTPException(403, "admin login required")
+    return role
 
 
 def must_change_password() -> bool:
@@ -192,9 +209,14 @@ class Login(BaseModel):
 
 @app.post("/api/login")
 def login(body: Login, response: Response):
+    role = None
     if not ADMIN_PASSWORD or hmac.compare_digest(body.password, ADMIN_PASSWORD):
-        response.set_cookie(COOKIE, make_token(), max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax")
-        return {"ok": True, "must_change_password": must_change_password()}
+        role = "admin"
+    elif VIEWER_PASSWORD and hmac.compare_digest(body.password, VIEWER_PASSWORD):
+        role = "viewer"
+    if role:
+        response.set_cookie(COOKIE, make_token(role), max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax")
+        return {"ok": True, "role": role, "must_change_password": role == "admin" and must_change_password()}
     time.sleep(1.5)
     raise HTTPException(401, "wrong password")
 
@@ -205,9 +227,12 @@ def logout(response: Response):
     return {"ok": True}
 
 
-@app.get("/api/account", dependencies=[Depends(auth)])
-def account_status():
-    return {"must_change_password": must_change_password(), "qbit_username": qbit.user, "jellyfin_username": jellyfin.user}
+@app.get("/api/account")
+def account_status(role: str = Depends(auth)):
+    if role != "admin":
+        return {"role": role, "must_change_password": False}
+    return {"role": role, "must_change_password": must_change_password(),
+            "qbit_username": qbit.user, "jellyfin_username": jellyfin.user}
 
 
 class ChangeCredentials(BaseModel):
@@ -215,11 +240,12 @@ class ChangeCredentials(BaseModel):
     qbit_username: str | None = None
     qbit_password: str | None = None
     jellyfin_password: str | None = None
+    viewer_password: str | None = None  # "" explicitly disables the viewer role; None leaves it alone
 
 
-@app.post("/api/account/credentials", dependencies=[Depends(auth)])
+@app.post("/api/account/credentials", dependencies=[Depends(require_admin)])
 def change_credentials(body: ChangeCredentials):
-    global ADMIN_PASSWORD
+    global ADMIN_PASSWORD, VIEWER_PASSWORD
     changed: dict[str, str] = {}
 
     if body.admin_password:
@@ -227,6 +253,14 @@ def change_credentials(body: ChangeCredentials):
             raise HTTPException(400, "dashboard password needs at least 8 characters")
         ADMIN_PASSWORD = body.admin_password
         changed["ADMIN_PASSWORD"] = ADMIN_PASSWORD
+
+    if body.viewer_password is not None:
+        if body.viewer_password and len(body.viewer_password) < 8:
+            raise HTTPException(400, "viewer password needs at least 8 characters")
+        if body.viewer_password and ADMIN_PASSWORD and hmac.compare_digest(body.viewer_password, ADMIN_PASSWORD):
+            raise HTTPException(400, "viewer password must be different from the admin password")
+        VIEWER_PASSWORD = body.viewer_password
+        changed["VIEWER_PASSWORD"] = VIEWER_PASSWORD
 
     new_user = body.qbit_username.strip() if body.qbit_username else qbit.user
     if body.qbit_password or new_user != qbit.user:
@@ -358,7 +392,7 @@ def scan_state():
     return {"scan": db.get_state("scan", {}), "last_scan": db.get_state("last_scan", 0)}
 
 
-@app.post("/api/library/scan", dependencies=[Depends(auth)])
+@app.post("/api/library/scan", dependencies=[Depends(require_admin)])
 def request_scan():
     db.set_state("scan_requested", True)
     return {"ok": True}
@@ -370,7 +404,7 @@ class QueueReq(BaseModel):
     priority: int = 0
 
 
-@app.post("/api/queue", dependencies=[Depends(auth)])
+@app.post("/api/queue", dependencies=[Depends(require_admin)])
 def queue(req: QueueReq):
     paths = req.paths
     if req.all_candidates:
@@ -420,7 +454,7 @@ def jobs(queued_offset: int = 0, queued_limit: int = 100, root: str | None = Non
             "blocked": worker.get("blocked"), "encoding_paused": db.get_state("encoding_paused", False)}
 
 
-@app.delete("/api/jobs/queued", dependencies=[Depends(auth)])
+@app.delete("/api/jobs/queued", dependencies=[Depends(require_admin)])
 def cancel_all_queued():
     # db.ex()'s return value is lastrowid-or-rowcount - meaningless here (lastrowid isn't touched
     # by UPDATE, so it'd just be whatever stale value an earlier INSERT on this connection left
@@ -430,7 +464,7 @@ def cancel_all_queued():
     return {"canceled": n}
 
 
-@app.post("/api/jobs/{jid}/cancel", dependencies=[Depends(auth)])
+@app.post("/api/jobs/{jid}/cancel", dependencies=[Depends(require_admin)])
 def cancel_job(jid: int):
     j = db.q1("SELECT status FROM jobs WHERE id=?", (jid,))
     if not j:
@@ -442,7 +476,7 @@ def cancel_job(jid: int):
     return {"ok": True}
 
 
-@app.post("/api/jobs/{jid}/retry", dependencies=[Depends(auth)])
+@app.post("/api/jobs/{jid}/retry", dependencies=[Depends(require_admin)])
 def retry_job(jid: int):
     j = db.q1("SELECT path FROM jobs WHERE id=?", (jid,))
     if not j:
@@ -451,7 +485,7 @@ def retry_job(jid: int):
     return {"added": queue_paths([j["path"]], priority=1)}
 
 
-@app.post("/api/jobs/{jid}/top", dependencies=[Depends(auth)])
+@app.post("/api/jobs/{jid}/top", dependencies=[Depends(require_admin)])
 def top_job(jid: int):
     top = db.q1("SELECT COALESCE(MAX(priority),0) p FROM jobs WHERE status='queued'")["p"]
     db.ex("UPDATE jobs SET priority=? WHERE id=? AND status='queued'", (top + 1, jid))
@@ -462,7 +496,7 @@ class PrioritizeRootReq(BaseModel):
     root: str
 
 
-@app.post("/api/jobs/queued/prioritize-root", dependencies=[Depends(auth)])
+@app.post("/api/jobs/queued/prioritize-root", dependencies=[Depends(require_admin)])
 def prioritize_root(req: PrioritizeRootReq):
     """Bump every queued job under one library root/drive above everything else - e.g. to free up
     space on that drive first - by giving them all one shared priority above the current max."""
@@ -475,7 +509,7 @@ def prioritize_root(req: PrioritizeRootReq):
     return {"prioritized": n}
 
 
-@app.delete("/api/jobs/history", dependencies=[Depends(auth)])
+@app.delete("/api/jobs/history", dependencies=[Depends(require_admin)])
 def clear_history(status: str | None = None):
     """Clears the encode history. `status`, if given, scopes this to just that one status (e.g.
     "failed", to clear out a pile of stale failures without also losing 'done' history - see
@@ -490,7 +524,7 @@ def clear_history(status: str | None = None):
     return {"ok": True}
 
 
-@app.delete("/api/jobs/{jid}", dependencies=[Depends(auth)])
+@app.delete("/api/jobs/{jid}", dependencies=[Depends(require_admin)])
 def dismiss_job(jid: int):
     """Removes one history row - failed/canceled/skipped only. 'done' is refused (unlike the bulk
     clear_history above) since it's what the Overview page's Storage savings total and
@@ -509,7 +543,7 @@ class PauseReq(BaseModel):
     paused: bool
 
 
-@app.post("/api/encoding/pause", dependencies=[Depends(auth)])
+@app.post("/api/encoding/pause", dependencies=[Depends(require_admin)])
 def pause_encoding(req: PauseReq):
     db.set_state("encoding_paused", req.paused)
     return {"ok": True}
@@ -519,7 +553,7 @@ class BenchmarkReq(BaseModel):
     path: str
 
 
-@app.post("/api/benchmark", dependencies=[Depends(auth)])
+@app.post("/api/benchmark", dependencies=[Depends(require_admin)])
 def request_benchmark(req: BenchmarkReq):
     if not os.path.isfile(req.path):
         raise HTTPException(400, "file not found")
@@ -545,7 +579,7 @@ class PowerReq(BaseModel):
     action: str
 
 
-@app.post("/api/power", dependencies=[Depends(auth)])
+@app.post("/api/power", dependencies=[Depends(require_admin)])
 def request_power(req: PowerReq):
     if req.action not in POWER_ACTIONS:
         raise HTTPException(400, "action must be poweroff, reboot or update")
@@ -572,7 +606,7 @@ def trash():
     return {"rows": rows, "size": sum(r["size"] or 0 for r in rows)}
 
 
-@app.post("/api/trash/{tid}/restore", dependencies=[Depends(auth)])
+@app.post("/api/trash/{tid}/restore", dependencies=[Depends(require_admin)])
 def trash_restore(tid: int):
     try:
         return {"restored": restore_from_trash(tid)}
@@ -580,7 +614,7 @@ def trash_restore(tid: int):
         raise HTTPException(400, str(e)) from e
 
 
-@app.delete("/api/trash/{tid}", dependencies=[Depends(auth)])
+@app.delete("/api/trash/{tid}", dependencies=[Depends(require_admin)])
 def trash_delete(tid: int):
     r = db.q1("SELECT * FROM trash WHERE id=?", (tid,))
     if not r:
@@ -595,7 +629,7 @@ class TrashBatchReq(BaseModel):
     ids: list[int]
 
 
-@app.post("/api/trash/restore-batch", dependencies=[Depends(auth)])
+@app.post("/api/trash/restore-batch", dependencies=[Depends(require_admin)])
 def trash_restore_batch(req: TrashBatchReq):
     ok, failed = [], []
     for tid in req.ids:
@@ -606,7 +640,7 @@ def trash_restore_batch(req: TrashBatchReq):
     return {"restored": ok, "failed": failed}
 
 
-@app.post("/api/trash/delete-batch", dependencies=[Depends(auth)])
+@app.post("/api/trash/delete-batch", dependencies=[Depends(require_admin)])
 def trash_delete_batch(req: TrashBatchReq):
     deleted, failed = 0, []
     for tid in req.ids:
@@ -652,7 +686,7 @@ def duplicates():
     return {"groups": out, "last_scan": db.get_state("last_dedup_scan", 0), "excluded_dirs": excluded}
 
 
-@app.post("/api/duplicates/scan", dependencies=[Depends(auth)])
+@app.post("/api/duplicates/scan", dependencies=[Depends(require_admin)])
 def request_duplicate_scan():
     db.set_state("dedup_scan_requested", True)
     return {"ok": True}
@@ -948,7 +982,7 @@ def resolve_job_summary():
             "recent_failures": recent_failures, "recent_canceled": recent_canceled}
 
 
-@app.delete("/api/duplicates/resolve-jobs", dependencies=[Depends(auth)])
+@app.delete("/api/duplicates/resolve-jobs", dependencies=[Depends(require_admin)])
 def dismiss_all_resolve_issues():
     """Clears every failed or canceled job's row in one go - same as dismissing each one
     individually, just for when there's a pile of them. Only ever touches rows already in one of
@@ -966,7 +1000,7 @@ def resolve_job_detail(job_id: int):
     return job
 
 
-@app.post("/api/duplicates/resolve-jobs/{job_id}/cancel", dependencies=[Depends(auth)])
+@app.post("/api/duplicates/resolve-jobs/{job_id}/cancel", dependencies=[Depends(require_admin)])
 def cancel_resolve_job(job_id: int):
     """Stops a resolve job and undoes whatever it had already done. One still waiting in the
     queue is simply marked canceled outright - it hasn't touched a single file yet, so there's
@@ -989,7 +1023,7 @@ def cancel_resolve_job(job_id: int):
     return {"ok": True}
 
 
-@app.delete("/api/duplicates/resolve-jobs/{job_id}", dependencies=[Depends(auth)])
+@app.delete("/api/duplicates/resolve-jobs/{job_id}", dependencies=[Depends(require_admin)])
 def dismiss_resolve_job(job_id: int):
     """Clears one job's row - mainly for a failed or canceled one the user has seen and acted on.
     Never touches the group/stray it was about, only the job record. Refuses to dismiss a job
@@ -1018,7 +1052,7 @@ def strays():
     return {"strays": out}
 
 
-@app.post("/api/strays/{stray_id}/move", dependencies=[Depends(auth)])
+@app.post("/api/strays/{stray_id}/move", dependencies=[Depends(require_admin)])
 def move_stray(stray_id: int):
     row = db.q1("SELECT * FROM stray_files WHERE id=?", (stray_id,))
     if not row:
@@ -1030,7 +1064,7 @@ def move_stray(stray_id: int):
     return {"job_id": job_id}
 
 
-@app.delete("/api/strays/{stray_id}", dependencies=[Depends(auth)])
+@app.delete("/api/strays/{stray_id}", dependencies=[Depends(require_admin)])
 def dismiss_stray(stray_id: int):
     row = db.q1("SELECT * FROM stray_files WHERE id=?", (stray_id,))
     if not row:
@@ -1081,7 +1115,7 @@ def _resolve_job_touches(job: dict, path: str) -> bool:
     return any(under_excluded_dir(p, [path]) for p in members)
 
 
-@app.post("/api/duplicates/excluded-dirs/check", dependencies=[Depends(auth)])
+@app.post("/api/duplicates/excluded-dirs/check", dependencies=[Depends(require_admin)])
 def check_excluded_dir(req: ExcludedDirReq):
     """What adding this directory to the exclude list would actually affect, so the dashboard can
     ask before anything happens instead of after. `revertible`: trashed originals from a PAST
@@ -1100,7 +1134,7 @@ def check_excluded_dir(req: ExcludedDirReq):
     return {"revertible": revertible, "active_jobs": active_jobs}
 
 
-@app.post("/api/duplicates/excluded-dirs", dependencies=[Depends(auth)])
+@app.post("/api/duplicates/excluded-dirs", dependencies=[Depends(require_admin)])
 def add_excluded_dir(req: ExcludedDirAddReq):
     """Excludes a directory from every future dedup scan and from ever being resolved/moved again
     (see dedup.under_excluded_dir, and the checks in _resolve_group/_move_stray and the enqueue
@@ -1143,7 +1177,7 @@ def add_excluded_dir(req: ExcludedDirAddReq):
     return {"dirs": _excluded_dirs(), "canceled_jobs": canceled, "restored": restored, "errors": errors}
 
 
-@app.delete("/api/duplicates/excluded-dirs", dependencies=[Depends(auth)])
+@app.delete("/api/duplicates/excluded-dirs", dependencies=[Depends(require_admin)])
 def remove_excluded_dir(path: str):
     """Un-excludes a directory - the next scan (automatic or "Scan now") picks it back up on its
     own, nothing to do here beyond forgetting it. Excluding never deleted anything, so there's
@@ -1162,7 +1196,7 @@ class ResolveFolderGroupReq(BaseModel):
 # Registered before the parameterized /api/duplicates/{group_id}/resolve below: Starlette matches
 # routes by position, and {group_id} (typed int) would otherwise swallow this literal path first,
 # failing path-param validation (422) instead of ever reaching this handler.
-@app.post("/api/duplicates/folder-group/resolve", dependencies=[Depends(auth)])
+@app.post("/api/duplicates/folder-group/resolve", dependencies=[Depends(require_admin)])
 def resolve_folder_group(req: ResolveFolderGroupReq):
     """Enqueues every listed group as its own resolve job, all toward the same destination folder:
     for each, the member already in target_dir is kept in place unless the OTHER member is
@@ -1202,7 +1236,7 @@ class ResolveDupReq(BaseModel):
     target_path: str | None = None  # defaults to keep_path (no move) if omitted
 
 
-@app.post("/api/duplicates/{group_id}/resolve", dependencies=[Depends(auth)])
+@app.post("/api/duplicates/{group_id}/resolve", dependencies=[Depends(require_admin)])
 def resolve_duplicate(group_id: int, req: ResolveDupReq):
     members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (group_id,))]
     if not members:
@@ -1218,7 +1252,7 @@ def resolve_duplicate(group_id: int, req: ResolveDupReq):
     return {"job_id": job_id}
 
 
-@app.delete("/api/duplicates/{group_id}", dependencies=[Depends(auth)])
+@app.delete("/api/duplicates/{group_id}", dependencies=[Depends(require_admin)])
 def dismiss_duplicate(group_id: int):
     members = [r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (group_id,))]
     if not members:
@@ -1229,16 +1263,20 @@ def dismiss_duplicate(group_id: int):
     return {"ok": True}
 
 
-# ------------------------------------------------------------------ RSS (stored in qBittorrent)
+# ------------------------------------------------------------------ RSS (stored in qBittorrent,
+# plus NyaBox's own feed_rules/feed_presets tables for the auto-move/encode/remove extras
+# qBittorrent's own rule JSON has no room for - see db.py's schema comments)
 @app.get("/api/rss", dependencies=[Depends(auth)])
 def rss_list():
     feeds = _svc(qbit.feeds)
     rules = _svc(qbit.rules)
+    extra = {r["name"]: r for r in db.q("SELECT * FROM feed_rules")}
     out = []
     for name, rule in rules.items():
         urls = rule.get("affectedFeeds") or []
         feed = next(({"name": fname, **f} for fname, f in feeds.items() if f.get("url") in urls), None)
         save = (rule.get("torrentParams") or {}).get("save_path") or rule.get("savePath") or ""
+        meta = extra.get(name, {})
         out.append({
             "name": name, "enabled": rule.get("enabled", True), "save_path": save,
             "must_contain": rule.get("mustContain", ""), "must_not_contain": rule.get("mustNotContain", ""),
@@ -1247,6 +1285,9 @@ def rss_list():
             "articles": len(feed.get("articles", [])) if feed else 0,
             "has_error": feed.get("hasError", False) if feed else False,
             "last_build": feed.get("lastBuildDate") if feed else None,
+            "finish_path": meta.get("finish_path", ""), "preset": meta.get("preset", ""),
+            "auto_move": bool(meta.get("auto_move")), "auto_encode": bool(meta.get("auto_encode")),
+            "auto_remove": bool(meta.get("auto_remove")),
         })
     ruled_urls = {u for r in rules.values() for u in (r.get("affectedFeeds") or [])}
     orphan = [{"name": n, "url": f.get("url")} for n, f in feeds.items() if f.get("url") not in ruled_urls]
@@ -1256,11 +1297,16 @@ def rss_list():
 class RssReq(BaseModel):
     name: str
     url: str
-    save_path: str
+    save_path: str = ""
+    finish_path: str = ""
     must_contain: str = ""
     must_not_contain: str = ""
     use_regex: bool = False
     enabled: bool = True
+    preset: str = ""
+    auto_move: bool = False
+    auto_encode: bool = False
+    auto_remove: bool = False
 
 
 def _check_dir(path: str) -> str:
@@ -1284,28 +1330,53 @@ def _check_mutable(path: str) -> str:
     return p
 
 
-@app.post("/api/rss", dependencies=[Depends(auth)])
-def rss_add(req: RssReq):
+@app.post("/api/rss")
+def rss_add(req: RssReq, role: str = Depends(auth)):
     name = req.name.strip().replace("\\", "-")
     if not name or not req.url.startswith(("http://", "https://")):
         raise HTTPException(400, "name and an http(s) feed URL are required")
-    save = _check_dir(req.save_path)
+    if role != "admin" and name in _svc(qbit.rules):
+        raise HTTPException(403, "admin login required to edit an existing feed")
+    save_path, finish_path = req.save_path, req.finish_path
+    must_contain, must_not_contain = req.must_contain, req.must_not_contain
+    if req.preset:
+        preset = db.q1("SELECT * FROM feed_presets WHERE name=?", (req.preset,))
+        if not preset:
+            raise HTTPException(400, f"no such preset: {req.preset}")
+        save_path = save_path or preset["save_template"].replace("%Name%", name)
+        finish_path = finish_path or preset["finish_template"].replace("%Name%", name)
+        must_contain = must_contain or preset["must_contain"]
+        must_not_contain = must_not_contain or preset["must_not_contain"]
+    if not save_path:
+        raise HTTPException(400, "save_path (or a preset with a save template) is required")
+    save = _check_dir(save_path)
     os.makedirs(save, exist_ok=True)
+    finish = ""
+    if finish_path:
+        finish = _check_mutable(finish_path)
+        os.makedirs(finish, exist_ok=True)
     feeds = _svc(qbit.feeds)
     existing = next((n for n, f in feeds.items() if f.get("url") == req.url), None)
     if not existing:
         _svc(lambda: qbit.add_feed(req.url, name))
     _svc(qbit.ensure_prefs)
-    _svc(lambda: qbit.set_rule(name, req.url, save, req.must_contain, req.must_not_contain,
-                               req.use_regex, req.enabled))
+    _svc(lambda: qbit.set_rule(name, req.url, save, must_contain, must_not_contain, req.use_regex, req.enabled))
+    db.ex("""INSERT INTO feed_rules(name,save_path,finish_path,preset,auto_move,auto_encode,auto_remove)
+             VALUES(:name,:save_path,:finish_path,:preset,:auto_move,:auto_encode,:auto_remove)
+             ON CONFLICT(name) DO UPDATE SET save_path=excluded.save_path, finish_path=excluded.finish_path,
+               preset=excluded.preset, auto_move=excluded.auto_move, auto_encode=excluded.auto_encode,
+               auto_remove=excluded.auto_remove""",
+           {"name": name, "save_path": save, "finish_path": finish, "preset": req.preset,
+            "auto_move": int(req.auto_move), "auto_encode": int(req.auto_encode), "auto_remove": int(req.auto_remove)})
     return {"ok": True}
 
 
-@app.delete("/api/rss/{name}", dependencies=[Depends(auth)])
+@app.delete("/api/rss/{name}", dependencies=[Depends(require_admin)])
 def rss_delete(name: str, remove_feed: bool = True):
     rules = _svc(qbit.rules)
     rule = rules.get(name)
     _svc(lambda: qbit.remove_rule(name))
+    db.ex("DELETE FROM feed_rules WHERE name=?", (name,))
     if remove_feed and rule:
         urls = set(rule.get("affectedFeeds") or [])
         still_used = {u for n, r in rules.items() if n != name for u in (r.get("affectedFeeds") or [])}
@@ -1313,6 +1384,111 @@ def rss_delete(name: str, remove_feed: bool = True):
             if f.get("url") in urls - still_used:
                 _svc(lambda fname=fname: qbit.remove_item(fname))
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ RSS presets
+class PresetReq(BaseModel):
+    name: str
+    save_template: str = ""
+    finish_template: str = ""
+    must_contain: str = ""
+    must_not_contain: str = ""
+    use_regex: bool = False
+
+
+@app.get("/api/rss/presets", dependencies=[Depends(auth)])
+def presets_list():
+    return db.q("SELECT * FROM feed_presets ORDER BY name")
+
+
+@app.post("/api/rss/presets", dependencies=[Depends(require_admin)])
+def preset_save(req: PresetReq):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(400, "name is required")
+    db.ex("""INSERT INTO feed_presets(name,save_template,finish_template,must_contain,must_not_contain,use_regex)
+             VALUES(:name,:save_template,:finish_template,:must_contain,:must_not_contain,:use_regex)
+             ON CONFLICT(name) DO UPDATE SET save_template=excluded.save_template,
+               finish_template=excluded.finish_template, must_contain=excluded.must_contain,
+               must_not_contain=excluded.must_not_contain, use_regex=excluded.use_regex""",
+           {"name": name, "save_template": req.save_template, "finish_template": req.finish_template,
+            "must_contain": req.must_contain, "must_not_contain": req.must_not_contain,
+            "use_regex": int(req.use_regex)})
+    return {"ok": True}
+
+
+@app.delete("/api/rss/presets/{name}", dependencies=[Depends(require_admin)])
+def preset_delete(name: str):
+    db.ex("DELETE FROM feed_presets WHERE name=?", (name,))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ RSS completion watcher
+def _rss_watch_loop() -> None:
+    """Polls qBittorrent for torrents that finished downloading under a feed_rules save_path that
+    wants auto_move/auto_encode/auto_remove, and applies them - see db.py's feed_rules/feed_handled
+    schema comments for why matching is done by save_path rather than a qBittorrent category."""
+    while True:
+        time.sleep(30)
+        try:
+            rules = {r["save_path"].rstrip("/"): r for r in
+                      db.q("SELECT * FROM feed_rules WHERE auto_move=1 OR auto_encode=1 OR auto_remove=1")
+                      if r["save_path"]}
+            if rules:
+                handled = {r["hash"] for r in db.q("SELECT hash FROM feed_handled")}
+                for t in qbit.torrents():
+                    if t.get("progress", 0) < 1 or t["hash"] in handled:
+                        continue
+                    rule = rules.get((t.get("save_path") or "").rstrip("/"))
+                    if rule:
+                        _handle_completed_torrent(t, rule)
+            db.ex("DELETE FROM feed_handled WHERE handled < ?", (time.time() - 30 * 86400,))
+        except ServiceError as e:
+            log.warning("RSS completion watcher: %s", e)
+        except Exception:  # noqa: BLE001 - one bad torrent must never kill this loop
+            log.exception("RSS completion watcher failed")
+
+
+def _handle_completed_torrent(t: dict, rule: dict) -> None:
+    name, save_path = t["name"], (t.get("save_path") or "").rstrip("/")
+    src = os.path.join(save_path, name)
+    moved_to = src
+    if rule["auto_move"] and rule["finish_path"]:
+        if not os.path.exists(src):
+            log.warning("RSS auto-move: expected %s, not found ('create subfolder' off?)", src)
+        else:
+            os.makedirs(rule["finish_path"], exist_ok=True)
+            dest = os.path.join(rule["finish_path"], name)
+            if os.path.exists(dest):
+                log.warning("RSS auto-move: %s already exists, leaving %s in place", dest, src)
+            else:
+                shutil.move(src, dest)
+                moved_to = dest
+    if rule["auto_encode"]:
+        settings = db.get_settings()
+        exts = {e.lower() for e in settings["video_exts"]}
+        root = next((r for r in settings["library_roots"]
+                     if moved_to == r.rstrip("/") or moved_to.startswith(r.rstrip("/") + "/")),
+                    os.path.dirname(moved_to))
+        if os.path.isdir(moved_to):
+            targets = list(iter_videos(moved_to, exts))
+        elif os.path.isfile(moved_to) and os.path.splitext(moved_to)[1].lower() in exts:
+            targets = [moved_to]
+        else:
+            targets = []
+        for path in targets:
+            try:
+                row = upsert_file(path, root, os.stat(path))
+            except OSError:
+                continue
+            if not row["error"] and is_candidate(row, settings):
+                queue_paths([path])
+    if rule["auto_remove"]:
+        try:
+            qbit.delete(t["hash"], False)
+        except ServiceError as e:
+            log.warning("RSS auto-remove failed for %s: %s", name, e)
+    db.ex("INSERT OR REPLACE INTO feed_handled(hash, handled) VALUES(?,?)", (t["hash"], time.time()))
 
 
 @app.post("/api/rss/{name}/preview", dependencies=[Depends(auth)])
@@ -1351,7 +1527,7 @@ def torrent_add(req: TorrentAdd):
     return {"ok": True}
 
 
-@app.post("/api/torrents/{h}/{action}", dependencies=[Depends(auth)])
+@app.post("/api/torrents/{h}/{action}", dependencies=[Depends(require_admin)])
 def torrent_action(h: str, action: str):
     if action in ("pause", "resume"):
         _svc(lambda: qbit.set_paused(h, action == "pause"))
@@ -1383,7 +1559,7 @@ def qbit_prefs():
     return {k: p.get(k) for k in (*QBIT_PREFS, *QBIT_READONLY)}
 
 
-@app.put("/api/qbit/prefs", dependencies=[Depends(auth)])
+@app.put("/api/qbit/prefs", dependencies=[Depends(require_admin)])
 def qbit_set_prefs(values: dict[str, Any]):
     clean = {}
     for k, v in values.items():
@@ -1404,14 +1580,14 @@ def qbit_transfer():
     return _svc(qbit.transfer_info)
 
 
-@app.post("/api/qbit/altspeed", dependencies=[Depends(auth)])
+@app.post("/api/qbit/altspeed", dependencies=[Depends(require_admin)])
 def qbit_altspeed():
     _svc(qbit.toggle_alt_speed)
     return _svc(qbit.transfer_info)
 
 
 # ------------------------------------------------------------------ live logs
-@app.get("/api/logs/{service}", dependencies=[Depends(auth)])
+@app.get("/api/logs/{service}", dependencies=[Depends(require_admin)])
 def logs_tail(service: str, offset: int = 0):
     if service not in logs.SERVICES:
         raise HTTPException(404, f"unknown log '{service}'")
@@ -1434,7 +1610,7 @@ def storage_list():
     return storage.list_shares()
 
 
-@app.post("/api/storage", dependencies=[Depends(auth)])
+@app.post("/api/storage", dependencies=[Depends(require_admin)])
 def storage_add(req: StorageAdd):
     try:
         storage.add_smb_share(req.name, req.server, req.share, req.username, req.password,
@@ -1444,7 +1620,7 @@ def storage_add(req: StorageAdd):
     return {"ok": True}
 
 
-@app.delete("/api/storage/{name}", dependencies=[Depends(auth)])
+@app.delete("/api/storage/{name}", dependencies=[Depends(require_admin)])
 def storage_remove(name: str):
     try:
         storage.remove_share(name)
@@ -1465,7 +1641,7 @@ class ShareReq(BaseModel):
     ftp_enabled: bool = False
 
 
-@app.put("/api/share", dependencies=[Depends(auth)])
+@app.put("/api/share", dependencies=[Depends(require_admin)])
 def share_set(req: ShareReq):
     try:
         return share.set_settings(req.enabled, req.paths, req.ftp_enabled)
@@ -1584,7 +1760,7 @@ def browse(path: str = "/srv"):
     return {"path": p, "entries": entries}
 
 
-@app.delete("/api/files", dependencies=[Depends(auth)])
+@app.delete("/api/files", dependencies=[Depends(require_admin)])
 def file_delete(path: str):
     p = _check_mutable(path)
     if not os.path.exists(p):
@@ -1601,7 +1777,7 @@ class FileRename(BaseModel):
     new_name: str
 
 
-@app.post("/api/files/rename", dependencies=[Depends(auth)])
+@app.post("/api/files/rename", dependencies=[Depends(require_admin)])
 def file_rename(req: FileRename):
     p = _check_mutable(req.path)
     if not os.path.exists(p):
@@ -1621,7 +1797,7 @@ class FileMove(BaseModel):
     dest_dir: str
 
 
-@app.post("/api/files/move", dependencies=[Depends(auth)])
+@app.post("/api/files/move", dependencies=[Depends(require_admin)])
 def file_move(req: FileMove):
     src = _check_mutable(req.path)
     dest_dir = _check_mutable(req.dest_dir)
@@ -1646,23 +1822,45 @@ def unidentified():
     return {"items": jellyfin.unidentified(s["jellyfin_api_key"]), "has_jellyfin_key": True}
 
 
-@app.get("/api/settings", dependencies=[Depends(auth)])
-def get_settings():
+@app.get("/api/settings")
+def get_settings(role: str = Depends(auth)):
+    if role != "admin":
+        # Just enough for the viewer-visible forms (add torrent/feed) to prefill a default folder -
+        # nothing credential- or layout-sensitive (jellyfin_api_key, qbit/jellyfin users, ports, ...).
+        return {"default_save_root": db.get_settings()["default_save_root"]}
     s = db.get_settings()
     s["_qbit_user"] = qbit.user
     s["_qbit_port"] = os.environ.get("QBIT_WEBUI_PORT", "8080")
     s["_jellyfin_port"] = os.environ.get("JELLYFIN_PORT", "8096")
     s["_qbit_password"] = qbit.password
     s["_jellyfin_user"] = jellyfin.user
+    s["_viewer_enabled"] = bool(VIEWER_PASSWORD)
     return s
 
 
-@app.put("/api/settings", dependencies=[Depends(auth)])
+@app.put("/api/settings", dependencies=[Depends(require_admin)])
 def put_settings(values: dict[str, Any]):
+    before = set(db.get_settings()["library_roots"]) if "library_roots" in values else set()
     try:
-        return db.set_settings(values)
+        out = db.set_settings(values)
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e)) from e
+    removed = before - set(out["library_roots"])
+    for root in removed:
+        _forget_library_root(root)
+    return out
+
+
+def _forget_library_root(root: str) -> None:
+    """A library folder was taken out of `library_roots` - drop everything under it from the
+    library (so it stops showing up as tracked/queued) rather than leaving stale rows that no
+    scan will ever clean up on its own (the next scan only forgets paths under roots it still
+    has in the list - see scanner.scan())."""
+    prefix = root.rstrip("/")
+    now = time.time()
+    db.ex("UPDATE jobs SET status='canceled', finished=? WHERE status='queued' AND path LIKE ? || '/%'", (now, prefix))
+    db.ex("UPDATE jobs SET status='canceling' WHERE status IN ('running','paused') AND path LIKE ? || '/%'", (prefix,))
+    db.ex("DELETE FROM files WHERE path LIKE ? || '/%'", (prefix,))
 
 
 # ------------------------------------------------------------------ static UI

@@ -29,6 +29,9 @@ QBIT_PASSWORD=$DEFAULT_PASSWORD
 JELLYFIN_USERNAME=nyabox
 JELLYFIN_PASSWORD=$DEFAULT_PASSWORD
 SESSION_SECRET=$(randpw 48)
+# Empty = disabled. Set from the dashboard's Settings page to hand out a second, read-only
+# login (plus adding torrents/RSS feeds) for someone connecting over the VPN - see \`nyabox vpn\`.
+VIEWER_PASSWORD=
 EOS
         )
     fi
@@ -248,6 +251,11 @@ print_creds() {
     echo "  Dashboard:   password: $ADMIN_PASSWORD"
     echo "  qBittorrent: user: $QBIT_USERNAME   password: $QBIT_PASSWORD"
     echo "  Jellyfin:    user: ${JELLYFIN_USERNAME:-nyabox}   password: ${JELLYFIN_PASSWORD:-?}   (http://$(host_ip):$JELLYFIN_PORT)"
+    if [[ -n ${VIEWER_PASSWORD:-} ]]; then
+        echo "  Limited/VPN: password: $VIEWER_PASSWORD   (read-only dashboard login, see Settings)"
+    else
+        echo "  Limited/VPN: disabled   (set one in the dashboard's Settings page to hand out over the VPN)"
+    fi
     creds_are_default && warn "still the default password(s) - change them: nyabox creds set (or the dashboard's Settings page)"
     return 0
 }

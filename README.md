@@ -257,6 +257,13 @@ AllowedIPs = 10.66.0.3/32
 
 Then on the relay: `sysctl -w net.ipv4.ip_forward=1` (persist it in `/etc/sysctl.d/`) and allow forwarding + the WireGuard port in its firewall (e.g. `ufw allow 51820/udp` and `ufw route allow in on wg0 out on wg0`). Each phone/laptop's own WireGuard client config points its `Endpoint` at the relay, with `AllowedIPs = 10.66.0.0/24` so it can reach NyaBox through it.
 
+Once you can reach the dashboard this way, dashboard → Settings → Account has a second, optional
+**limited/VPN login** - a separate password that can read everything (status, library, queue,
+torrents, RSS feeds, files) and add new torrents/RSS feeds, but can't change settings, credentials,
+or delete/pause anything. Hand that password to whoever (or whatever device) connects over the
+VPN instead of the real admin password; disabled by default, and `nyabox creds show` prints
+whether it's currently set.
+
 ### Preconfiguring the ISO: `site/`
 
 ```bash
@@ -281,7 +288,13 @@ Everything set up on the live USB is carried over: passwords, storage, firewall,
 
 - **Dashboard → Downloads:** live speeds, connection status (shows *firewalled* if the port isn't reachable), the 🐢 *slow mode* toggle, adding magnets with a target folder, pausing and removing.
 - **Dashboard → Settings → qBittorrent:** speed limits, slow-mode schedule (e.g. 18:00–23:30 while people stream), queue size, seeding limits (stop or remove at a ratio or time), encryption, UPnP/DHT/PeX.
-- **Dashboard → RSS:** feeds with a target folder and filters.
+- **Dashboard → RSS:** feeds with a target folder and filters, editable after the fact. A feed can
+  also auto-move the finished download to a second folder, auto-queue it for encoding (if it's
+  worth it), and/or remove it from qBittorrent once done (keeps the file, just stops seeding/
+  tracking it - the safe way to let the encoder touch a file that just finished downloading,
+  rather than rewriting it in place while it's still part of a torrent). **Feed presets** save a
+  reusable `/path/%Name%`-style template (for both the download folder and the optional move-to
+  folder) plus filters, so adding a new show's feed is just a name and a URL.
 - **qBittorrent's own web UI** at `:8080` for everything else. Change its username/password from the dashboard's Settings page, `sudo nyabox creds set`, or just the password with `sudo nyabox qbit password` - all three keep the dashboard in sync.
 
 ## Updating the server
