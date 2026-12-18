@@ -1330,6 +1330,26 @@ def _check_mutable(path: str) -> str:
     return p
 
 
+def _try_makedirs(path: str) -> bool:
+    """os.makedirs, but a permission error (e.g. a drive mounted/chowned outside of `nyabox
+    storage add`, so it's not writable by the container's uid) is reported instead of raised."""
+    try:
+        os.makedirs(path, exist_ok=True)
+        return True
+    except OSError as e:
+        log.warning("can't create %s: %s", path, e.strerror or e)
+        return False
+
+
+def _ensure_dir(path: str) -> None:
+    """Like _try_makedirs, but for a request handler: turns that failure into a 400 the dashboard
+    can show, instead of a raw 500 with no indication of which folder or why."""
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as e:
+        raise HTTPException(400, f"can't create '{path}': {e.strerror or e}") from e
+
+
 @app.post("/api/rss")
 def rss_add(req: RssReq, role: str = Depends(auth)):
     name = req.name.strip().replace("\\", "-")
@@ -1350,11 +1370,11 @@ def rss_add(req: RssReq, role: str = Depends(auth)):
     if not save_path:
         raise HTTPException(400, "save_path (or a preset with a save template) is required")
     save = _check_dir(save_path)
-    os.makedirs(save, exist_ok=True)
+    _ensure_dir(save)
     finish = ""
     if finish_path:
         finish = _check_mutable(finish_path)
-        os.makedirs(finish, exist_ok=True)
+        _ensure_dir(finish)
     feeds = _svc(qbit.feeds)
     existing = next((n for n, f in feeds.items() if f.get("url") == req.url), None)
     if not existing:
@@ -1456,8 +1476,10 @@ def _handle_completed_torrent(t: dict, rule: dict) -> None:
     if rule["auto_move"] and rule["finish_path"]:
         if not os.path.exists(src):
             log.warning("RSS auto-move: expected %s, not found ('create subfolder' off?)", src)
+        elif not _try_makedirs(rule["finish_path"]):
+            log.warning("RSS auto-move: can't create %s (permission denied?) - leaving %s in place",
+                        rule["finish_path"], src)
         else:
-            os.makedirs(rule["finish_path"], exist_ok=True)
             dest = os.path.join(rule["finish_path"], name)
             if os.path.exists(dest):
                 log.warning("RSS auto-move: %s already exists, leaving %s in place", dest, src)
@@ -1522,7 +1544,7 @@ def torrent_add(req: TorrentAdd):
         raise HTTPException(400, "paste a magnet link or .torrent URL")
     save = _check_dir(req.save_path) if req.save_path else None
     if save:
-        os.makedirs(save, exist_ok=True)
+        _ensure_dir(save)
     _svc(lambda: qbit.add_magnet(req.magnet, save))
     return {"ok": True}
 

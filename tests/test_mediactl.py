@@ -3526,6 +3526,25 @@ def test_rss_add_rejects_unknown_preset(web_client, monkeypatch, tmp_path):
     assert r.status_code == 400
 
 
+def test_rss_add_reports_unwritable_finish_path_as_400_not_500(web_client, monkeypatch, tmp_path):
+    """Regression test: a finish_path on a drive mounted/chowned outside of `nyabox storage add`
+    (so it's not writable by the container's uid) used to bubble up as a raw, unhandled
+    PermissionError - a 500 with no indication of which folder or why. See _ensure_dir."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    _mock_qbit_rss(web, monkeypatch)
+    unwritable = tmp_path / "unwritable"
+    unwritable.mkdir(mode=0o000)
+    try:
+        r = client.post("/api/rss", json={"name": "Show", "url": "https://example.com/feed",
+                                          "save_path": f"{tmp_path}/dl", "finish_path": f"{unwritable}/done"})
+    finally:
+        unwritable.chmod(0o755)  # tmp_path's own cleanup needs to be able to remove it again
+    assert r.status_code == 400
+    assert "unwritable" in r.json()["detail"]
+
+
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
 def test_rss_completion_watcher_moves_encodes_and_removes(web_client, monkeypatch, tmp_path):
     client, web, *_ = web_client
