@@ -639,6 +639,42 @@ def test_remote_source_and_result_refuse_a_worker_that_does_not_own_the_job(web_
     assert client.post(f"/api/remote/jobs/{jid}/result", headers=other, content=b"x").status_code == 409
 
 
+def test_remote_release_puts_a_claimed_job_back_in_the_queue_immediately(web_client, tmp_path):
+    """A worker stopped cleanly (Ctrl+C) calls this instead of making the server wait out the
+    lease - see nyaworker.py's main loop / remote.release_job."""
+    client, web, *_ = web_client
+    web.db.set_settings({"remote_workers_enabled": True})
+    src = tmp_path / "ep01.mkv"; src.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size, codec) VALUES (?, ?, ?, 'h264')", (str(src), str(tmp_path), 1))
+    from mediactl import scanner
+    scanner.queue_paths([str(src)])
+    headers = _remote_auth("pc1")
+    jid = client.get("/api/remote/jobs/next", headers=headers).json()["job"]["job_id"]
+    assert web.db.q1("SELECT status, worker FROM jobs WHERE id=?", (jid,))["status"] == "running"
+
+    r = client.post(f"/api/remote/jobs/{jid}/release", headers=headers)
+    assert r.status_code == 200
+
+    row = web.db.q1("SELECT status, worker, lease_expires FROM jobs WHERE id=?", (jid,))
+    assert row == {"status": "queued", "worker": None, "lease_expires": None}
+
+
+def test_remote_release_is_a_no_op_for_a_job_that_is_not_yours(web_client, tmp_path):
+    client, web, *_ = web_client
+    web.db.set_settings({"remote_workers_enabled": True})
+    src = tmp_path / "ep01.mkv"; src.write_bytes(b"x")
+    web.db.ex("INSERT INTO files(path, root, size, codec) VALUES (?, ?, ?, 'h264')", (str(src), str(tmp_path), 1))
+    from mediactl import scanner
+    scanner.queue_paths([str(src)])
+    jid = client.get("/api/remote/jobs/next", headers=_remote_auth("pc1")).json()["job"]["job_id"]
+
+    r = client.post(f"/api/remote/jobs/{jid}/release", headers=_remote_auth("someone-else"))
+    assert r.status_code == 200  # tolerant, like mark_failed - nothing for this worker to undo
+
+    row = web.db.q1("SELECT status, worker FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "running" and row["worker"] == "pc1"  # untouched - still pc1's job
+
+
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg/ffprobe")
 def test_remote_worker_http_flow_handles_a_path_with_characters_illegal_over_smb(web_client, tmp_path):
     """End-to-end over the real HTTP endpoints: a colon in the path - something SMB could never
@@ -3696,3 +3732,31 @@ def test_nyaworker_call_wraps_a_response_timeout_as_a_worker_error(monkeypatch):
     monkeypatch.setattr(nyaworker.urllib.request, "urlopen", raise_timeout)
     with pytest.raises(nyaworker.WorkerError, match="timed out"):
         api.next_job()
+
+
+def test_nyaworker_release_posts_to_the_right_job(monkeypatch):
+    """Ctrl+C with a job still claimed calls this (see main()'s loop) so the server puts it back
+    in the queue immediately instead of waiting out the lease."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import nyaworker
+
+    seen = {}
+
+    class FakeResponse:
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        seen["method"], seen["url"] = req.get_method(), req.full_url
+        return FakeResponse()
+
+    api = nyaworker.Api("example.invalid", 80, "my-pc", "pw")
+    monkeypatch.setattr(nyaworker.urllib.request, "urlopen", fake_urlopen)
+    api.release(42)
+    assert seen == {"method": "POST", "url": "http://example.invalid:80/api/remote/jobs/42/release"}

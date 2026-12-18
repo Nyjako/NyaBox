@@ -10,11 +10,12 @@ restrictions the way SMB does (web.py's own filesystem access doesn't care what 
 on the wire). The dashboard's own SMB share (share.py / share.sh) is a completely separate,
 user-facing feature - this never turns it on or depends on it being on.
 
-A claimed job gets a short lease (LEASE_SECONDS) instead of a goodbye handshake: the worker
-renews it with every heartbeat while it's actually working, and if it stops - closed, network
-blip, PC shut down to go back to gaming - the lease just expires and release_expired_leases()
-puts the job back in the queue for the local worker or another remote one to pick up. Stopping
-a remote worker is always as simple as closing it; nothing needs to be told "I'm leaving".
+A claimed job gets a short lease (LEASE_SECONDS), renewed with every heartbeat while the worker is
+actually working. If it just disappears - crash, network blip, PC shut down to go back to gaming -
+the lease expires and release_expired_leases() puts the job back in the queue; nothing needs to be
+told "I'm leaving" for that case. A worker stopped cleanly (Ctrl+C) instead calls release_job()
+itself, so the job goes back to the queue immediately rather than making the server wait out the
+lease - see nyaworker.py's main loop.
 """
 from __future__ import annotations
 
@@ -121,6 +122,17 @@ def mark_done(job_id: int, worker_name: str) -> None:
         mark_failed(job_id, worker_name, str(e)[:500])
 
 
+def release_job(job_id: int, worker_name: str) -> None:
+    """The worker is stopping cleanly (Ctrl+C) with this job still claimed - put it back in the
+    queue right away instead of making the server wait out the lease. Silently a no-op if it's
+    already not this worker's job (lease already expired, claimed by someone else, ...) - same
+    tolerance as mark_failed, since there's nothing left here for this worker to undo."""
+    job = db.q1("SELECT * FROM jobs WHERE id=?", (job_id,))
+    if job and job["worker"] == worker_name:
+        db.ex("""UPDATE jobs SET status='queued', worker=NULL, lease_expires=NULL, progress=0,
+                 speed=NULL, eta=NULL WHERE id=?""", (job_id,))
+
+
 def mark_failed(job_id: int, worker_name: str, message: str) -> None:
     job = db.q1("SELECT * FROM jobs WHERE id=?", (job_id,))
     if job and job["worker"] == worker_name:
@@ -132,4 +144,4 @@ def mark_failed(job_id: int, worker_name: str, message: str) -> None:
 
 
 __all__ = ["RemoteError", "release_expired_leases", "claim_next_job", "job_source_path",
-           "job_result_path", "heartbeat", "mark_done", "mark_failed", "LEASE_SECONDS"]
+           "job_result_path", "heartbeat", "mark_done", "mark_failed", "release_job", "LEASE_SECONDS"]

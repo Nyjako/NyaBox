@@ -107,6 +107,9 @@ class Api:
     def failed(self, jid: int, message: str) -> None:
         self._call("POST", f"/api/remote/jobs/{jid}/failed", {"message": message})
 
+    def release(self, jid: int) -> None:
+        self._call("POST", f"/api/remote/jobs/{jid}/release")
+
 
 # ---------------------------------------------------------------------- probing + encoding
 # A trimmed copy of mediactl.probe.probe() / encoder.build_command() - this script runs on a
@@ -281,6 +284,13 @@ def main() -> None:
             continue
         try:
             run_job(api, job, args.encoder)
+        except KeyboardInterrupt:
+            print(f"\n[{job['job_id']}] stopping - releasing this job back to the queue")
+            try:
+                api.release(job["job_id"])
+            except WorkerError as e:
+                print(f"  (couldn't tell the server - it'll expire on its own in a few minutes: {e})")
+            raise
         except WorkerError as e:
             print(f"[{job['job_id']}] failed: {e}")
             try:
@@ -299,5 +309,5 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\nstopping - any job in progress goes back to the server's queue")
+        print("\nstopping")
         sys.exit(0)

@@ -1755,6 +1755,13 @@ def remote_failed(jid: int, req: RemoteFailed, worker: str = Depends(worker_auth
     return {"ok": True}
 
 
+@app.post("/api/remote/jobs/{jid}/release")
+def remote_release(jid: int, worker: str = Depends(worker_auth)):
+    """The worker is stopping cleanly with this job still claimed - see remote.release_job."""
+    remote.release_job(jid, worker)
+    return {"ok": True}
+
+
 # ------------------------------------------------------------------ folders + settings
 @app.get("/api/dirs", dependencies=[Depends(auth)])
 def dirs(path: str = "/srv/media"):
