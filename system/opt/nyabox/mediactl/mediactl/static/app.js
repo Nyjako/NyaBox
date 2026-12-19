@@ -607,9 +607,10 @@ function dupGroupHtml(g) {
       <button class="primary" data-locksensitive data-resolve="${g.id}">Resolve</button></div>
     ${g.kind === "exact" ? '<div class="muted small" style="margin-bottom:8px">Exact byte-for-byte copies - any one of these is safe to keep.</div>'
       : '<div class="muted small" style="margin-bottom:8px">Pick which copy\'s quality to keep, and optionally a different copy\'s location to move it to.</div>'}
-    <div class="table-wrap"><table><tr><th>Keep</th><th>File</th><th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th><th>Use this path</th></tr>
+    <div class="table-wrap"><table><tr><th>Keep</th><th></th><th>File</th><th class="hide-sm">Resolution</th><th class="num">Size</th><th class="num hide-sm">Bitrate</th><th>Use this path</th></tr>
       ${g.files.map((f) => `<tr>
         <td><input type="radio" name="keep-${g.id}" value="${esc(f.path)}" ${f.path === def ? "checked" : ""}>${f.path === g.recommended_path ? ' <span class="pill ok">best</span>' : ""}</td>
+        <td><img class="dup-thumb" src="/api/thumbnail?path=${encodeURIComponent(f.path)}" loading="lazy" alt="" onerror="this.remove()"></td>
         ${pathCell(f.path)}
         <td class="hide-sm">${f.width ? f.width + "×" + f.height : ""}</td>
         <td class="num">${bytes(f.size)}</td><td class="num hide-sm">${f.bitrate ? (f.bitrate / 1e6).toFixed(1) + " Mb/s" : ""}</td>
