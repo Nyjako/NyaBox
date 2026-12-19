@@ -97,6 +97,10 @@ def test_settings_validation(env):
         db.set_settings({"window_start": "25:00"})
     s = db.set_settings({"quality": "22", "auto_queue": 1, "unknown_key": 5})
     assert s["quality"] == 22 and s["auto_queue"] is True and "unknown_key" not in s
+    with pytest.raises(ValueError):
+        db.set_settings({"notify_webhook_url": "not-a-url"})
+    assert db.set_settings({"notify_webhook_url": "https://ntfy.sh/x"})["notify_webhook_url"] == "https://ntfy.sh/x"
+    assert db.set_settings({"notify_webhook_url": ""})["notify_webhook_url"] == ""
 
 
 def test_efficient_skip():
@@ -1395,6 +1399,83 @@ def test_encode_job_waiting_false_when_encoding_is_blocked(env):
     db.ex("INSERT INTO jobs(path, status, priority, created) VALUES(?, 'queued', 0, 0)", ("/x.mkv",))
     db.set_state("encoding_paused", True)
     assert worker._encode_job_waiting() is False
+
+
+def test_notify_send_posts_message_as_body_with_title_header(monkeypatch):
+    from mediactl import notify
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["url"], seen["data"], seen["headers"] = req.full_url, req.data, dict(req.header_items())
+
+        class R:
+            def read(self):
+                return b""
+        return R()
+    monkeypatch.setattr(notify.urllib.request, "urlopen", fake_urlopen)
+
+    notify.send("https://ntfy.sh/mytopic", "NyaBox", "hello world")
+    assert seen["url"] == "https://ntfy.sh/mytopic"
+    assert seen["data"] == b"hello world"
+    assert seen["headers"]["Title"] == "NyaBox"
+
+
+def test_notify_send_is_a_no_op_with_no_url(monkeypatch):
+    from mediactl import notify
+    called = []
+    monkeypatch.setattr(notify.urllib.request, "urlopen", lambda *a, **k: called.append(1))
+    notify.send("", "NyaBox", "hello")
+    assert called == []
+
+
+def test_notify_send_swallows_a_failure_but_test_raises(monkeypatch):
+    from mediactl import notify
+
+    def raise_err(*a, **k):
+        raise OSError("connection refused")
+    monkeypatch.setattr(notify.urllib.request, "urlopen", raise_err)
+
+    notify.send("https://example.invalid/x", "NyaBox", "hello")  # doesn't raise
+    with pytest.raises(notify.NotifyError):
+        notify.test("https://example.invalid/x")
+
+
+def test_notify_dedup_done_skips_a_yielded_scan(monkeypatch):
+    from mediactl import worker
+    calls = []
+    monkeypatch.setattr(worker.notify, "send", lambda *a: calls.append(a))
+    worker._notify_dedup_done({"notify_webhook_url": "https://x"}, {"yielded": True, "visual": 5})
+    assert calls == []
+
+
+def test_notify_dedup_done_sends_a_summary_for_a_completed_scan(monkeypatch):
+    from mediactl import worker
+    calls = []
+    monkeypatch.setattr(worker.notify, "send", lambda *a: calls.append(a))
+    stats = {"yielded": False, "folder": 1, "exact": 2, "name": 0, "visual": 3, "stray": 4}
+    worker._notify_dedup_done({"notify_webhook_url": "https://x"}, stats)
+    assert len(calls) == 1
+    url, title, message = calls[0]
+    assert url == "https://x" and title == "NyaBox"
+    assert "6 duplicate group(s)" in message and "4 misplaced file(s)" in message
+
+
+def test_check_queue_finished_fires_once_on_the_empty_transition(env, monkeypatch):
+    from mediactl import db, worker
+    calls = []
+    monkeypatch.setattr(worker.notify, "send", lambda *a: calls.append(a))
+    settings = {"notify_webhook_url": "https://x"}
+
+    db.ex("INSERT INTO jobs(path, status, priority, created) VALUES(?, 'queued', 0, 0)", ("/a.mkv",))
+    assert worker._check_queue_finished(False, settings) is True  # became busy - no notification yet
+    assert calls == []
+
+    db.ex("UPDATE jobs SET status='done' WHERE path='/a.mkv'")
+    assert worker._check_queue_finished(True, settings) is False  # now empty - fires once
+    assert len(calls) == 1
+
+    assert worker._check_queue_finished(False, settings) is False  # already reported - no repeat
+    assert len(calls) == 1
 
 
 def test_jobs_paginates_queued_and_keeps_running_full(web_client):
@@ -3706,6 +3787,51 @@ def test_unidentified_with_key_calls_jellyfin(web_client, monkeypatch):
     body = client.get("/api/unidentified").json()
     assert body == {"has_jellyfin_key": True,
                      "items": [{"name": "Foo", "path": "/srv/media/Foo", "type": "Series"}]}
+
+
+# ------------------------------------------------------------------ notifications
+def test_notify_test_endpoint_sends_and_reports_success(web_client, monkeypatch):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["url"] = req.full_url
+
+        class R:
+            def read(self):
+                return b""
+        return R()
+    monkeypatch.setattr(web.notify.urllib.request, "urlopen", fake_urlopen)
+
+    r = client.post("/api/notify/test", json={"url": "https://ntfy.sh/mytopic"})
+    assert r.status_code == 200 and seen["url"] == "https://ntfy.sh/mytopic"
+
+
+def test_notify_test_endpoint_reports_failure(web_client, monkeypatch):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+
+    def raise_err(*a, **k):
+        raise OSError("connection refused")
+    monkeypatch.setattr(web.notify.urllib.request, "urlopen", raise_err)
+
+    r = client.post("/api/notify/test", json={"url": "https://example.invalid/x"})
+    assert r.status_code == 502
+
+
+def test_notify_test_endpoint_requires_a_url(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/notify/test", json={"url": ""})
+    assert r.status_code == 400
+
+
+def test_notify_test_requires_admin(viewer_client):
+    client, _web, _env = viewer_client
+    client.post("/api/login", json={"password": "viewerpw123"})
+    r = client.post("/api/notify/test", json={"url": "https://ntfy.sh/x"})
+    assert r.status_code == 403
 
 
 # ------------------------------------------------------------------ library root removal

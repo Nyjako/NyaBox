@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import db, logsetup
+from . import db, logsetup, notify
 from .bench import BenchmarkError, compare as bench_compare
 from .clients import Jellyfin
 from .dedup import run_dedup_scan
@@ -56,6 +56,28 @@ def _encode_job_waiting() -> bool:
         "SELECT 1 FROM jobs WHERE status='queued' LIMIT 1") is not None
 
 
+def _notify_dedup_done(settings: dict, stats: dict) -> None:
+    """A full dedup scan pass just finished - not one that'll resume later (see run_dedup_scan's
+    `yielded`), which isn't really "done" yet."""
+    if stats.get("yielded"):
+        return
+    found = sum(stats.get(k, 0) for k in ("folder", "exact", "name", "visual"))
+    notify.send(settings["notify_webhook_url"], "NyaBox",
+               f"Duplicate scan finished - {found} duplicate group(s), "
+               f"{stats.get('stray', 0)} misplaced file(s) found")
+
+
+def _check_queue_finished(queue_was_busy: bool, settings: dict) -> bool:
+    """Returns the updated queue_was_busy flag, notifying once per transition from busy to
+    actually empty - independent of blocked_reason, which only means nothing was claimed THIS
+    tick (paused, outside the encode window, someone's streaming), not that the queue is done."""
+    if db.q1("SELECT 1 FROM jobs WHERE status='queued' LIMIT 1"):
+        return True
+    if queue_was_busy:
+        notify.send(settings["notify_webhook_url"], "NyaBox", "Encode queue finished")
+    return False
+
+
 # The dashboard's Overview considers the worker "down" once its heartbeat is a couple of
 # minutes old (see web.py's overview()), but the main loop below only writes one right before
 # dispatching a scan or a job - either of which can run far longer than that (a big library
@@ -81,6 +103,7 @@ def main() -> None:
     db.set_state("scan", {"running": False})
     clean_scratch(db.get_settings())
     last_housekeeping = 0.0
+    queue_was_busy = db.q1("SELECT 1 FROM jobs WHERE status='queued' LIMIT 1") is not None
     log.info("worker started")
 
     while not _stop:
@@ -123,6 +146,7 @@ def main() -> None:
             try:
                 stats = run_dedup_scan(settings, force=dedup_requested, should_yield=_encode_job_waiting)
                 db.set_state("dedup_scan_resume_pending", stats.get("yielded", False))
+                _notify_dedup_done(settings, stats)
             except Exception:  # noqa: BLE001
                 log.exception("dedup scan failed")
                 db.set_state("last_dedup_scan", time.time())
@@ -147,8 +171,11 @@ def main() -> None:
         job = None if reason else db.q1(
             "SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, id LIMIT 1")
         if job:
+            queue_was_busy = True
             run_job(job, settings, should_pause=lambda: blocked_reason(db.get_settings()) is not None)
             continue
+
+        queue_was_busy = _check_queue_finished(queue_was_busy, settings)
 
         if db.get_state("library_changed", False) and not reason:
             db.set_state("library_changed", False)
