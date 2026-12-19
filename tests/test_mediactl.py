@@ -4002,3 +4002,25 @@ def test_nyaworker_release_posts_to_the_right_job(monkeypatch):
     monkeypatch.setattr(nyaworker.urllib.request, "urlopen", fake_urlopen)
     api.release(42)
     assert seen == {"method": "POST", "url": "http://example.invalid:80/api/remote/jobs/42/release"}
+
+
+def test_nyaworker_heartbeat_keeper_pings_during_a_slow_transfer(monkeypatch):
+    """Regression test: downloading (or uploading) a large file over a slow/home network can take
+    longer than the server's lease (remote.py's LEASE_SECONDS) - without a heartbeat during the
+    transfer itself (not just once it finishes), the server releases the job back to the queue
+    mid-download, and this worker's eventual result report fails since it's no longer considered
+    this worker's job - the job never actually completes even though nothing was wrong with it."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import nyaworker
+    monkeypatch.setattr(nyaworker, "_HEARTBEAT_INTERVAL", 0.02)
+    api = nyaworker.Api("example.invalid", 80, "my-pc", "pw")
+    calls = []
+    monkeypatch.setattr(api, "heartbeat", lambda jid, p, s, e: calls.append(jid))
+
+    with nyaworker._HeartbeatKeeper(api, 42):
+        time.sleep(0.1)  # stands in for a slow download/upload still in progress
+    assert calls.count(42) >= 2  # ticked more than once during the "transfer"
+
+    calls.clear()
+    time.sleep(0.1)
+    assert calls == []  # and stops as soon as the transfer (the `with` block) is done

@@ -220,6 +220,39 @@ def run_encode(cmd: list[str], duration: float, on_progress) -> None:
         raise WorkerError("ffmpeg failed: " + " | ".join(errlines[-3:])[-400:])
 
 
+_HEARTBEAT_INTERVAL = 60  # comfortably under the server's lease (remote.py's LEASE_SECONDS, 180s)
+
+
+class _HeartbeatKeeper:
+    """Keeps this job's lease alive with a background heartbeat every _HEARTBEAT_INTERVAL seconds
+    for as long as the `with` block runs - for the download/upload phases, which (unlike the
+    encode itself, already heartbeat via on_progress) are each a single blocking network call with
+    no natural point to check in partway through. Without this, a large file over a slow/home
+    network can take longer than the lease to download (or, for a big result, to upload) and the
+    server releases it back to the queue mid-transfer - the job then finishes locally but the
+    server no longer considers it this worker's, so reporting the result fails and the job silently
+    never completes, even though nothing was actually wrong with it."""
+    def __init__(self, api: Api, jid: int):
+        self.api, self.jid = api, jid
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self._stop.wait(_HEARTBEAT_INTERVAL):
+            try:
+                self.api.heartbeat(self.jid, None, None, None)
+            except WorkerError:
+                pass  # transient - the lease still has margin, and the next tick tries again
+
+    def __enter__(self) -> "_HeartbeatKeeper":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._stop.set()
+        self._thread.join(5)
+
+
 # ---------------------------------------------------------------------- main loop
 def run_job(api: Api, job: dict, encoder: str = "cpu") -> None:
     jid = job["job_id"]
@@ -235,8 +268,8 @@ def run_job(api: Api, job: dict, encoder: str = "cpu") -> None:
         if size is not None and shutil.disk_usage(tmp).free < size * 2.2:
             raise WorkerError(f"not enough free space here for this job ({size / 1e9:.1f} GB source)")
         print(f"[{jid}] downloading…")
-        api.download_source(jid, src)
-        api.heartbeat(jid, 0.0, None, None)  # renew the lease - the download alone can take a while
+        with _HeartbeatKeeper(api, jid):
+            api.download_source(jid, src)
         info = probe(src)
         # No "already skip_codecs" bail-out here on purpose - see encoder.py's run_job for why:
         # the server's own min_saving_pct check on the result is the real safety net, not this.
@@ -248,7 +281,8 @@ def run_job(api: Api, job: dict, encoder: str = "cpu") -> None:
         print(f"[{jid}] encoding…")
         run_encode(cmd, info["duration"], on_progress)
         print(f"[{jid}] uploading result…")
-        api.upload_result(jid, out)
+        with _HeartbeatKeeper(api, jid):
+            api.upload_result(jid, out)
     api.done(jid)
     print(f"[{jid}] done")
 
