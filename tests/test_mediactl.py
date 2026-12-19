@@ -2258,6 +2258,18 @@ def test_find_visual_duplicates_caches_fingerprint_in_phash_column(env, monkeypa
     assert calls == []  # every fingerprint was already cached in files.phash
 
 
+def test_parallel_workers_defaults_to_auto_and_honors_an_override(env, monkeypatch):
+    from mediactl import db, dedup
+    monkeypatch.setattr(dedup.os, "cpu_count", lambda: 8)
+    assert dedup._parallel_workers() == 7  # auto: cpu_count - 1
+
+    db.set_settings({"dedup_parallel_workers": 2})
+    assert dedup._parallel_workers() == 2
+
+    db.set_settings({"dedup_parallel_workers": 0})  # back to auto
+    assert dedup._parallel_workers() == 7
+
+
 def test_find_visual_duplicates_yields_before_fingerprinting_when_asked(env, monkeypatch):
     from mediactl import db, dedup
     calls = []

@@ -540,10 +540,14 @@ def _fingerprint_candidates(fingerprints: dict[int, int]) -> list[tuple[int, int
 
 
 def _parallel_workers() -> int:
-    """How many ffmpeg comparisons/fingerprints to run at once. One less than all cores - this is
-    CPU-bound subprocess work (SSIM/frame decode), so a scan that used to run single-threaded for
-    a full day can now use the rest of the machine, while still leaving a core free for whatever
-    else is running (the dashboard itself, an active encode)."""
+    """How many ffmpeg comparisons/fingerprints to run at once. Defaults to one less than all
+    cores - this is CPU-bound subprocess work (SSIM/frame decode), so a scan that used to run
+    single-threaded for a full day can now use the rest of the machine, while still leaving a
+    core free for whatever else is running (the dashboard itself, an active encode).
+    settings.dedup_parallel_workers overrides this with an explicit cap (0 = auto, the default)."""
+    override = db.get_setting("dedup_parallel_workers")
+    if override:
+        return max(1, int(override))
     return max(1, (os.cpu_count() or 4) - 1)
 
 

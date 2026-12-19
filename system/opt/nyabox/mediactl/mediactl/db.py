@@ -34,6 +34,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # frame comparison are much heavier than a probe, 0 = off
     "dedup_scan_interval_hours": 168,
     "dedup_similarity_threshold": 90,  # frame-comparison similarity (%) below which a pair is left ungrouped
+    "dedup_parallel_workers": 0,  # ffmpeg comparisons to run at once during the visual pass; 0 = auto (cpu_count - 1)
     # Folders no dedup scan may flag and no resolve/move may touch - distinct from library_roots
     # (which only controls what's scanned for ENCODING candidates): a folder stays fully scanned
     # and encoded as normal, it just never shows up as (or inside) a duplicate/stray suggestion.

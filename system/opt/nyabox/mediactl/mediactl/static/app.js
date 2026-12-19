@@ -1539,6 +1539,8 @@ views.settings = async () => {
       <div class="help">Hashes whole files to find exact copies - much heavier than the regular scan, so it runs on its own, slower schedule (or click "Scan now" on the <a href="#duplicates">Duplicates</a> page).</div></div>
     <div><label>Duplicate frame match threshold (%)</label><input type="number" name="dedup_similarity_threshold" min="0" max="100" value="${s.dedup_similarity_threshold}">
       <div class="help">How similar sampled frames need to be to flag two differently-named files as the same video. Lower catches more but risks false matches; nothing is ever deleted without you reviewing it either way.</div></div>
+    <div><label>Duplicate scan: parallel comparisons (0 = auto)</label><input type="number" name="dedup_parallel_workers" min="0" value="${s.dedup_parallel_workers}">
+      <div class="help">How many ffmpeg frame comparisons run at once during the slow visual pass. Auto uses all but one CPU core - lower this if a scan competes too much with an active stream/encode.</div></div>
     <div><label>Ignore files smaller than (MB)</label><input type="number" name="min_size_mb" min="0" value="${s.min_size_mb}"></div>
     <div><label>Default download folder</label><input name="default_save_root" value="${esc(s.default_save_root)}"></div>
     <div class="full"><label><input type="checkbox" name="auto_queue" ${s.auto_queue ? "checked" : ""}> Automatically queue new files found by scans that are worth encoding</label>
