@@ -1526,7 +1526,8 @@ views.settings = async () => {
   const s = await api("/api/settings");
   const opt = (name, values) => values.map((v) => `<option ${s[name] === v[0] ? "selected" : ""} value="${v[0]}">${v[1]}</option>`).join("");
   const QUICK_NAV = [["sec-library", "Library"], ["sec-storage", "Storage"], ["sec-encoding", "Encoding"],
-    ["sec-remote", "Remote workers"], ["sec-services", "Services"], ["sec-system", "System"], ["af", "Account"], ["qf", "qBittorrent"]];
+    ["sec-remote", "Remote workers"], ["sec-notify", "Notifications"], ["sec-services", "Services"],
+    ["sec-system", "System"], ["af", "Account"], ["qf", "qBittorrent"]];
   main.innerHTML = `
   <div class="card" style="margin-bottom:14px"><div class="row small" id="setnav">
     ${QUICK_NAV.map(([id, label]) => `<button type="button" class="link" data-jump="${id}">${esc(label)}</button>`).join("")}
@@ -1570,6 +1571,11 @@ views.settings = async () => {
       <div class="help">On that computer (needs Python 3 and ffmpeg), run:<br><code>python3 nyaworker.py --server ${esc(location.hostname)}</code><br>
       and enter this dashboard's password when it asks - no separate account to set up, no SMB share involved. It picks up queued encode jobs whenever it's running, downloading and uploading straight over the same connection. You can stop it any time; its current job just goes back in the queue.
       <br>Got a GPU on that computer (AMD or Intel, Linux only)? Add <code>--encoder vaapi</code> to use it instead of software encoding.</div></div>
+  </div></div>
+  <div class="card" id="sec-notify" style="margin-bottom:14px"><h2>Notifications</h2><div class="form">
+    <div class="full"><label>Webhook URL</label><input name="notify_webhook_url" value="${esc(s.notify_webhook_url)}" placeholder="https://ntfy.sh/your-topic-here">
+      <div class="help">Pinged when the duplicate scan finishes or the encode queue empties out - either can now run for hours unattended. Works directly with <a href="https://ntfy.sh" target="_blank">ntfy</a> (self-hosted or ntfy.sh); for anything else, it's a plain POST with the message as the body and a Title header. Leave empty to turn off.</div>
+      <button type="button" id="notifytest" style="margin-top:8px">Send test notification</button></div>
   </div></div>
   <div class="card" id="sec-services"><h2>Jellyfin & qBittorrent</h2><div class="form">
     <div class="full"><label>Jellyfin API key</label><input name="jellyfin_api_key" value="${esc(s.jellyfin_api_key)}" placeholder="Jellyfin → Dashboard → API Keys → +">
@@ -1619,6 +1625,10 @@ views.settings = async () => {
     }
     body.library_roots = String(body.library_roots).split("\n").map((x) => x.trim()).filter(Boolean);
     await act(() => api("/api/settings", { method: "PUT", body }), "Saved");
+  };
+  $("#notifytest").onclick = async () => {
+    const url = $("#sf [name=notify_webhook_url]").value.trim();
+    await act(() => api("/api/notify/test", { method: "POST", body: { url } }), "Sent - check your phone/device");
   };
   $("#af").onsubmit = async (e) => {
     e.preventDefault();

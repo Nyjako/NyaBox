@@ -50,6 +50,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Integrations
     "jellyfin_api_key": "",
     "default_save_root": "/srv/media",
+    # Push notification (ntfy-compatible webhook - see notify.py) for a finished dedup scan or an
+    # emptied encode queue, either of which can now run for hours unattended. Empty = off.
+    "notify_webhook_url": "",
 }
 
 SCHEMA = """
@@ -249,6 +252,8 @@ def validate_settings(values: dict[str, Any]) -> dict[str, Any]:
             for p in out[k]:
                 if not p.startswith(("/srv", "/mnt")):
                     raise ValueError("library folders must be under /srv or /mnt")
+    if out.get("notify_webhook_url") and not out["notify_webhook_url"].startswith(("http://", "https://")):
+        raise ValueError("notify_webhook_url must be an http(s) URL")
     return out
 
 

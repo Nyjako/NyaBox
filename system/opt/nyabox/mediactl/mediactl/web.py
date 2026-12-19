@@ -20,7 +20,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, logs, logsetup, remote, share, storage, system
+from . import db, logs, logsetup, notify, remote, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .dedup import FFMPEG, busy_paths, group_signature, quality_score, recommend_best, under_excluded_dir
 from .encoder import EncodeError, move_to_trash, restore_from_trash
@@ -2082,6 +2082,25 @@ def put_settings(values: dict[str, Any]):
     for root in removed:
         _forget_library_root(root)
     return out
+
+
+class NotifyTestReq(BaseModel):
+    url: str
+
+
+@app.post("/api/notify/test", dependencies=[Depends(require_admin)])
+def notify_test(req: NotifyTestReq):
+    """Sends one real notification right away to whatever URL is currently typed into the
+    Settings field (not necessarily saved yet) - unlike the automatic notifications themselves,
+    a failure here is reported instead of just logged, since the whole point is finding out
+    whether it actually works before relying on it."""
+    if not req.url:
+        raise HTTPException(400, "enter a webhook URL first")
+    try:
+        notify.test(req.url)
+    except notify.NotifyError as e:
+        raise HTTPException(502, str(e)) from e
+    return {"ok": True}
 
 
 def _forget_library_root(root: str) -> None:
