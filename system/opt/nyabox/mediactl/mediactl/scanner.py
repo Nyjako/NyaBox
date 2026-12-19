@@ -23,6 +23,35 @@ def iter_videos(root: str, exts: set[str]):
                 yield os.path.join(dirpath, f)
 
 
+def _is_hidden_dir(path: str) -> bool:
+    name = os.path.basename(path)
+    return name.startswith((".", "@")) or name == "#recycle"
+
+
+def find_empty_dirs(roots: list[str]) -> list[str]:
+    """Folders anywhere under a library root with nothing left in them - not just directly empty,
+    but also one that only contains other now-empty folders (the common leftover after moving or
+    deleting the last episode out of a season/show folder). A library root itself is never flagged
+    even if it's empty - there's nothing useful to do about deleting that. Hidden/metadata dirs
+    (same ones iter_videos skips) are never flagged themselves, and don't count as "real" content
+    that would keep their parent from being flagged - os.walk's dirnames-pruning trick only works
+    topdown, so this walks bottom-up and just skips/ignores them by name instead."""
+    empty: set[str] = set()
+    result: list[str] = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        root = root.rstrip("/")
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False, topdown=False):
+            if dirpath == root or _is_hidden_dir(dirpath):
+                continue
+            real_dirnames = [d for d in dirnames if not _is_hidden_dir(d)]
+            if not filenames and all(os.path.join(dirpath, d) in empty for d in real_dirnames):
+                empty.add(dirpath)
+                result.append(dirpath)
+    return sorted(result)
+
+
 # Reference point the "efficient" threshold is expressed in: h264 at 1080p24. Resolution and
 # frame rate requirements scale sub-linearly with bits (per-title-encoding is well established on
 # this), hence the fractional exponents rather than a straight ratio.

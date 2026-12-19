@@ -1240,7 +1240,6 @@ const fileIcon = (name, isDir) => FILE_ICONS[isDir ? "dir" : FILE_EXT[name.split
 let browseState = { path: "/srv/media" };
 views.browse = async () => {
   main.innerHTML = `
-  <div class="card hidden" id="unidCard"><h2>Unidentified by Jellyfin</h2><div id="unidList" class="muted">Loading…</div></div>
   <div class="card">
     <div id="broots" class="row small" style="margin-bottom:10px"></div>
     <div class="row">
@@ -1252,7 +1251,13 @@ views.browse = async () => {
   <div class="card row" id="bencode" style="display:none">
     <span id="bcount" class="muted small"></span><span class="spacer"></span>
     <button type="button" id="bcheck">Check if worth encoding</button>
-    <button type="button" class="primary" id="bqueue">Add to encode queue</button>
+    <button type="button" id="bqueue">Add to encode queue</button>
+    <button type="button" class="primary" id="bmove">Move selected…</button>
+  </div>
+  <div class="card hidden" id="bmoveprogress">
+    <div class="row"><span id="bmovelabel" class="small"></span><span class="spacer"></span>
+      <button type="button" class="link danger" id="bmovecancel">Cancel remaining</button></div>
+    <div id="bmovebar" style="margin-top:8px"></div>
   </div>
   <div class="card"><div id="blist" class="filelist"></div></div>`;
   folderInput($("#bpath"));
@@ -1287,45 +1292,68 @@ views.browse = async () => {
       load(browseState.path);
     }
   };
+  $("#bmove").onclick = async () => {
+    const paths = [...selected];
+    const dest = prompt(`Move ${paths.length} file(s) to folder (full path):`, dirName(browseState.path));
+    if (!dest) return;
+    const r = await act(() => api("/api/files/move-batch", { method: "POST", body: { paths, dest_dir: dest } }));
+    if (!r) return;
+    selected.clear();
+    updateToolbar();
+    await trackMoveBatch(r.job_ids);
+    load(browseState.path);
+  };
+  let moveBatchIds = [];
+  $("#bmovecancel").onclick = async () => {
+    if (!moveBatchIds.length) return;
+    await Promise.all(moveBatchIds.map((jid) => api(`/api/duplicates/resolve-jobs/${jid}/cancel`, { method: "POST" }).catch(() => {})));
+  };
+  async function trackMoveBatch(jobIds) {
+    moveBatchIds = jobIds;
+    $("#bmoveprogress").classList.remove("hidden");
+    while (true) {
+      if (view !== "browse") return;  // navigated away - the move itself keeps running server-side
+      let st;
+      try { st = await api(`/api/files/move-jobs?ids=${jobIds.join(",")}`); } catch { break; }
+      const jobs = st.jobs;
+      const done = jobs.filter((j) => j.status !== "queued" && j.status !== "running" && j.status !== "canceling").length;
+      const running = jobs.find((j) => j.status === "running");
+      $("#bmovelabel").textContent = `Moving… ${done}/${jobs.length}${running ? ` – ${running.step || "working…"}` : ""}`;
+      $("#bmovebar").innerHTML = pctBar((done / jobs.length) * 100, "ok");
+      if (done === jobs.length) {
+        const failed = jobs.filter((j) => j.status === "failed");
+        const canceled = jobs.filter((j) => j.status === "canceled");
+        toast(`${jobs.length - failed.length - canceled.length} moved` +
+          (failed.length ? `, ${failed.length} failed` : "") + (canceled.length ? `, ${canceled.length} canceled` : ""),
+          !!failed.length);
+        await Promise.all(jobIds.map((jid) => api(`/api/duplicates/resolve-jobs/${jid}`, { method: "DELETE" }).catch(() => {})));
+        moveBatchIds = [];
+        $("#bmoveprogress").classList.add("hidden");
+        break;
+      }
+      await new Promise((res) => setTimeout(res, 700));
+    }
+  }
 
   async function renameFile(path) {
     const name = prompt("New name:", fileName(path));
     if (!name || name === fileName(path)) return;
     if (await act(() => api("/api/files/rename", { method: "POST", body: { path, new_name: name } }), "Renamed")) {
-      load(browseState.path); loadUnidentified();
+      load(browseState.path);
     }
   }
   async function moveFile(path) {
     const dest = prompt("Move to folder (full path):", dirName(browseState.path));
     if (!dest) return;
     if (await act(() => api("/api/files/move", { method: "POST", body: { path, dest_dir: dest } }), "Moved")) {
-      load(browseState.path); loadUnidentified();
+      load(browseState.path);
     }
   }
   async function deleteFile(path) {
     if (!confirm(`Permanently delete "${fileName(path)}"? This can't be undone.`)) return;
     if (await act(() => api(`/api/files?path=${encodeURIComponent(path)}`, { method: "DELETE" }), "Deleted")) {
-      load(browseState.path); loadUnidentified();
+      load(browseState.path);
     }
-  }
-
-  async function loadUnidentified() {
-    let d;
-    try { d = await api("/api/unidentified"); } catch { return; }
-    const card = $("#unidCard");
-    if (!card) return;
-    if (!d.has_jellyfin_key) { card.classList.add("hidden"); return; }
-    card.classList.remove("hidden");
-    $("#unidList").innerHTML = d.items.length
-      ? `<div class="muted small" style="margin-bottom:8px">Jellyfin has these in its library but couldn't match them to an online metadata source - usually a folder name it doesn't recognize (missing year, odd punctuation, a release-group tag in the way, …). Auto-suggesting a better name is planned for later - for now, rename by hand.</div>
-        <div class="filelist">${d.items.map((it) => `<div class="fitem">
-          <span class="ficon">${it.type === "Movie" ? "🎬" : "📁"}</span>
-          <span class="fname">${esc(it.name)}<div class="muted small">${esc(it.path)}</div></span><span class="spacer"></span>
-          <button class="link" data-urename="${esc(it.path)}">rename</button>
-          <button class="link" data-ushow="${esc(it.path)}">show in files</button></div>`).join("")}</div>`
-      : '<div class="muted small">Nothing unidentified right now.</div>';
-    $$("#unidList [data-urename]").forEach((b) => (b.onclick = () => renameFile(b.dataset.urename)));
-    $$("#unidList [data-ushow]").forEach((b) => (b.onclick = () => load(dirName(b.dataset.ushow))));
   }
   $("#bgo").onclick = () => load($("#bpath").value || "/srv");
   $("#bpath").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); load($("#bpath").value || "/srv"); } });
@@ -1381,8 +1409,65 @@ views.browse = async () => {
     updateToolbar();
   }
   loadRoots();
-  loadUnidentified();
   await load(browseState.path);
+};
+
+// ---------------------------------------------------------------- housekeeping
+views.housekeeping = async () => {
+  main.innerHTML = `
+  <div class="card" id="unidCard"><h2>Unidentified by Jellyfin</h2><div id="unidList" class="muted">Loading…</div></div>
+  <div class="card"><div class="row"><h2 style="flex:1">Empty folders</h2><button type="button" id="edscan">Scan now</button></div>
+    <div class="help" style="margin-top:6px">Folders left over after moving or deleting the last file out of them - anywhere under a configured library folder. A folder empty only because its subfolders are already empty counts too.</div>
+    <div id="edList" class="muted" style="margin-top:10px">Click "Scan now".</div></div>`;
+
+  function showInFiles(path) {
+    browseState.path = dirName(path);
+    location.hash = "#browse";
+  }
+
+  async function renameFromHere(path) {
+    const name = prompt("New name:", fileName(path));
+    if (!name || name === fileName(path)) return;
+    if (await act(() => api("/api/files/rename", { method: "POST", body: { path, new_name: name } }), "Renamed")) loadUnidentified();
+  }
+
+  async function loadUnidentified() {
+    let d;
+    try { d = await api("/api/unidentified"); } catch (e) { $("#unidList").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+    if (!d.has_jellyfin_key) {
+      $("#unidList").innerHTML = '<div class="muted small">Add a Jellyfin API key in <a href="#settings">Settings</a> to check for these.</div>';
+      return;
+    }
+    $("#unidList").innerHTML = d.items.length
+      ? `<div class="muted small" style="margin-bottom:8px">Jellyfin has these in its library but couldn't match them to an online metadata source - usually a folder name it doesn't recognize (missing year, odd punctuation, a release-group tag in the way, …). Auto-suggesting a better name is planned for later - for now, rename by hand.</div>
+        <div class="filelist">${d.items.map((it) => `<div class="fitem">
+          <span class="ficon">${it.type === "Movie" ? "🎬" : "📁"}</span>
+          <span class="fname">${esc(it.name)}<div class="muted small">${esc(it.path)}</div></span><span class="spacer"></span>
+          <button class="link" data-urename="${esc(it.path)}">rename</button>
+          <button class="link" data-ushow="${esc(it.path)}">show in files</button></div>`).join("")}</div>`
+      : '<div class="muted small">Nothing unidentified right now.</div>';
+    $$("#unidList [data-urename]").forEach((b) => (b.onclick = () => renameFromHere(b.dataset.urename)));
+    $$("#unidList [data-ushow]").forEach((b) => (b.onclick = () => showInFiles(b.dataset.ushow)));
+  }
+
+  async function loadEmptyDirs() {
+    $("#edList").innerHTML = "Scanning…";
+    let d;
+    try { d = await api("/api/empty-dirs"); } catch (e) { $("#edList").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+    $("#edList").innerHTML = d.dirs.length
+      ? `<div class="filelist">${d.dirs.map((p) => `<div class="fitem">
+          <span class="ficon">📁</span><span class="fname">${esc(p)}</span><span class="spacer"></span>
+          <button class="link" data-edshow="${esc(p)}">show in files</button>
+          <button class="link danger" data-eddel="${esc(p)}">delete</button></div>`).join("")}</div>`
+      : '<div class="muted small">None found.</div>';
+    $$("#edList [data-edshow]").forEach((b) => (b.onclick = () => showInFiles(b.dataset.edshow)));
+    $$("#edList [data-eddel]").forEach((b) => (b.onclick = async () => {
+      if (!confirm(`Permanently delete "${b.dataset.eddel}"? This can't be undone.`)) return;
+      if (await act(() => api(`/api/files?path=${encodeURIComponent(b.dataset.eddel)}`, { method: "DELETE" }), "Deleted")) loadEmptyDirs();
+    }));
+  }
+  $("#edscan").onclick = loadEmptyDirs;
+  loadUnidentified();
 };
 
 // ---------------------------------------------------------------- settings

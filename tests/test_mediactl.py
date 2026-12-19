@@ -3501,12 +3501,122 @@ def test_file_move_rejects_existing_destination(web_client, tmp_path, monkeypatc
     assert r.status_code == 400
 
 
+def test_files_move_batch_moves_each_file_sequentially(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    dest = tmp_path / "dest"; dest.mkdir()
+    files = []
+    for i in range(3):
+        f = tmp_path / f"a{i}.txt"; f.write_text("x")
+        files.append(str(f))
+
+    r = client.post("/api/files/move-batch", json={"paths": files, "dest_dir": str(dest)})
+    assert r.status_code == 200
+    job_ids = r.json()["job_ids"]
+    assert len(job_ids) == 3
+
+    jobs = _wait_for_resolve_jobs(client, job_ids)
+    assert all(j["status"] == "done" for j in jobs)
+    for f in files:
+        assert not os.path.exists(f)
+        assert (dest / os.path.basename(f)).exists()
+
+    status = client.get(f"/api/files/move-jobs?ids={','.join(map(str, job_ids))}").json()
+    assert {j["status"] for j in status["jobs"]} == {"done"}
+
+
+def test_files_move_batch_one_bad_file_does_not_block_the_rest(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    dest = tmp_path / "dest"; dest.mkdir()
+    good = tmp_path / "good.txt"; good.write_text("x")
+    missing = tmp_path / "missing.txt"  # never created - this one should fail, not the other
+
+    r = client.post("/api/files/move-batch", json={"paths": [str(good), str(missing)], "dest_dir": str(dest)})
+    job_ids = r.json()["job_ids"]
+    jobs = _wait_for_resolve_jobs(client, job_ids)
+    statuses = {j["id"]: j["status"] for j in jobs}
+    assert statuses[job_ids[0]] == "done" and (dest / "good.txt").exists()
+    assert statuses[job_ids[1]] == "failed"
+
+
+def test_files_move_batch_requires_admin(viewer_client, tmp_path):
+    client, _web, _env = viewer_client
+    client.post("/api/login", json={"password": "viewerpw123"})
+    r = client.post("/api/files/move-batch", json={"paths": [str(tmp_path / "x")], "dest_dir": str(tmp_path)})
+    assert r.status_code == 403
+
+
+def test_resolve_job_summary_excludes_file_move_jobs(web_client, tmp_path, monkeypatch):
+    """file_move jobs (Files view bulk move) have their own progress UI there - they shouldn't
+    show up as confusing, group-less entries on the Duplicates page."""
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    dest = tmp_path / "dest"; dest.mkdir()
+    f = tmp_path / "a.txt"; f.write_text("x")
+
+    r = client.post("/api/files/move-batch", json={"paths": [str(f)], "dest_dir": str(dest)})
+    job_ids = r.json()["job_ids"]
+    _wait_for_resolve_jobs(client, job_ids)
+
+    summary = client.get("/api/duplicates/resolve-jobs").json()
+    assert not summary["active"] and not summary["recent_failures"] and not summary["recent_canceled"]
+
+
 def test_files_protect_nyabox_app_data(web_client):
     client, _web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})
     assert client.delete("/api/files?path=/srv/nyabox/mediactl/mediactl.db").status_code == 400
     r = client.post("/api/files/rename", json={"path": "/srv/nyabox/jellyfin/config", "new_name": "x"})
     assert r.status_code == 400
+
+
+def test_find_empty_dirs_flags_truly_empty_and_nested_empty_folders(tmp_path):
+    from mediactl import scanner
+    root = tmp_path / "media"
+    (root / "Show" / "Season 1").mkdir(parents=True)  # empty two levels deep
+    (root / "Show2").mkdir()
+    (root / "Show2" / "ep01.mkv").write_text("x")  # not empty - has a real file
+    (root / "Empty").mkdir()  # directly empty
+
+    found = scanner.find_empty_dirs([str(root)])
+    assert str(root / "Show" / "Season 1") in found
+    assert str(root / "Show") in found  # empty only because its one child is empty
+    assert str(root / "Show2") not in found
+    assert str(root / "Empty") in found
+    assert str(root) not in found  # the library root itself is never flagged
+
+
+def test_find_empty_dirs_ignores_hidden_and_recycle_dirs(tmp_path):
+    from mediactl import scanner
+    root = tmp_path / "media"
+    (root / "Show" / ".mediactl-trash").mkdir(parents=True)
+    (root / "Show" / "#recycle").mkdir()
+
+    found = scanner.find_empty_dirs([str(root)])
+    assert str(root / "Show") in found  # only hidden/recycle junk left - still counts as empty
+    assert str(root / "Show" / ".mediactl-trash") not in found  # but never flagged itself
+    assert str(root / "Show" / "#recycle") not in found
+
+
+def test_find_empty_dirs_skips_a_root_that_does_not_exist(tmp_path):
+    from mediactl import scanner
+    assert scanner.find_empty_dirs([str(tmp_path / "nope")]) == []
+
+
+def test_empty_dirs_endpoint_uses_configured_library_roots(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.ex("INSERT INTO settings(key,value) VALUES('library_roots', ?)", (f'["{tmp_path}"]',))
+    (tmp_path / "Empty").mkdir()
+
+    r = client.get("/api/empty-dirs")
+    assert r.status_code == 200
+    assert str(tmp_path / "Empty") in r.json()["dirs"]
 
 
 def test_share_export_path_is_not_protected(web_client):

@@ -24,7 +24,8 @@ from .clients import Jellyfin, QBit, ServiceError
 from .dedup import busy_paths, group_signature, quality_score, recommend_best, under_excluded_dir
 from .encoder import EncodeError, move_to_trash, restore_from_trash
 from .subtitles import merge_missing_subtitles, relocate_subtitles
-from .scanner import is_already_efficient, is_candidate, iter_videos, queue_paths, savings_ratio, upsert_file
+from .scanner import (find_empty_dirs, is_already_efficient, is_candidate, iter_videos, queue_paths,
+                      savings_ratio, upsert_file)
 
 logsetup.configure()
 log = logging.getLogger("mediactl.web")
@@ -887,6 +888,32 @@ def _move_stray(path: str, home_dir: str, job_id: int | None = None, cancel_chec
     db.ex("DELETE FROM stray_files WHERE path=?", (path,))
 
 
+def _move_file_to_dir(path: str, dest_dir: str, job_id: int | None = None, cancel_check=None) -> None:
+    """Moves one file or folder into dest_dir, preserving its name - the same move the Files
+    view's single-item 'move' button does inline, just queued and run sequentially instead (see
+    POST /api/files/move-batch): picking several files there moves them one at a time in the
+    background rather than all at once competing for the same disk I/O, or blocking the request
+    (and getting abandoned if the tab closes) until every one of them is done."""
+    if path in busy_paths():
+        raise ValueError(f"{os.path.basename(path)} is queued or encoding right now - try again once that's done")
+    p = _check_mutable(path)
+    dest_dir = _check_mutable(dest_dir)
+    if not os.path.exists(p):
+        raise ValueError(f"{os.path.basename(p)} no longer exists")
+    dest = os.path.join(dest_dir, os.path.basename(p))
+    if os.path.normpath(dest_dir) == os.path.dirname(os.path.normpath(p)):
+        raise ValueError(f"{os.path.basename(p)} is already in that folder")
+    if os.path.exists(dest):
+        raise ValueError(f"{os.path.basename(p)} already exists at the destination")
+    if cancel_check and cancel_check():
+        raise ResolveCanceled()
+    os.makedirs(dest_dir, exist_ok=True)
+    _set_resolve_step(job_id, f"moving {os.path.basename(p)}")
+    shutil.move(p, dest)
+    if os.path.isfile(dest):
+        db.ex("UPDATE files SET path=? WHERE path=?", (dest, p))
+
+
 def _enqueue_resolve(kind: str, payload: dict) -> int:
     return db.ex("INSERT INTO resolve_jobs(kind, payload, status, created) VALUES(?,?,'queued',?)",
                  (kind, json.dumps(payload), time.time()))
@@ -903,6 +930,8 @@ def _run_resolve_job(job: dict) -> None:
                         job_id=job["id"], cancel_check=cancel_check)
     elif job["kind"] == "stray":
         _move_stray(payload["path"], payload["home_dir"], job_id=job["id"], cancel_check=cancel_check)
+    elif job["kind"] == "file_move":
+        _move_file_to_dir(payload["path"], payload["dest_dir"], job_id=job["id"], cancel_check=cancel_check)
     else:
         raise ValueError(f"unknown resolve job kind {job['kind']!r}")
 
@@ -963,18 +992,22 @@ def resolve_job_summary():
     listed here until explicitly dismissed (DELETE /api/duplicates/resolve-jobs/{id}) - the
     group/stray a failed or canceled job was about is untouched (a cancellation actively reverts
     anything it had already done), so it's still sitting there to retry."""
-    active_rows = db.q("SELECT * FROM resolve_jobs WHERE status IN ('queued','running','canceling') ORDER BY id")
+    # file_move (see POST /api/files/move-batch) is a plain Files-view bulk move, not a duplicate
+    # resolution - it has its own progress UI there, so it's excluded here rather than showing up
+    # as a confusing, group-less entry on this page.
+    active_rows = db.q("SELECT * FROM resolve_jobs WHERE status IN ('queued','running','canceling') "
+                       "AND kind != 'file_move' ORDER BY id")
     active = []
     for j in active_rows:
         payload = json.loads(j["payload"])
         active.append({"id": j["id"], "kind": j["kind"], "status": j["status"], "step": j["step"],
                         "group_id": payload.get("group_id"), "path": _resolve_job_subject(j)})
     recent_failures = db.q("SELECT id, kind, payload, message, finished FROM resolve_jobs "
-                            "WHERE status='failed' ORDER BY id DESC LIMIT 10")
+                            "WHERE status='failed' AND kind != 'file_move' ORDER BY id DESC LIMIT 10")
     for f in recent_failures:
         f["path"] = _resolve_job_subject(f)
     recent_canceled = db.q("SELECT id, kind, payload, message, finished FROM resolve_jobs "
-                            "WHERE status='canceled' ORDER BY id DESC LIMIT 10")
+                            "WHERE status='canceled' AND kind != 'file_move' ORDER BY id DESC LIMIT 10")
     for c in recent_canceled:
         c["path"] = _resolve_job_subject(c)
         c["group_id"] = json.loads(c["payload"]).get("group_id")
@@ -1917,12 +1950,53 @@ def file_move(req: FileMove):
     return {"ok": True, "path": dest}
 
 
+class FilesMoveBatch(BaseModel):
+    paths: list[str]
+    dest_dir: str
+
+
+@app.post("/api/files/move-batch", dependencies=[Depends(require_admin)])
+def files_move_batch(req: FilesMoveBatch):
+    """Queues one 'file_move' resolve job per path (see _move_file_to_dir/_run_resolve_job) - the
+    Files view's bulk 'move selected' action. One job per file rather than one job for the whole
+    batch so a single bad file (already exists at the destination, got deleted meanwhile, ...)
+    only fails that one entry instead of the rest; the dashboard polls GET /api/files/move-jobs
+    with the returned ids for a progress bar."""
+    dest_dir = _check_mutable(req.dest_dir)
+    if not req.paths:
+        raise HTTPException(400, "pick at least one file")
+    job_ids = [_enqueue_resolve("file_move", {"path": p, "dest_dir": dest_dir}) for p in req.paths]
+    return {"job_ids": job_ids}
+
+
+@app.get("/api/files/move-jobs", dependencies=[Depends(require_admin)])
+def files_move_jobs(ids: str):
+    """Status of exactly the job ids a previous move-batch call returned - everything the Files
+    view's progress bar needs (how many of the batch are done, which one's running right now)."""
+    try:
+        id_list = [int(x) for x in ids.split(",") if x.strip()]
+    except ValueError as e:
+        raise HTTPException(400, "ids must be a comma-separated list of job ids") from e
+    if not id_list:
+        return {"jobs": []}
+    rows = db.q(f"SELECT id, status, step, message FROM resolve_jobs WHERE id IN ({','.join('?' * len(id_list))})",
+               id_list)
+    return {"jobs": rows}
+
+
 @app.get("/api/unidentified", dependencies=[Depends(auth)])
 def unidentified():
     s = db.get_settings()
     if not s["jellyfin_api_key"]:
         return {"items": [], "has_jellyfin_key": False}
     return {"items": jellyfin.unidentified(s["jellyfin_api_key"]), "has_jellyfin_key": True}
+
+
+@app.get("/api/empty-dirs", dependencies=[Depends(auth)])
+def empty_dirs():
+    """Run on demand (a button, not a background schedule) - just a directory-structure walk, no
+    file probing, so it's fast enough to do synchronously even for a large library."""
+    return {"dirs": find_empty_dirs(db.get_settings()["library_roots"])}
 
 
 @app.get("/api/settings")
