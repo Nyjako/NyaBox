@@ -24,6 +24,7 @@ slower cadence and must never block encoding or the regular scan.
 """
 from __future__ import annotations
 
+import concurrent.futures as cf
 import hashlib
 import logging
 import os
@@ -538,8 +539,33 @@ def _fingerprint_candidates(fingerprints: dict[int, int]) -> list[tuple[int, int
     return sorted(candidates)
 
 
-_YIELD_CHECK_INTERVAL = 20  # how many fingerprints/pairs between each should_yield() check - cheap
-# enough to call often, but a DB query per single item would add up over thousands of them
+def _parallel_workers() -> int:
+    """How many ffmpeg comparisons/fingerprints to run at once. One less than all cores - this is
+    CPU-bound subprocess work (SSIM/frame decode), so a scan that used to run single-threaded for
+    a full day can now use the rest of the machine, while still leaving a core free for whatever
+    else is running (the dashboard itself, an active encode)."""
+    return max(1, (os.cpu_count() or 4) - 1)
+
+
+def _parallel_map(fn: Callable, items: list, workers: int,
+                   should_yield: Callable[[], bool] | None = None) -> tuple[list, bool]:
+    """Runs fn(*item) for each item in `items` on a thread pool (CPU-bound subprocess calls, which
+    release the GIL while ffmpeg itself is running, so threads - not processes - already get real
+    parallelism here with none of multiprocessing's pickling/startup overhead). should_yield() is
+    checked once per batch of `workers` items rather than per item - a thread pool already has a
+    batch's worth in flight together, so that's the natural (and only meaningful) place to stop
+    submitting more. Returns (results in the same order as `items`, whether it stopped early) -
+    results past the stop point are omitted, same as a sequential loop breaking early would."""
+    results = []
+    yielded = False
+    with cf.ThreadPoolExecutor(max_workers=min(workers, len(items)) or 1) as ex:
+        for start in range(0, len(items), workers):
+            if should_yield and should_yield():
+                yielded = True
+                break
+            batch = items[start:start + workers]
+            results.extend(ex.map(lambda item: fn(*item), batch))
+    return results, yielded
 
 
 def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMILARITY_THRESHOLD,
@@ -569,14 +595,13 @@ def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMIL
     if pairs is None:
         pairs = [(a, b) for a in range(n) for b in range(a + 1, n)]
 
-    yielded = False
+    def compare(a: int, b: int) -> float | None:
+        return frame_similarity(cluster[a]["path"], cluster[a]["duration"],
+                                 cluster[b]["path"], cluster[b]["duration"], threshold=threshold)
+
+    scores_list, yielded = _parallel_map(compare, pairs, _parallel_workers(), should_yield)
     scores: dict[tuple[int, int], float] = {}
-    for i, (a, b) in enumerate(pairs):
-        if should_yield and i % _YIELD_CHECK_INTERVAL == 0 and should_yield():
-            yielded = True
-            break
-        s = frame_similarity(cluster[a]["path"], cluster[a]["duration"], cluster[b]["path"], cluster[b]["duration"],
-                              threshold=threshold)
+    for (a, b), s in zip(pairs, scores_list):
         if on_pair:
             on_pair()
         if s is None:
@@ -619,17 +644,25 @@ def _match_cluster_visually_large(cluster: list[dict], threshold: float,
     files.phash regardless of where this stops, so nothing already done here is wasted on the next
     attempt."""
     fingerprints: dict[int, int] = {}
+    to_compute: list[tuple[int, dict]] = []
     for i, f in enumerate(cluster):
-        if should_yield and i % _YIELD_CHECK_INTERVAL == 0 and should_yield():
-            return 0, True
         fp = int(f["phash"], 16) if f.get("phash") else None
-        if fp is None:
-            fp = file_fingerprint(f["path"], f["duration"])
-            if fp is not None:
-                db.ex("UPDATE files SET phash=? WHERE path=?", (f"{fp:0{_FINGERPRINT_BITS // 4}x}", f["path"]))
         if fp is not None:
             fingerprints[i] = fp
+            on_pair()
+        else:
+            to_compute.append((i, f))
+
+    items = [(f["path"], f["duration"]) for _, f in to_compute]
+    computed, yielded = _parallel_map(file_fingerprint, items, _parallel_workers(), should_yield)
+    # computed only covers however many batches ran before a yield - zip just stops there too.
+    for (i, f), fp in zip(to_compute, computed):
+        if fp is not None:
+            fingerprints[i] = fp
+            db.ex("UPDATE files SET phash=? WHERE path=?", (f"{fp:0{_FINGERPRINT_BITS // 4}x}", f["path"]))
         on_pair()
+    if yielded:
+        return 0, True
     candidates = _fingerprint_candidates(fingerprints)
     bump_total(len(candidates))
     return _match_cluster_visually(cluster, threshold=threshold, on_pair=on_pair, pairs=candidates,

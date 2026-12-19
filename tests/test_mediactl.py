@@ -2046,6 +2046,31 @@ def test_find_visual_duplicates_matches_unnamed_reencodes(env):
     assert members == {str(a), str(b)}
 
 
+def test_find_visual_duplicates_runs_comparisons_in_parallel_and_still_groups_correctly(env):
+    """Regression test for the ThreadPoolExecutor rewrite of _match_cluster_visually (see
+    _parallel_map): two unrelated reencode pairs in the same duration cluster means several real
+    ffmpeg SSIM comparisons running at once - this checks the parallel dispatch still lines up each
+    score with the right pair (zip(pairs, scores_list)) and finds both groups, not a merged or
+    missing one."""
+    from mediactl import db, dedup
+    a1 = env / "showA_1.mkv"
+    _make(a1, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    a2 = env / "showA_2.mkv"
+    _make(a2, ["-i", str(a1), "-vf", "scale=640:480", "-r", "30", "-c:v", "libx264", "-crf", "30"])
+    b1 = env / "showB_1.mkv"
+    _make(b1, ["-f", "lavfi", "-i", "testsrc=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-crf", "5"])
+    b2 = env / "showB_2.mkv"
+    _make(b2, ["-i", str(b1), "-vf", "scale=640:480", "-r", "30", "-c:v", "libx264", "-crf", "30"])
+    for p in (a1, a2, b1, b2):
+        db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,?,2.0)", (str(p), str(env), p.stat().st_size))
+
+    assert dedup.find_visual_duplicates() == 2
+    groups = db.q("SELECT id FROM dup_groups WHERE kind='visual'")
+    member_sets = [{r["path"] for r in db.q("SELECT path FROM dup_members WHERE group_id=?", (g["id"],))} for g in groups]
+    assert {str(a1), str(a2)} in member_sets
+    assert {str(b1), str(b2)} in member_sets
+
+
 def test_find_visual_duplicates_respects_exclude(env):
     from mediactl import db, dedup
     a = env / "a.mkv"; a.write_bytes(b"a")
@@ -2202,19 +2227,20 @@ def test_find_visual_duplicates_yield_check_is_throttled(env, monkeypatch):
     yield_calls = []
     monkeypatch.setattr(dedup, "file_fingerprint", lambda path, duration: (fp_calls.append(path), None)[1])
     monkeypatch.setattr(dedup, "_MAX_VISUAL_CLUSTER", 5)
+    monkeypatch.setattr(dedup, "_parallel_workers", lambda: 5)  # deterministic batch size for this test
     for i in range(25):
         p = env / f"clip{i}.mkv"; p.write_bytes(b"x")
         db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,1,100.0)", (str(p), str(env)))
 
     def should_yield():
         yield_calls.append(1)
-        return len(yield_calls) > 1  # false on the first check (i=0), true on the second (i=20)
+        return len(yield_calls) > 1  # false on the first check (batch 1), true on the second (batch 2)
 
     yield_state = {"yielded": False}
     dedup.find_visual_duplicates(should_yield=should_yield, yield_state=yield_state)
     assert yield_state["yielded"] is True
-    assert len(fp_calls) == dedup._YIELD_CHECK_INTERVAL  # files 0..19 - stopped right at file 20
-    assert len(yield_calls) == 2  # not checked on every single file
+    assert len(fp_calls) == 5  # one batch's worth (files 0..4) - stopped right before the second batch
+    assert len(yield_calls) == 2  # not checked on every single file, just once per batch
 
 
 def test_run_dedup_scan_resume_preserves_visual_groups_but_not_others(env):
