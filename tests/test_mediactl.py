@@ -1144,6 +1144,56 @@ def test_browse_404s_on_a_file(web_client, tmp_path, monkeypatch):
     assert r.status_code == 404
 
 
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+def test_browse_check_reports_a_candidate_as_worth_encoding(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"min_size_mb": 0, "min_saving_pct": 1})
+    src = tmp_path / "ep01.mkv"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264"])
+
+    r = client.post("/api/browse/check", json={"paths": [str(src)]})
+    assert r.status_code == 200
+    (result,) = r.json()["results"]
+    assert result["codec"] == "h264" and result["worth_encoding"] is True and result["reason"] is None
+
+    # the probe upserts a files row, so the path is now queueable via the regular /api/queue
+    q = client.post("/api/queue", json={"paths": [str(src)]})
+    assert q.status_code == 200 and q.json()["added"] == 1
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+def test_browse_check_reports_an_already_efficient_codec_with_a_reason(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"min_size_mb": 0, "skip_codecs": ["hevc", "av1"]})
+    src = tmp_path / "ep01.mkv"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx265"])
+
+    (result,) = client.post("/api/browse/check", json={"paths": [str(src)]}).json()["results"]
+    assert result["worth_encoding"] is False and "hevc" in result["reason"]
+
+
+def test_browse_check_rejects_a_non_video_extension(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    f = tmp_path / "notes.txt"
+    f.write_text("x")
+
+    (result,) = client.post("/api/browse/check", json={"paths": [str(f)]}).json()["results"]
+    assert result["worth_encoding"] is False and "extension" in result["error"]
+
+
+def test_browse_check_requires_admin(viewer_client, tmp_path):
+    client, web, _env = viewer_client
+    client.post("/api/login", json={"password": "viewerpw123"})
+    r = client.post("/api/browse/check", json={"paths": [str(tmp_path / "x.mkv")]})
+    assert r.status_code == 403
+
+
 def test_smb_share_with_subfolder_connects_to_top_share_only(monkeypatch):
     # smbclient has no share literally named "Videos/Anime" (NT_STATUS_BAD_NETWORK_NAME) - connect
     # to the real share ("Videos") and -D into the subfolder instead.

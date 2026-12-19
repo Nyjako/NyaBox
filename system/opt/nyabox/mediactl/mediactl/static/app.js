@@ -1249,8 +1249,44 @@ views.browse = async () => {
     </div>
     <div id="bcrumbs" class="muted small row" style="margin-top:10px"></div>
   </div>
+  <div class="card row" id="bencode" style="display:none">
+    <span id="bcount" class="muted small"></span><span class="spacer"></span>
+    <button type="button" id="bcheck">Check if worth encoding</button>
+    <button type="button" class="primary" id="bqueue">Add to encode queue</button>
+  </div>
   <div class="card"><div id="blist" class="filelist"></div></div>`;
   folderInput($("#bpath"));
+  const selected = new Set();
+
+  function updateToolbar() {
+    $("#bencode").style.display = selected.size ? "flex" : "none";
+    $("#bcount").textContent = `${selected.size} file(s) selected`;
+  }
+  $("#bcheck").onclick = async () => {
+    const paths = [...selected];
+    const r = await act(() => api("/api/browse/check", { method: "POST", body: { paths } }));
+    if (!r) return;
+    for (const res of r.results) {
+      const el = $(`[data-verdict="${CSS.escape(res.path)}"]`);
+      if (!el) continue;
+      el.innerHTML = res.error ? `<span class="pill bad" title="${esc(res.error)}">error</span>`
+        : res.worth_encoding ? `<span class="pill ok">worth encoding</span>`
+        : `<span class="pill" title="${esc(res.reason || "")}">${esc(res.reason || "not worth it")}</span>`;
+    }
+  };
+  $("#bqueue").onclick = async () => {
+    const paths = [...selected];
+    const checked = await act(() => api("/api/browse/check", { method: "POST", body: { paths } }));
+    if (!checked) return;
+    const ok = checked.results.filter((r) => !r.error).map((r) => r.path);
+    const bad = checked.results.length - ok.length;
+    const r = await act(() => api("/api/queue", { method: "POST", body: { paths: ok } }));
+    if (r) {
+      toast(`${r.added} queued${bad ? `, ${bad} skipped (not a readable video file)` : ""}`, !!bad && !r.added);
+      selected.clear();
+      load(browseState.path);
+    }
+  };
 
   async function renameFile(path) {
     const name = prompt("New name:", fileName(path));
@@ -1324,15 +1360,25 @@ views.browse = async () => {
     $("#bcrumbs").innerHTML = `<span class="crumbs">/ ${crumbs.join(" / ")}</span>`;
     $$("#bcrumbs a").forEach((a) => (a.onclick = (e) => { e.preventDefault(); load(a.dataset.p); }));
     $("#blist").innerHTML = d.entries.length ? d.entries.map((e) => { const full = d.path + "/" + e.name; return `<div class="fitem${e.dir ? " fdir" : ""}" ${e.dir ? `data-dir="${esc(full)}"` : ""}>
-      <span class="ficon">${fileIcon(e.name, e.dir)}</span><span class="fname">${esc(e.name)}</span><span class="spacer"></span>
+      ${e.dir ? "" : `<input type="checkbox" data-pick="${esc(full)}" ${selected.has(full) ? "checked" : ""}>`}
+      <span class="ficon">${fileIcon(e.name, e.dir)}</span><span class="fname">${esc(e.name)}</span>
+      ${e.dir ? "" : `<span data-verdict="${esc(full)}"></span>`}<span class="spacer"></span>
       <button class="link" data-rename="${esc(full)}">rename</button>
       <button class="link" data-move="${esc(full)}">move</button>
       <button class="link danger" data-fdel="${esc(full)}">delete</button></div>`; }).join("")
       : `<div class="empty">Empty folder.</div>`;
     $$("#blist [data-dir]").forEach((el) => (el.onclick = () => load(el.dataset.dir)));
+    $$("#blist [data-pick]").forEach((cb) => {
+      cb.onclick = (e) => e.stopPropagation();
+      cb.onchange = (e) => {
+        e.target.checked ? selected.add(cb.dataset.pick) : selected.delete(cb.dataset.pick);
+        updateToolbar();
+      };
+    });
     $$("#blist [data-rename]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); renameFile(b.dataset.rename); }));
     $$("#blist [data-move]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); moveFile(b.dataset.move); }));
     $$("#blist [data-fdel]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); deleteFile(b.dataset.fdel); }));
+    updateToolbar();
   }
   loadRoots();
   loadUnidentified();

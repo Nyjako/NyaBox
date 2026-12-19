@@ -1806,6 +1806,63 @@ def browse(path: str = "/srv"):
     return {"path": p, "entries": entries}
 
 
+def _encode_verdict(row: dict, settings: dict) -> dict:
+    """Same checks as scanner.is_candidate(), but with a reason attached - for the Files view's
+    manual "check if worth encoding" button, where a bare yes/no isn't enough to explain why."""
+    if row.get("error"):
+        return {"worth_encoding": False, "reason": row["error"]}
+    if not row.get("codec"):
+        return {"worth_encoding": False, "reason": "not a readable video file"}
+    if row["codec"] in settings["skip_codecs"]:
+        return {"worth_encoding": False, "reason": f"already {row['codec']}"}
+    if (row.get("size") or 0) < settings["min_size_mb"] * 1024 * 1024:
+        return {"worth_encoding": False, "reason": "smaller than the configured minimum size"}
+    if row.get("note"):
+        return {"worth_encoding": False, "reason": row["note"]}
+    if is_already_efficient(row, settings):
+        return {"worth_encoding": False, "reason": "already efficient for its resolution/frame rate"}
+    return {"worth_encoding": True, "reason": None}
+
+
+class BrowseCheckReq(BaseModel):
+    paths: list[str]
+
+
+@app.post("/api/browse/check", dependencies=[Depends(require_admin)])
+def browse_check(req: BrowseCheckReq):
+    """Probes one or more files picked in the Files view (regardless of whether they're under a
+    configured library root) and reports whether each looks worth encoding - the manual
+    alternative to waiting for/relying on the regular library scan. Probing also upserts the
+    `files` row, same as a scan would, so these paths become queueable via the existing
+    /api/queue right after (it already accepts any known path, candidate or not)."""
+    settings = db.get_settings()
+    exts = {e.lower() for e in settings["video_exts"]}
+    out = []
+    for raw in req.paths:
+        p = _check_dir(raw)
+        if os.path.splitext(p)[1].lower() not in exts:
+            out.append({"path": p, "error": "not a recognized video extension", "worth_encoding": False})
+            continue
+        try:
+            st = os.stat(p)
+        except OSError as e:
+            out.append({"path": p, "error": str(e), "worth_encoding": False})
+            continue
+        if not os.path.isfile(p):
+            out.append({"path": p, "error": "not a file", "worth_encoding": False})
+            continue
+        known = db.q1("SELECT * FROM files WHERE path=?", (p,))
+        if known and known["size"] == st.st_size and abs((known["mtime"] or 0) - st.st_mtime) < 1:
+            row = known
+        else:
+            root = next((r for r in settings["library_roots"]
+                         if p == r.rstrip("/") or p.startswith(r.rstrip("/") + "/")), os.path.dirname(p))
+            row = upsert_file(p, root, st)
+        out.append({"path": p, "codec": row.get("codec"), "width": row.get("width"), "height": row.get("height"),
+                    "bitrate": row.get("bitrate"), "size": row.get("size"), **_encode_verdict(row, settings)})
+    return {"results": out}
+
+
 @app.delete("/api/files", dependencies=[Depends(require_admin)])
 def file_delete(path: str):
     p = _check_mutable(path)
