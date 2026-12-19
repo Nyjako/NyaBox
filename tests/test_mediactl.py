@@ -1151,6 +1151,33 @@ def test_browse_lists_dirs_and_files(web_client, tmp_path, monkeypatch):
     assert not any(name.startswith(".") for name, _ in entries)
 
 
+def test_browse_includes_file_size_and_mtime_but_not_for_folders(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    (tmp_path / "Shows").mkdir()
+    (tmp_path / "movie.mkv").write_bytes(b"x" * 1234)
+
+    entries = {e["name"]: e for e in client.get(f"/api/browse?path={tmp_path}").json()["entries"]}
+    assert entries["movie.mkv"]["size"] == 1234 and entries["movie.mkv"]["mtime"] is not None
+    assert entries["Shows"]["size"] is None  # folders: see GET /api/browse/size instead
+
+
+def test_browse_size_sums_a_whole_subtree(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    show = tmp_path / "Show"
+    (show / "Season 1").mkdir(parents=True)
+    (show / "ep01.mkv").write_bytes(b"x" * 100)
+    (show / "Season 1" / "ep02.mkv").write_bytes(b"x" * 250)
+    (show / ".mediactl-trash").mkdir()
+    (show / ".mediactl-trash" / "old.mkv").write_bytes(b"x" * 999)  # hidden - not counted
+
+    r = client.get(f"/api/browse/size?path={show}")
+    assert r.status_code == 200 and r.json()["size"] == 350
+
+
 def test_browse_rejects_paths_outside_allowed_roots(web_client):
     client, _web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})

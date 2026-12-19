@@ -1831,12 +1831,43 @@ def browse(path: str = "/srv"):
     if not os.path.isdir(p):
         raise HTTPException(404, "not a folder")
     try:
-        entries = [{"name": e.name, "dir": e.is_dir()} for e in os.scandir(p)
-                   if not e.name.startswith((".", "@", "#"))]
+        entries = []
+        for e in os.scandir(p):
+            if e.name.startswith((".", "@", "#")):
+                continue
+            is_dir = e.is_dir()
+            # A folder's "size" isn't included here - walking every subfolder's whole subtree on
+            # every listing would make browsing a big library slow. See GET /api/browse/size for
+            # that, computed on demand (one folder at a time) instead.
+            try:
+                st = e.stat()
+            except OSError:
+                st = None
+            entries.append({"name": e.name, "dir": is_dir,
+                            "size": None if is_dir else (st.st_size if st else None),
+                            "mtime": st.st_mtime if st else None})
     except OSError as e:
         raise HTTPException(400, str(e)) from e
     entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
     return {"path": p, "entries": entries}
+
+
+@app.get("/api/browse/size", dependencies=[Depends(auth)])
+def browse_size(path: str):
+    """Recursive size of one folder, computed on demand (a button per folder row in the Files
+    view) rather than automatically for every folder on every listing - see browse() above."""
+    p = _check_dir(path)
+    if not os.path.isdir(p):
+        raise HTTPException(400, "not a folder")
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not d.startswith((".", "@")) and d != "#recycle"]
+        for f in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return {"path": p, "size": total}
 
 
 def _encode_verdict(row: dict, settings: dict) -> dict:

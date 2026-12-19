@@ -1247,12 +1247,18 @@ views.browse = async () => {
       <button id="bgo">Go</button>
     </div>
     <div id="bcrumbs" class="muted small row" style="margin-top:10px"></div>
+    <div class="row" style="margin-top:10px">
+      <input id="bsearch" placeholder="Filter this folder…" style="flex:1">
+      <select id="bsort" style="width:auto">
+        <option value="name">Name</option><option value="size">Size</option><option value="mtime">Date</option></select>
+    </div>
   </div>
   <div class="card row" id="bencode" style="display:none">
     <span id="bcount" class="muted small"></span><span class="spacer"></span>
     <button type="button" id="bcheck">Check if worth encoding</button>
     <button type="button" id="bqueue">Add to encode queue</button>
-    <button type="button" class="primary" id="bmove">Move selected…</button>
+    <button type="button" id="bmove">Move selected…</button>
+    <button type="button" class="danger" id="bdelsel">Delete selected</button>
   </div>
   <div class="card hidden" id="bmoveprogress">
     <div class="row"><span id="bmovelabel" class="small"></span><span class="spacer"></span>
@@ -1303,6 +1309,21 @@ views.browse = async () => {
     await trackMoveBatch(r.job_ids);
     load(browseState.path);
   };
+  $("#bdelsel").onclick = async () => {
+    const paths = [...selected];
+    if (!confirm(`Permanently delete ${paths.length} file(s)? This can't be undone.`)) return;
+    let ok = 0;
+    for (const p of paths) {
+      // sequential, same reasoning as the move batch - deletes are usually near-instant, but
+      // still one at a time so a slow one (a big file on a slow NAS) doesn't pile up with others.
+      if (await api(`/api/files?path=${encodeURIComponent(p)}`, { method: "DELETE" }).then(() => true).catch(() => false)) ok++;
+    }
+    toast(`${ok} deleted${ok < paths.length ? `, ${paths.length - ok} failed` : ""}`, ok < paths.length);
+    selected.clear();
+    load(browseState.path);
+  };
+  $("#bsearch").addEventListener("input", renderList);
+  $("#bsort").onchange = renderList;
   let moveBatchIds = [];
   $("#bmovecancel").onclick = async () => {
     if (!moveBatchIds.length) return;
@@ -1376,25 +1397,27 @@ views.browse = async () => {
     $$("#broots [data-root]").forEach((b) => (b.onclick = () => load(b.dataset.root)));
   }
 
-  async function load(path) {
-    let d;
-    try { d = await api(`/api/browse?path=${encodeURIComponent(path)}`); }
-    catch (e) { $("#blist").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
-    browseState.path = d.path;
-    $("#bpath").value = d.path;
-    const parts = d.path.split("/").filter(Boolean);
-    let acc = "";
-    const crumbs = parts.map((p) => { acc += "/" + p; return `<a href="#" data-p="${esc(acc)}">${esc(p)}</a>`; });
-    $("#bcrumbs").innerHTML = `<span class="crumbs">/ ${crumbs.join(" / ")}</span>`;
-    $$("#bcrumbs a").forEach((a) => (a.onclick = (e) => { e.preventDefault(); load(a.dataset.p); }));
-    $("#blist").innerHTML = d.entries.length ? d.entries.map((e) => { const full = d.path + "/" + e.name; return `<div class="fitem${e.dir ? " fdir" : ""}" ${e.dir ? `data-dir="${esc(full)}"` : ""}>
+  let lastEntries = [], lastDirPath = "";
+
+  function renderList() {
+    const q = $("#bsearch").value.trim().toLowerCase();
+    const sort = $("#bsort").value;
+    let entries = q ? lastEntries.filter((e) => e.name.toLowerCase().includes(q)) : lastEntries.slice();
+    const sizeKey = (e) => e.size ?? e.sizeChecked ?? null;  // sizeChecked: filled in once "size" is clicked for a folder
+    const cmp = sort === "size" ? (a, b) => (sizeKey(b) ?? -1) - (sizeKey(a) ?? -1)
+      : sort === "mtime" ? (a, b) => (b.mtime ?? 0) - (a.mtime ?? 0)
+      : (a, b) => a.name.localeCompare(b.name);
+    entries.sort((a, b) => (sort === "name" ? (!!b.dir) - (!!a.dir) : 0) || cmp(a, b));
+    $("#blist").innerHTML = entries.length ? entries.map((e) => { const full = lastDirPath + "/" + e.name; return `<div class="fitem${e.dir ? " fdir" : ""}" ${e.dir ? `data-dir="${esc(full)}"` : ""}>
       ${e.dir ? "" : `<input type="checkbox" data-pick="${esc(full)}" ${selected.has(full) ? "checked" : ""}>`}
       <span class="ficon">${fileIcon(e.name, e.dir)}</span><span class="fname">${esc(e.name)}</span>
+      ${e.dir ? `<span class="muted small" data-fsize="${esc(full)}">${e.sizeChecked ? bytes(e.sizeChecked) : '<button type="button" class="link" data-szbtn="' + esc(full) + '">size</button>'}</span>`
+        : `<span class="muted small">${bytes(e.size)}</span>`}
       ${e.dir ? "" : `<span data-verdict="${esc(full)}"></span>`}<span class="spacer"></span>
       <button class="link" data-rename="${esc(full)}">rename</button>
       <button class="link" data-move="${esc(full)}">move</button>
       <button class="link danger" data-fdel="${esc(full)}">delete</button></div>`; }).join("")
-      : `<div class="empty">Empty folder.</div>`;
+      : `<div class="empty">${q ? "Nothing matches." : "Empty folder."}</div>`;
     $$("#blist [data-dir]").forEach((el) => (el.onclick = () => load(el.dataset.dir)));
     $$("#blist [data-pick]").forEach((cb) => {
       cb.onclick = (e) => e.stopPropagation();
@@ -1403,10 +1426,37 @@ views.browse = async () => {
         updateToolbar();
       };
     });
+    $$("#blist [data-szbtn]").forEach((b) => (b.onclick = async (e) => {
+      e.stopPropagation();
+      const full = b.dataset.szbtn;
+      b.textContent = "…";
+      const r = await api(`/api/browse/size?path=${encodeURIComponent(full)}`).catch(() => null);
+      const entry = lastEntries.find((x) => lastDirPath + "/" + x.name === full);
+      if (entry) entry.sizeChecked = r ? r.size : 0;
+      const cell = $(`[data-fsize="${CSS.escape(full)}"]`);
+      if (cell) cell.textContent = r ? bytes(r.size) : "?";
+    }));
     $$("#blist [data-rename]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); renameFile(b.dataset.rename); }));
     $$("#blist [data-move]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); moveFile(b.dataset.move); }));
     $$("#blist [data-fdel]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); deleteFile(b.dataset.fdel); }));
     updateToolbar();
+  }
+
+  async function load(path) {
+    let d;
+    try { d = await api(`/api/browse?path=${encodeURIComponent(path)}`); }
+    catch (e) { $("#blist").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+    browseState.path = d.path;
+    lastDirPath = d.path;
+    lastEntries = d.entries;
+    $("#bsearch").value = "";
+    $("#bpath").value = d.path;
+    const parts = d.path.split("/").filter(Boolean);
+    let acc = "";
+    const crumbs = parts.map((p) => { acc += "/" + p; return `<a href="#" data-p="${esc(acc)}">${esc(p)}</a>`; });
+    $("#bcrumbs").innerHTML = `<span class="crumbs">/ ${crumbs.join(" / ")}</span>`;
+    $$("#bcrumbs a").forEach((a) => (a.onclick = (e) => { e.preventDefault(); load(a.dataset.p); }));
+    renderList();
   }
   loadRoots();
   await load(browseState.path);
