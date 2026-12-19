@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -21,7 +22,7 @@ from pydantic import BaseModel
 
 from . import db, logs, logsetup, remote, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
-from .dedup import busy_paths, group_signature, quality_score, recommend_best, under_excluded_dir
+from .dedup import FFMPEG, busy_paths, group_signature, quality_score, recommend_best, under_excluded_dir
 from .encoder import EncodeError, move_to_trash, restore_from_trash
 from .subtitles import merge_missing_subtitles, relocate_subtitles
 from .scanner import (find_empty_dirs, is_already_efficient, is_candidate, iter_videos, queue_paths,
@@ -1868,6 +1869,30 @@ def browse_size(path: str):
             except OSError:
                 pass
     return {"path": p, "size": total}
+
+
+@app.get("/api/thumbnail", dependencies=[Depends(auth)])
+def thumbnail(path: str):
+    """One sampled frame from a video, as a small JPEG - lets the Duplicates page show what a
+    visual-match group actually looks like instead of just filenames. Seeks into the file rather
+    than grabbing frame 0 (often a black title card/intro, not representative), 30% in by default
+    - the same point dedup's own frame-similarity check starts sampling from (see dedup.py's
+    _QUICK_FRACTIONS) - or wherever the library scan's own probe already knows the duration."""
+    p = _check_dir(path)
+    if not os.path.isfile(p):
+        raise HTTPException(404, "not found")
+    row = db.q1("SELECT duration FROM files WHERE path=?", (p,))
+    duration = (row or {}).get("duration") or 0
+    seek = duration * 0.3 if duration else 30
+    cmd = [FFMPEG, "-nostdin", "-v", "error", "-ss", f"{seek:.2f}", "-i", p,
+           "-vf", "scale=320:-2", "-vframes", "1", "-f", "image2", "-c:v", "mjpeg", "-"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=20)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        raise HTTPException(502, f"couldn't extract a thumbnail: {e}") from e
+    if out.returncode != 0 or not out.stdout:
+        raise HTTPException(502, "couldn't extract a thumbnail")
+    return Response(content=out.stdout, media_type="image/jpeg")
 
 
 def _encode_verdict(row: dict, settings: dict) -> dict:

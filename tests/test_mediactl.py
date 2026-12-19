@@ -1178,6 +1178,32 @@ def test_browse_size_sums_a_whole_subtree(web_client, tmp_path, monkeypatch):
     assert r.status_code == 200 and r.json()["size"] == 350
 
 
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+def test_thumbnail_returns_a_real_jpeg(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    src = tmp_path / "ep01.mkv"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "3", "-c:v", "libx264"])
+    # a known duration keeps the 30%-in seek inside this short test clip (unknown falls back to a
+    # fixed 30s, well past the end of a 3-second clip)
+    web.db.ex("INSERT INTO files(path, root, size, duration) VALUES(?,?,?,3.0)",
+             (str(src), str(tmp_path), src.stat().st_size))
+
+    r = client.get(f"/api/thumbnail?path={src}")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/jpeg"
+    assert r.content[:2] == b"\xff\xd8"  # JPEG magic bytes
+
+
+def test_thumbnail_404s_on_a_missing_file(web_client, tmp_path, monkeypatch):
+    client, web, *_ = web_client
+    monkeypatch.setattr(web, "BROWSE_ROOTS", (str(tmp_path),))
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.get(f"/api/thumbnail?path={tmp_path}/nope.mkv")
+    assert r.status_code == 404
+
+
 def test_browse_rejects_paths_outside_allowed_roots(web_client):
     client, _web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})
