@@ -314,6 +314,7 @@ check "vsftpd userlist contains only the share user" test "$(cat "$FTP_USERLIST"
 # Regression: vsftpd's own default /etc/pam.d/vsftpd includes `pam_shells.so`, which refuses any
 # account whose shell isn't in /etc/shells - $SHARE_USER's nologin shell isn't, so every FTP
 # login would fail with "530 Login incorrect" regardless of password unless this line is dropped.
+# shellcheck disable=SC2016  # single-quoted on purpose: $1 is the nested bash -c's own arg
 check "vsftpd's PAM config does not reject the share user's nologin shell" \
     bash -c '! grep -qE "^[^#]*pam_shells" "$1"' _ "$PAM_VSFTPD"
 check "vsftpd's PAM config still checks the password" grep -q pam_unix.so "$PAM_VSFTPD"
@@ -323,6 +324,7 @@ check "vsftpd's PAM config still checks the password" grep -q pam_unix.so "$PAM_
 # /etc/pam.d/other's unconditional deny. The fix has to land at *that* path too, not just vsftpd.
 check "the same fixed PAM config is also written under vsftpd's real default service name (ftp)" \
     test "$(cat "$PAM_FTP")" = "$(cat "$PAM_VSFTPD")"
+# shellcheck disable=SC2016  # single-quoted on purpose: $1 is the nested bash -c's own arg
 check "vsftpd.conf no longer claims a pam_service_name override that doesn't actually work" \
     bash -c '! grep -q pam_service_name "$1"' _ "$VSFTPD_CONF"
 check "firewall opens ftp to the LAN once enabled" bash -c "'$MS' firewall show 2>/dev/null | grep -q 'tcp dport 21 accept comment \"ftp\"'"
