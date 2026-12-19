@@ -245,6 +245,31 @@ def test_scan_encode_restore(env):
 
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+def test_run_job_does_not_skip_a_manually_queued_already_hevc_file(env):
+    """Regression test: run_job used to bail out with "already hevc" on ANY file already in
+    skip_codecs, even one manually queued on purpose (e.g. from the Files view's "add to encode
+    queue" override, or the Library page's "Already HEVC/AV1" filter) specifically because it's
+    poorly encoded and would still shrink a lot. is_candidate() already keeps a file like that out
+    of auto-queuing - the worker itself should trust a job that got queued anyway and let
+    finalize_job's min_saving_pct check decide from the real result, not assume from the codec
+    name alone."""
+    from mediactl import db, encoder, scanner
+    (env / "show").mkdir()
+    src = env / "show" / "ep01.mkv"
+    _make(src, ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-t", "3", "-c:v", "libx265",
+                "-crf", "5", "-x265-params", "log-level=error"])  # inefficient - re-encoding shrinks it a lot
+    s = db.get_settings()
+    row = scanner.upsert_file(str(src), str(env), src.stat())
+    assert row["codec"] == "hevc" and not scanner.is_candidate(row, s)  # correctly not an auto-candidate
+
+    assert scanner.queue_paths([str(src)]) == 1  # queued anyway - the manual-override path
+    job = db.q1("SELECT * FROM jobs WHERE status='queued'")
+    encoder.run_job(job, s, should_pause=lambda: False)
+    job = db.q1("SELECT * FROM jobs WHERE id=?", (job["id"],))
+    assert job["status"] == "done", job["message"]
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
 def test_verify_rejects_truncated_output(env, tmp_path):
     from mediactl.encoder import EncodeError, verify_output
     from mediactl.probe import probe

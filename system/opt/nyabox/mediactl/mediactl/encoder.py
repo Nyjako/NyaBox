@@ -238,8 +238,12 @@ def run_job(job: dict, settings: dict, should_pause: Callable[[], bool]) -> None
         if not os.path.exists(src):
             raise Skip("file no longer exists")
         info = probe(src)
-        if info["codec"] in settings["skip_codecs"]:
-            raise Skip(f"already {info['codec']}")
+        # No "already skip_codecs" bail-out here on purpose: is_candidate() already keeps a file
+        # like that from being auto-queued in the first place, but a job can still get here from a
+        # deliberate manual override (an already-hevc file re-encoded smaller at a different
+        # quality/preset, say) - the real safety net against a pointless re-encode either way is
+        # finalize_job's own min_saving_pct check just below, which looks at what actually came out
+        # rather than assuming anything from the codec name alone.
         size_before = os.path.getsize(src)
         scratch = Path(settings["scratch_dir"])
         scratch.mkdir(parents=True, exist_ok=True)

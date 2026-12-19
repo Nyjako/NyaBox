@@ -238,9 +238,8 @@ def run_job(api: Api, job: dict, encoder: str = "cpu") -> None:
         api.download_source(jid, src)
         api.heartbeat(jid, 0.0, None, None)  # renew the lease - the download alone can take a while
         info = probe(src)
-        if info["codec"] in job["skip_codecs"]:
-            api.failed(jid, f"already {info['codec']}")
-            return
+        # No "already skip_codecs" bail-out here on purpose - see encoder.py's run_job for why:
+        # the server's own min_saving_pct check on the result is the real safety net, not this.
         cmd = build_command(src, out, info, job, encoder)
 
         def on_progress(pct, speed, eta):
