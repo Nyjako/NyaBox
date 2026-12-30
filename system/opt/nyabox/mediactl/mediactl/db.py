@@ -93,6 +93,19 @@ CREATE TABLE IF NOT EXISTS dup_members (
     PRIMARY KEY (group_id, path)
 );
 CREATE TABLE IF NOT EXISTS dup_ignored (key TEXT PRIMARY KEY, created REAL);
+-- One row per file pair the visual dedup pass has ever scored (see dedup.py's _match_cluster_
+-- visually) - whether or not the pair matched. A duration cluster too large to finish in one
+-- scan attempt (see _MAX_VISUAL_CLUSTER) gets revisited across many yields/resumes and even many
+-- separate weekly scans; without this, every one of those re-examines every pair from scratch,
+-- which for a big enough cluster can mean the slow visual pass effectively never finishes. size_*/
+-- mtime_* and threshold are part of the cache key (not just path) so a changed file, or a changed
+-- dedup_similarity_threshold setting, invalidates only the rows it actually affects.
+CREATE TABLE IF NOT EXISTS dup_pair_scores (
+    path_a TEXT NOT NULL, path_b TEXT NOT NULL,
+    size_a INTEGER, mtime_a REAL, size_b INTEGER, mtime_b REAL,
+    threshold REAL, score REAL NOT NULL, checked REAL,
+    PRIMARY KEY (path_a, path_b)
+);
 CREATE TABLE IF NOT EXISTS resolve_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'queued',   -- queued running canceling done failed canceled
