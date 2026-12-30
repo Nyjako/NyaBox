@@ -2365,6 +2365,86 @@ def test_find_visual_duplicates_caches_fingerprint_in_phash_column(env, monkeypa
     assert calls == []  # every fingerprint was already cached in files.phash
 
 
+def test_find_visual_duplicates_caches_pair_scores_across_runs(env, monkeypatch):
+    """Regression test: a scan that gets interrupted partway through a big cluster (should_yield)
+    and resumes later - or even a brand new weekly scan, if nothing changed - must not redo ffmpeg
+    comparisons it already has an answer for. Without dup_pair_scores, only fully-confirmed GROUPS
+    survived a yield/resume, so an in-progress cluster that was mostly done but hadn't yet produced
+    a group would lose almost all of that work and restart near zero - see dedup.py's module
+    docstring and _match_cluster_visually."""
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"a")
+    b = env / "b.mkv"; b.write_bytes(b"b")
+    db.ex("INSERT INTO files(path, root, size, mtime, duration) VALUES(?,?,1,100.0,10.0)", (str(a), str(env)))
+    db.ex("INSERT INTO files(path, root, size, mtime, duration) VALUES(?,?,1,100.0,10.0)", (str(b), str(env)))
+
+    calls = []
+    monkeypatch.setattr(dedup, "frame_similarity", lambda *a, **k: (calls.append(1), 95.0)[1])
+
+    assert dedup.find_visual_duplicates() == 1
+    assert len(calls) == 1
+
+    # Simulate a fresh attempt reconsidering the same pair (a resumed scan skips its exclude set the
+    # same way; wiping the group here isolates just the pair-score cache for this test).
+    db.ex("DELETE FROM dup_members")
+    db.ex("DELETE FROM dup_groups")
+    assert dedup.find_visual_duplicates() == 1
+    assert len(calls) == 1  # still just the one real comparison - the second run hit the cache
+
+
+def test_find_visual_duplicates_pair_cache_invalidated_by_file_change(env, monkeypatch):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"a")
+    b = env / "b.mkv"; b.write_bytes(b"b")
+    db.ex("INSERT INTO files(path, root, size, mtime, duration) VALUES(?,?,1,100.0,10.0)", (str(a), str(env)))
+    db.ex("INSERT INTO files(path, root, size, mtime, duration) VALUES(?,?,1,100.0,10.0)", (str(b), str(env)))
+
+    calls = []
+    monkeypatch.setattr(dedup, "frame_similarity", lambda *a, **k: (calls.append(1), 95.0)[1])
+    assert dedup.find_visual_duplicates() == 1
+    assert len(calls) == 1
+
+    db.ex("DELETE FROM dup_members")
+    db.ex("DELETE FROM dup_groups")
+    db.ex("UPDATE files SET mtime=200.0 WHERE path=?", (str(b),))  # b changed since it was scored
+    assert dedup.find_visual_duplicates() == 1
+    assert len(calls) == 2  # stale cache entry (old mtime) correctly ignored, recompared
+
+
+def test_find_visual_duplicates_pair_cache_is_specific_to_threshold(env, monkeypatch):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"a")
+    b = env / "b.mkv"; b.write_bytes(b"b")
+    db.ex("INSERT INTO files(path, root, size, mtime, duration) VALUES(?,?,1,100.0,10.0)", (str(a), str(env)))
+    db.ex("INSERT INTO files(path, root, size, mtime, duration) VALUES(?,?,1,100.0,10.0)", (str(b), str(env)))
+
+    calls = []
+    monkeypatch.setattr(dedup, "frame_similarity", lambda *a, **k: (calls.append(1), 80.0)[1])
+
+    assert dedup.find_visual_duplicates(threshold=95.0) == 0
+    assert len(calls) == 1
+    db.ex("DELETE FROM dup_members")
+    db.ex("DELETE FROM dup_groups")
+    assert dedup.find_visual_duplicates(threshold=70.0) == 1
+    assert len(calls) == 2  # different threshold - a score cached under the old one isn't reused
+
+
+def test_run_dedup_scan_prunes_pair_scores_for_deleted_files(env):
+    from mediactl import db, dedup
+    a = env / "a.mkv"; a.write_bytes(b"a")
+    db.ex("INSERT INTO files(path, root, size) VALUES(?,?,1)", (str(a), str(env)))
+    db.ex("INSERT INTO dup_pair_scores(path_a, path_b, size_a, mtime_a, size_b, mtime_b, threshold, "
+          "score, checked) VALUES('/gone/a.mkv', '/gone/b.mkv', 1, 1.0, 1, 1.0, 90.0, 95.0, 0)")
+    db.ex("INSERT INTO dup_pair_scores(path_a, path_b, size_a, mtime_a, size_b, mtime_b, threshold, "
+          "score, checked) VALUES(?, '/also/gone.mkv', 1, NULL, 1, NULL, 90.0, 10.0, 0)", (str(a),))
+
+    dedup.run_dedup_scan(db.set_settings({"dedup_scan_interval_hours": 1}))
+
+    # Both rows reference at least one path that no longer exists in `files` - pruned on this fresh
+    # (non-resuming) scan; a row naming only files that still exist would have been left alone.
+    assert db.q("SELECT path_a, path_b FROM dup_pair_scores") == []
+
+
 def test_parallel_workers_defaults_to_auto_and_honors_an_override(env, monkeypatch):
     from mediactl import db, dedup
     monkeypatch.setattr(dedup.os, "cpu_count", lambda: 8)
