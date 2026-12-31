@@ -20,7 +20,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, logs, logsetup, notify, remote, share, storage, system
+from . import db, hashcat, logs, logsetup, notify, remote, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .dedup import FFMPEG, busy_paths, group_signature, quality_score, recommend_best, under_excluded_dir
 from .encoder import EncodeError, move_to_trash, restore_from_trash
@@ -346,6 +346,14 @@ def overview():
     except ServiceError:
         tstats = None
     dup_groups = db.q1("SELECT COUNT(*) n FROM dup_groups")["n"]
+    hashcat_overview = None
+    if s["hashcat_enabled"]:
+        hashcat_overview = {
+            "running": db.q1("SELECT * FROM hashcat_jobs WHERE status IN ('running','paused') "
+                              "ORDER BY started DESC LIMIT 1"),
+            "queued": db.q1("SELECT COUNT(*) n FROM hashcat_jobs WHERE status='queued'")["n"],
+            "cracked_total": db.q1("SELECT COUNT(*) n FROM hashcat_results")["n"],
+        }
     return {
         "system": snap, "services": services,
         "streams": jellyfin.sessions(s["jellyfin_api_key"]), "has_jellyfin_key": bool(s["jellyfin_api_key"]),
@@ -355,6 +363,7 @@ def overview():
         "smart": db.get_state("smart", []),
         "dedup": {"groups": dup_groups, "last_scan": db.get_state("last_dedup_scan", 0),
                   "scan": db.get_state("dedup_scan", {})},
+        "hashcat": hashcat_overview,
         "live": os.path.isdir("/run/archiso") or os.environ.get("LIVE") == "1",
         "ports": {"jellyfin": os.environ.get("JELLYFIN_PORT", "8096"),
                   "qbittorrent": os.environ.get("QBIT_WEBUI_PORT", "8080")},
@@ -538,6 +547,113 @@ def dismiss_job(jid: int):
     if j["status"] not in ("failed", "canceled", "skipped"):
         raise HTTPException(409, "only a failed/canceled/skipped job can be dismissed this way")
     db.ex("DELETE FROM jobs WHERE id=?", (jid,))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ hashcat
+@app.get("/api/hashcat/devices", dependencies=[Depends(auth)])
+def hashcat_devices():
+    devices = hashcat.list_devices()
+    return {"devices": devices, "has_gpu": any(d["type"] == "GPU" for d in devices)}
+
+
+@app.get("/api/hashcat/algorithms", dependencies=[Depends(auth)])
+def hashcat_algorithms():
+    return {"algorithms": [{"mode": m, "name": n} for m, n in hashcat.ALGORITHMS]}
+
+
+@app.get("/api/hashcat/wordlists", dependencies=[Depends(auth)])
+def hashcat_wordlists():
+    s = db.get_settings()
+
+    def listing(d: str) -> list[str]:
+        try:
+            return sorted(e.name for e in os.scandir(d) if e.is_file() and not e.name.startswith("."))
+        except OSError:
+            return []
+    return {"wordlists": listing(s["hashcat_wordlists_dir"]), "rules": listing(s["hashcat_rules_dir"])}
+
+
+@app.get("/api/hashcat/jobs", dependencies=[Depends(auth)])
+def hashcat_jobs():
+    running = db.q("SELECT * FROM hashcat_jobs WHERE status IN ('running','paused','canceling') "
+                   "ORDER BY priority DESC, id")
+    queued = db.q("SELECT * FROM hashcat_jobs WHERE status='queued' ORDER BY priority DESC, id")
+    history = db.q("SELECT * FROM hashcat_jobs WHERE status IN ('done','failed','canceled') "
+                   "ORDER BY finished DESC LIMIT 100")
+    return {"running": running, "queued": queued, "history": history}
+
+
+class HashcatJobReq(BaseModel):
+    name: str = ""
+    hash_mode: int
+    attack_mode: int = 0
+    hashes: str
+    wordlist: str | None = None
+    wordlist2: str | None = None
+    rules: str | None = None
+    mask: str | None = None
+    username: bool = False
+    device_mode: str = "auto"
+    extra_args: str = ""
+    priority: int = 0
+
+
+@app.post("/api/hashcat/jobs", dependencies=[Depends(require_admin)])
+def create_hashcat_job(req: HashcatJobReq):
+    if req.attack_mode not in hashcat.ATTACK_MODES:
+        raise HTTPException(400, "unknown attack mode")
+    if req.device_mode not in ("auto", "cpu", "gpu"):
+        raise HTTPException(400, "device_mode must be auto, cpu or gpu")
+    lines = [h.strip() for h in req.hashes.splitlines() if h.strip()]
+    if not lines:
+        raise HTTPException(400, "at least one hash is required")
+    if req.attack_mode in hashcat.NEEDS_WORDLIST and not req.wordlist:
+        raise HTTPException(400, "this attack mode needs a wordlist")
+    if req.attack_mode in hashcat.NEEDS_WORDLIST2 and not req.wordlist2:
+        raise HTTPException(400, "combinator mode needs a second wordlist")
+    if req.attack_mode in hashcat.NEEDS_MASK and not req.mask:
+        raise HTTPException(400, "this attack mode needs a mask")
+    jid = db.ex(
+        "INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, wordlist, wordlist2, rules, "
+        "mask, username, device_mode, extra_args, priority, total_hashes, created) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (req.name, req.hash_mode, req.attack_mode, "\n".join(lines), req.wordlist, req.wordlist2,
+         req.rules, req.mask, int(req.username), req.device_mode, req.extra_args, req.priority,
+         len(lines), time.time()))
+    return {"id": jid}
+
+
+@app.get("/api/hashcat/jobs/{jid}", dependencies=[Depends(auth)])
+def hashcat_job(jid: int):
+    job = db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,))
+    if not job:
+        raise HTTPException(404)
+    results = db.q("SELECT hash, plaintext, cracked FROM hashcat_results WHERE job_id=? ORDER BY id", (jid,))
+    return {"job": job, "results": results}
+
+
+@app.post("/api/hashcat/jobs/{jid}/cancel", dependencies=[Depends(require_admin)])
+def cancel_hashcat_job(jid: int):
+    j = db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))
+    if not j:
+        raise HTTPException(404)
+    if j["status"] == "queued":
+        db.ex("UPDATE hashcat_jobs SET status='canceled', finished=? WHERE id=?", (time.time(), jid))
+    elif j["status"] in ("running", "paused"):
+        db.ex("UPDATE hashcat_jobs SET status='canceling' WHERE id=?", (jid,))
+    return {"ok": True}
+
+
+@app.delete("/api/hashcat/jobs/{jid}", dependencies=[Depends(require_admin)])
+def delete_hashcat_job(jid: int):
+    j = db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))
+    if not j:
+        raise HTTPException(404)
+    if j["status"] in ("running", "paused", "canceling"):
+        raise HTTPException(409, "cancel the job before deleting it")
+    db.ex("DELETE FROM hashcat_results WHERE job_id=?", (jid,))
+    db.ex("DELETE FROM hashcat_jobs WHERE id=?", (jid,))
     return {"ok": True}
 
 
