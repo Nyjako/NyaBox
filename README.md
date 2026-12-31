@@ -41,6 +41,10 @@
   entry, with a single "resolve all as a group" action: pick which of the two folders to keep
   everything at, and each file ends up there with whichever copy is actually better quality (or
   whichever one needed no move, if they're the same) - no need to click through every episode.
+- **Hashcat cracking panel** (off by default): queue CPU or GPU (Intel iGPU via OpenCL) hashcat jobs
+  against one or more hashes at once - any algorithm/attack mode, not just one preset - with live
+  progress/speed/device stats and a history of cracked hash:plaintext pairs. Configurable to pause,
+  run at lower priority, or run fully concurrently with an active duplicate scan or encode job.
 - **Storage**: SMB and NFS shares, extra disks, USB drives auto-mounted, set up in the installer or any time later
 - **File sharing**: re-share any combination of local/mounted folders over SMB and/or FTP for other devices on the LAN, from the dashboard's Settings page
 - **Firewall**: only the ports you choose are open, LAN-only by default. It also covers Docker's published ports, which a plain firewall misses.

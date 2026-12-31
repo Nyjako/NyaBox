@@ -10,8 +10,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe \
     MEDIACTL_DATA=/srv/nyabox/mediactl
 
+# intel-opencl-icd (Debian/Ubuntu's Intel Compute Runtime) gives hashcat's OpenCL backend access
+# to the same iGPU this image already passes through for Quick Sync (see stack.sh's /dev/dri
+# passthrough) - separate silicon (EU/shader array vs. the media engine), so the two don't compete
+# for the same fixed-function hardware, only general memory bandwidth/thermal headroom.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv util-linux procps smbclient \
+    hashcat intel-opencl-icd \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/venv
 
