@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import db, hashcat, logsetup, notify
+from . import db, hashcat, logsetup, notify, remote_hashcat
 from .bench import BenchmarkError, compare as bench_compare
 from .clients import Jellyfin
 from .dedup import run_dedup_scan
@@ -113,6 +113,41 @@ def _hashcat_should_nice(settings: dict) -> bool:
     return False
 
 
+def _hashcat_run_local_slice(settings: dict) -> bool:
+    """The local box's own share of a distributable job (see remote_hashcat.py) - claims one
+    keyspace slice exactly the way a remote worker does over HTTP, "local" being just another
+    worker name, and runs it without ever blocking on a whole job the way the plain path below
+    does. Returns True if a slice was actually claimed and run."""
+    claim = remote_hashcat.claim_next_slice("local")
+    if not claim:
+        return False
+    job = db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (claim["job_id"],))
+
+    def on_cracked(pairs: list[tuple[str, str]]) -> None:
+        remote_hashcat.report_cracked(claim["job_id"], "local", pairs)
+
+    def on_status(status: dict) -> None:
+        remote_hashcat.heartbeat(claim["job_id"], claim["slice_id"], "local",
+                                  status.get("progress"), status.get("speed"), status.get("devices"))
+
+    def is_canceled() -> bool:
+        row = db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (claim["job_id"],))
+        return bool(row) and row["status"] == "canceling"
+
+    outcome, message = hashcat.run_slice(
+        job, settings, claim["skip"], claim["limit"],
+        should_pause=lambda: _hashcat_blocked_reason(db.get_settings()) is not None,
+        should_nice=lambda: _hashcat_should_nice(db.get_settings()),
+        is_canceled=is_canceled, on_cracked=on_cracked, on_status=on_status)
+    if outcome == "done":
+        remote_hashcat.slice_done(claim["job_id"], claim["slice_id"], "local")
+    elif outcome == "canceled":
+        remote_hashcat.release_slice(claim["job_id"], claim["slice_id"], "local")
+    else:
+        remote_hashcat.slice_failed(claim["job_id"], claim["slice_id"], "local", message)
+    return True
+
+
 def _hashcat_loop() -> None:
     """Hashcat gets its own thread rather than a slot in the main loop above: the whole point of
     the during_dedup/during_encode="always" setting is for it to run genuinely concurrently with
@@ -121,14 +156,18 @@ def _hashcat_loop() -> None:
         try:
             settings = db.get_settings()
             if settings["hashcat_enabled"] and _hashcat_blocked_reason(settings) is None:
-                job = db.q1("SELECT * FROM hashcat_jobs WHERE status='queued' "
-                            "ORDER BY priority DESC, id LIMIT 1")
-                if job:
-                    hashcat.run_job(
-                        job, settings,
-                        should_pause=lambda: _hashcat_blocked_reason(db.get_settings()) is not None,
-                        should_nice=lambda: _hashcat_should_nice(db.get_settings()))
-                    continue
+                if settings["hashcat_remote_workers_enabled"]:
+                    if _hashcat_run_local_slice(settings):
+                        continue
+                else:
+                    job = db.q1("SELECT * FROM hashcat_jobs WHERE status='queued' "
+                                "ORDER BY priority DESC, id LIMIT 1")
+                    if job:
+                        hashcat.run_job(
+                            job, settings,
+                            should_pause=lambda: _hashcat_blocked_reason(db.get_settings()) is not None,
+                            should_nice=lambda: _hashcat_should_nice(db.get_settings()))
+                        continue
         except Exception:  # noqa: BLE001 - must never take the thread down
             log.exception("hashcat loop iteration failed")
         time.sleep(2)

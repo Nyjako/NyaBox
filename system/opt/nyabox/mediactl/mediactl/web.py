@@ -20,7 +20,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, hashcat, logs, logsetup, notify, remote, share, storage, system
+from . import db, hashcat, logs, logsetup, notify, remote, remote_hashcat, share, storage, system
 from .clients import Jellyfin, QBit, ServiceError
 from .dedup import FFMPEG, busy_paths, group_signature, quality_score, recommend_best, under_excluded_dir
 from .encoder import EncodeError, move_to_trash, restore_from_trash
@@ -185,6 +185,21 @@ def worker_auth(creds: HTTPBasicCredentials | None = Depends(worker_basic)) -> s
         raise HTTPException(401, "wrong password")
     if not db.get_settings()["remote_workers_enabled"]:
         raise HTTPException(403, "remote workers are turned off in Settings")
+    return creds.username.strip() or "worker"
+
+
+def hashcat_worker_auth(creds: HTTPBasicCredentials | None = Depends(worker_basic)) -> str:
+    """Same credential story as worker_auth (reuse the dashboard password, HTTP Basic), but its
+    own feature flag - a box might want remote encode workers without remote hashcat workers, or
+    vice versa."""
+    if not ADMIN_PASSWORD:
+        raise HTTPException(400, "set a dashboard password first - remote workers reuse it")
+    if not creds or not hmac.compare_digest(creds.password, ADMIN_PASSWORD):
+        time.sleep(1.5)
+        raise HTTPException(401, "wrong password")
+    s = db.get_settings()
+    if not s["hashcat_enabled"] or not s["hashcat_remote_workers_enabled"]:
+        raise HTTPException(403, "remote hashcat workers are turned off in Settings")
     return creds.username.strip() or "worker"
 
 
@@ -642,6 +657,11 @@ def cancel_hashcat_job(jid: int):
         db.ex("UPDATE hashcat_jobs SET status='canceled', finished=? WHERE id=?", (time.time(), jid))
     elif j["status"] in ("running", "paused"):
         db.ex("UPDATE hashcat_jobs SET status='canceling' WHERE id=?", (jid,))
+        # Only a distributed job (one with hashcat_slices rows) needs the extra nudge below - a
+        # plain single-machine one is finished off by hashcat.run_job noticing 'canceling' on its
+        # own very next poll, same as before remote hashcat workers existed.
+        if db.q1("SELECT 1 FROM hashcat_slices WHERE job_id=?", (jid,)):
+            remote_hashcat.cancel_job(jid)
     return {"ok": True}
 
 
@@ -653,6 +673,7 @@ def delete_hashcat_job(jid: int):
     if j["status"] in ("running", "paused", "canceling"):
         raise HTTPException(409, "cancel the job before deleting it")
     db.ex("DELETE FROM hashcat_results WHERE job_id=?", (jid,))
+    db.ex("DELETE FROM hashcat_slices WHERE job_id=?", (jid,))
     db.ex("DELETE FROM hashcat_jobs WHERE id=?", (jid,))
     return {"ok": True}
 
@@ -1926,6 +1947,98 @@ def remote_failed(jid: int, req: RemoteFailed, worker: str = Depends(worker_auth
 def remote_release(jid: int, worker: str = Depends(worker_auth)):
     """The worker is stopping cleanly with this job still claimed - see remote.release_job."""
     remote.release_job(jid, worker)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ remote hashcat workers
+# See remote_hashcat.py for the claim/lease/slice logic - these just expose it over HTTP, same
+# admin-password-over-Basic story as the encode-worker routes above, but its own feature flag
+# (hashcat_worker_auth) since a box might run one kind of remote worker without the other.
+@app.get("/api/remote/hashcat/next-slice")
+def remote_hashcat_next_slice(worker: str = Depends(hashcat_worker_auth)):
+    return {"slice": remote_hashcat.claim_next_slice(worker)}
+
+
+def _wordlist_path(kind: str, name: str) -> str:
+    if kind not in ("wordlist", "rules") or not name or "/" in name or name.startswith("."):
+        raise HTTPException(400, "bad kind/name")
+    s = db.get_settings()
+    base = s["hashcat_wordlists_dir"] if kind == "wordlist" else s["hashcat_rules_dir"]
+    return os.path.join(base, name)
+
+
+@app.get("/api/remote/hashcat/wordlist-info")
+def remote_hashcat_wordlist_info(kind: str, name: str, worker: str = Depends(hashcat_worker_auth)):
+    """Lets a remote worker check a wordlist/rules file's size+mtime before deciding whether its
+    own cached copy (by name) is already up to date - avoids re-fetching a file that, unlike an
+    encode job's source video, is the same for every job that uses it."""
+    path = _wordlist_path(kind, name)
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise HTTPException(404, "no such wordlist/rules file") from None
+    return {"size": st.st_size, "mtime": st.st_mtime}
+
+
+@app.get("/api/remote/hashcat/wordlist")
+def remote_hashcat_wordlist(kind: str, name: str, worker: str = Depends(hashcat_worker_auth)):
+    path = _wordlist_path(kind, name)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "no such wordlist/rules file")
+    return FileResponse(path, filename=name, media_type="application/octet-stream")
+
+
+class HashcatHeartbeat(BaseModel):
+    progress: float | None = None
+    speed: str | None = None
+    devices: list | None = None
+
+
+@app.post("/api/remote/hashcat/{jid}/heartbeat")
+def remote_hashcat_heartbeat(jid: int, slice_id: int, req: HashcatHeartbeat,
+                              worker: str = Depends(hashcat_worker_auth)):
+    try:
+        remote_hashcat.heartbeat(jid, slice_id, worker, req.progress, req.speed, req.devices)
+    except remote_hashcat.RemoteHashcatError as e:
+        raise HTTPException(409, str(e)) from e
+    return {"ok": True}
+
+
+class HashcatCracked(BaseModel):
+    pairs: list[tuple[str, str]]
+
+
+@app.post("/api/remote/hashcat/{jid}/cracked")
+def remote_hashcat_cracked(jid: int, req: HashcatCracked, worker: str = Depends(hashcat_worker_auth)):
+    cracked = remote_hashcat.report_cracked(jid, worker, req.pairs)
+    return {"ok": True, "cracked_count": cracked}
+
+
+@app.post("/api/remote/hashcat/{jid}/slice-done")
+def remote_hashcat_slice_done(jid: int, slice_id: int, worker: str = Depends(hashcat_worker_auth)):
+    try:
+        remote_hashcat.slice_done(jid, slice_id, worker)
+    except remote_hashcat.RemoteHashcatError as e:
+        raise HTTPException(409, str(e)) from e
+    return {"ok": True}
+
+
+class HashcatSliceFailed(BaseModel):
+    message: str = "failed"
+
+
+@app.post("/api/remote/hashcat/{jid}/slice-failed")
+def remote_hashcat_slice_failed(jid: int, slice_id: int, req: HashcatSliceFailed,
+                                 worker: str = Depends(hashcat_worker_auth)):
+    remote_hashcat.slice_failed(jid, slice_id, worker, req.message)
+    return {"ok": True}
+
+
+@app.post("/api/remote/hashcat/{jid}/slice-release")
+def remote_hashcat_slice_release(jid: int, slice_id: int, worker: str = Depends(hashcat_worker_auth)):
+    """The worker is stopping cleanly with this slice still claimed - see
+    remote_hashcat.release_slice."""
+    remote_hashcat.release_slice(jid, slice_id, worker)
     return {"ok": True}
 
 

@@ -1744,6 +1744,10 @@ views.settings = async () => {
     <div><label>While an encode job is running</label><select name="hashcat_during_encode">${opt("hashcat_during_encode", [["pause", "Pause hashcat"], ["low_priority", "Keep running, lower priority"], ["always", "Run at full priority (concurrent)"]])}</select></div>
     <div><label>Wordlists folder</label><input name="hashcat_wordlists_dir" value="${esc(s.hashcat_wordlists_dir)}"></div>
     <div><label>Rules folder</label><input name="hashcat_rules_dir" value="${esc(s.hashcat_rules_dir)}"></div>
+    <div class="full"><label><input type="checkbox" name="hashcat_remote_workers_enabled" ${s.hashcat_remote_workers_enabled ? "checked" : ""}> Let other computers on this network help crack jobs too</label>
+      <div class="help">On each of those computers (needs Python 3 and hashcat), run:<br><code>python3 nyahashworker.py --server ${esc(location.hostname)}</code><br>
+      and enter this dashboard's password when it asks. A job's keyspace is split into slices that this box's own worker and every connected nyahashworker instance each claim a piece of, so they all crack the same job at once - the actual speed-up. A wordlist/rules file is only ever downloaded once per machine, then cached there for every future job that reuses it.
+      <br>Add <code>--device-mode gpu</code> (or <code>cpu</code>) to pick that computer's own hashcat backend; it defaults to auto.</div></div>
   </div></div>
   <div class="card" id="sec-notify" style="margin-bottom:14px"><h2>Notifications</h2><div class="form">
     <div class="full"><label>Webhook URL</label><input name="notify_webhook_url" value="${esc(s.notify_webhook_url)}" placeholder="https://ntfy.sh/your-topic-here">
