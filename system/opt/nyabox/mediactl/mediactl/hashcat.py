@@ -21,6 +21,7 @@ import signal
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
@@ -196,6 +197,25 @@ def _read_status(stream, status: dict) -> None:
         parsed = _parse_status_line(raw)
         if parsed:
             status.update(parsed)
+        elif raw.strip():
+            # Not a status line - could just be banner/progress-bar noise, but hashcat also puts
+            # some of its own fatal-error text here rather than on stderr (confirmed: a backend
+            # init failure prints "You are probably missing the OpenCL..." on stdout and only the
+            # terser "ATTENTION!..." line on stderr) - keep a tail of it so a failure with nothing
+            # useful in errlog still has something to show instead of an empty message.
+            status["_stdout_tail"].append(raw.strip())
+
+
+def _failure_tail(errlog: Path, status: dict) -> str:
+    """Builds the "hashcat failed: ..." message for a non-zero exit from whatever's actually
+    available: errlog (stderr) first, falling back to the last non-JSON lines hashcat printed to
+    stdout (see _read_status) when errlog is empty or unhelpful - hashcat splits its own error
+    text across both streams, and for some failures (confirmed: a missing/broken OpenCL backend)
+    stderr alone is just one terse line while the explanation is on stdout."""
+    tail = errlog.read_text(errors="replace").strip().splitlines()[-3:]
+    if not tail:
+        tail = list(status.get("_stdout_tail", []))[-3:]
+    return ("hashcat failed: " + " | ".join(tail))[:500] if tail else "hashcat failed (no output captured)"
 
 
 def _show_results(job: dict, hash_file: str, potfile: str) -> list[tuple[str, str]]:
@@ -280,7 +300,7 @@ def run_job(job: dict, settings: dict, should_pause: Callable[[], bool],
         spawn_cmd = ["nice", "-n", "19", "ionice", "-c", "3", *cmd] if niced else cmd
         with open(errlog, "w") as ef:
             proc = subprocess.Popen(spawn_cmd, stdout=subprocess.PIPE, stderr=ef, text=True, bufsize=1)
-            status: dict = {"progress": 0.0, "speed": "", "devices": []}
+            status: dict = {"progress": 0.0, "speed": "", "devices": [], "_stdout_tail": deque(maxlen=10)}
             reader = threading.Thread(target=_read_status, args=(proc.stdout, status), daemon=True)
             reader.start()
             paused = False
@@ -331,9 +351,8 @@ def run_job(job: dict, settings: dict, should_pause: Callable[[], bool],
                   "message=? WHERE id=?",
                   (time.time(), cracked, f"exhausted - cracked {cracked}/{total}", jid))
         else:
-            tail = errlog.read_text(errors="replace").strip().splitlines()[-3:]
             db.ex("UPDATE hashcat_jobs SET status='failed', finished=?, cracked_count=?, message=? "
-                  "WHERE id=?", (time.time(), cracked, ("hashcat failed: " + " | ".join(tail))[:500], jid))
+                  "WHERE id=?", (time.time(), cracked, _failure_tail(errlog, status), jid))
     except Canceled:
         cracked = _record_results(jid, job, hash_file, potfile)
         db.ex("UPDATE hashcat_jobs SET status='canceled', finished=?, cracked_count=?, "
@@ -397,7 +416,7 @@ def run_slice(job: dict, settings: dict, skip: int, limit: int, should_pause: Ca
         spawn_cmd = ["nice", "-n", "19", "ionice", "-c", "3", *cmd] if niced else cmd
         with open(errlog, "w") as ef:
             proc = subprocess.Popen(spawn_cmd, stdout=subprocess.PIPE, stderr=ef, text=True, bufsize=1)
-            status: dict = {"progress": 0.0, "speed": "", "devices": []}
+            status: dict = {"progress": 0.0, "speed": "", "devices": [], "_stdout_tail": deque(maxlen=10)}
             reader = threading.Thread(target=_read_status, args=(proc.stdout, status), daemon=True)
             reader.start()
             paused = False
@@ -434,8 +453,7 @@ def run_slice(job: dict, settings: dict, skip: int, limit: int, should_pause: Ca
         report_new()
         if returncode in (0, 1):
             return "done", ""
-        tail = errlog.read_text(errors="replace").strip().splitlines()[-3:]
-        return "failed", ("hashcat failed: " + " | ".join(tail))[:500]
+        return "failed", _failure_tail(errlog, status)
     except Canceled:
         return "canceled", "canceled"
     except Exception as e:  # noqa: BLE001 - a bad slice must never crash the worker

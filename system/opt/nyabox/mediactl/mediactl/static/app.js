@@ -1542,6 +1542,8 @@ const HC_NEEDS_WORDLIST = new Set([0, 1, 6, 7]);
 const HC_NEEDS_WORDLIST2 = new Set([1]);
 const HC_NEEDS_MASK = new Set([3, 6, 7]);
 let hcHistoryExpanded = new Set();
+let hcHashesExpanded = new Set();
+let hcEditingId = null;
 
 views.hashcat = async () => {
   const [devices, algos, wl, settings] = await Promise.all([
@@ -1553,6 +1555,9 @@ views.hashcat = async () => {
     main.innerHTML = `<div class="empty">Hashcat is turned off. Enable it in <a href="#settings">Settings</a>.</div>`;
     return;
   }
+  hcEditingId = null;
+  const algoName = (mode) => algos.algorithms.find((a) => a.mode === mode)?.name || `mode ${mode}`;
+  const attackName = (mode) => HC_ATTACK_MODES.find(([m]) => m === mode)?.[1] || `mode ${mode}`;
   const algoOptions = algos.algorithms.map((a) => `<option value="${a.mode}">${a.mode} - ${esc(a.name)}</option>`).join("");
   const wlOptions = () => `<option value="">– choose –</option>` + wl.wordlists.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
   const ruleOptions = `<option value="">(none)</option>` + wl.rules.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
@@ -1578,7 +1583,10 @@ views.hashcat = async () => {
     <div class="full"><label>Hashes (one per line, all the same algorithm)</label>
       <textarea id="hcHashes" rows="6" placeholder="5f4dcc3b5aa765d61d8327deb882cf99"></textarea>
       <div class="help">${wl.wordlists.length === 0 ? `No wordlists found in <code>${esc(settings.hashcat_wordlists_dir)}</code> - add some there, or change the folder in <a href="#settings">Settings</a>.` : ""}</div></div>
-    <div class="full"><button class="primary" id="hcSubmit">Queue job</button></div>
+    <div class="full row">
+      <button class="primary" id="hcSubmit">Queue job</button>
+      <button class="link" id="hcCancelEdit" style="display:none">cancel edit</button>
+    </div>
   </div></div>
   <div id="hcLive"></div>`;
 
@@ -1592,12 +1600,47 @@ views.hashcat = async () => {
   $("#hcAttack").onchange = updateFields;
   updateFields();
 
+  const toPath = (dir, name) => name ? dir.replace(/\/$/, "") + "/" + name : null;
+  const fromPath = (dir, path) => path && path.startsWith(dir.replace(/\/$/, "") + "/") ? path.slice(dir.replace(/\/$/, "").length + 1) : "";
+
+  function resetHcForm() {
+    hcEditingId = null;
+    $("#hcSubmit").textContent = "Queue job";
+    $("#hcCancelEdit").style.display = "none";
+    $("#hcName").value = ""; $("#hcAlgoCustom").value = ""; $("#hcMask").value = "";
+    $("#hcUsername").checked = false; $("#hcExtra").value = ""; $("#hcHashes").value = "";
+    $("#hcWordlist").value = ""; $("#hcWordlist2").value = ""; $("#hcRules").value = "";
+    document.querySelector("input[name=hc_device][value=auto]").checked = true;
+    updateFields();
+  }
+  $("#hcCancelEdit").onclick = resetHcForm;
+
+  function populateHcFormForEdit(j) {
+    hcEditingId = j.id;
+    $("#hcName").value = j.name || "";
+    const known = algos.algorithms.some((a) => a.mode === j.hash_mode);
+    $("#hcAlgo").value = known ? j.hash_mode : $("#hcAlgo").value;
+    $("#hcAlgoCustom").value = known ? "" : j.hash_mode;
+    $("#hcAttack").value = j.attack_mode;
+    document.querySelector(`input[name=hc_device][value="${j.device_mode}"]`).checked = true;
+    $("#hcWordlist").value = fromPath(settings.hashcat_wordlists_dir, j.wordlist);
+    $("#hcWordlist2").value = fromPath(settings.hashcat_wordlists_dir, j.wordlist2);
+    $("#hcRules").value = fromPath(settings.hashcat_rules_dir, j.rules);
+    $("#hcMask").value = j.mask || "";
+    $("#hcUsername").checked = !!j.username;
+    $("#hcExtra").value = j.extra_args || "";
+    $("#hcHashes").value = j.hashes || "";
+    updateFields();
+    $("#hcSubmit").textContent = "Save changes";
+    $("#hcCancelEdit").style.display = "";
+    main.scrollIntoView({ behavior: "smooth" });
+  }
+
   $("#hcSubmit").onclick = async () => {
     const attack_mode = Number($("#hcAttack").value);
     const hash_mode = $("#hcAlgoCustom").value !== "" ? Number($("#hcAlgoCustom").value) : Number($("#hcAlgo").value);
     const device_mode = $("input[name=hc_device]:checked").value;
     const wordlistName = $("#hcWordlist").value, wordlist2Name = $("#hcWordlist2").value, rulesName = $("#hcRules").value;
-    const toPath = (dir, name) => name ? dir.replace(/\/$/, "") + "/" + name : null;
     const body = {
       name: $("#hcName").value, hash_mode, attack_mode, device_mode,
       hashes: $("#hcHashes").value,
@@ -1608,8 +1651,11 @@ views.hashcat = async () => {
       username: $("#hcUsername").checked,
       extra_args: $("#hcExtra").value,
     };
-    const r = await act(() => api("/api/hashcat/jobs", { method: "POST", body }), "Queued");
-    if (r) { $("#hcHashes").value = ""; refreshHcLive(); }
+    const editing = hcEditingId;
+    const r = editing
+      ? await act(() => api(`/api/hashcat/jobs/${editing}`, { method: "PUT", body }), "Saved")
+      : await act(() => api("/api/hashcat/jobs", { method: "POST", body }), "Queued");
+    if (r) { resetHcForm(); refreshHcLive(); }
   };
 
   async function loadHcResults(id) {
@@ -1627,6 +1673,19 @@ views.hashcat = async () => {
     $$("[data-hccopy]", box2).forEach((b) => (b.onclick = () => navigator.clipboard.writeText(b.dataset.hccopy).then(() => toast("Copied"))));
   }
 
+  function hashesPreview(j) {
+    const all = (j.hashes || "").split("\n").filter(Boolean);
+    if (!all.length) return "";
+    const isOpen = hcHashesExpanded.has(j.id);
+    const shown = isOpen ? all : all.slice(0, 3);
+    const extra = all.length - shown.length;
+    return `<div class="muted small" style="margin-top:4px">
+      <div class="path" style="white-space:pre-wrap;word-break:break-all">${shown.map(esc).join("\n")}</div>
+      ${extra > 0 ? `<button class="link" data-hctoggle="${j.id}">+${extra} more</button>`
+        : isOpen && all.length > 3 ? `<button class="link" data-hctoggle="${j.id}">show less</button>` : ""}
+    </div>`;
+  }
+
   function hcJobLine(j) {
     let devicesLine = "";
     if (j.devices_json) {
@@ -1637,13 +1696,15 @@ views.hashcat = async () => {
     }
     return `<div class="job">
       <div class="row"><div class="name" style="flex:1">${esc(j.name || "job #" + j.id)}
-        <div class="muted small">mode ${j.hash_mode} · attack ${j.attack_mode} · ${esc(j.device_mode)}</div></div>
+        <div class="muted small">${esc(algoName(j.hash_mode))} · ${esc(attackName(j.attack_mode))} · ${esc(j.device_mode)}</div></div>
       <span class="pill ${j.status === "running" ? "ok" : j.status === "paused" ? "warn" : "acc"}">${esc(j.status)}</span>
+      ${j.status === "queued" ? `<button class="link" data-hcedit="${j.id}">edit</button>` : ""}
       <button class="link danger" data-hccancel="${j.id}">cancel</button></div>
       ${["running", "paused"].includes(j.status) ? `<div class="row" style="margin-top:8px"><div style="flex:1">${pctBar(j.progress, "ok")}</div>
         <span class="small">${(j.progress || 0).toFixed(1)}% · ${esc(j.speed || "")} · cracked ${j.cracked_count}/${j.total_hashes}</span></div>` : ""}
       ${j.message ? `<div class="muted small">${esc(j.message)}</div>` : ""}
       ${devicesLine ? `<div class="muted small">${devicesLine}</div>` : ""}
+      ${hashesPreview(j)}
     </div>`;
   }
 
@@ -1651,11 +1712,13 @@ views.hashcat = async () => {
     const open = hcHistoryExpanded.has(j.id);
     const statusPill = { done: "ok", failed: "bad", canceled: "" };
     return `<div class="job"><div class="row" style="cursor:pointer" data-hchgroup="${j.id}">
-        <b style="flex:1">${esc(j.name || "job #" + j.id)}</b>
+        <b style="flex:1">${esc(j.name || "job #" + j.id)}
+          <div class="muted small" style="font-weight:normal">${esc(algoName(j.hash_mode))} · ${esc(attackName(j.attack_mode))}</div></b>
         <span class="pill ${statusPill[j.status] || ""}">${esc(j.status)}</span>
         <span class="muted small">${ago(j.finished)}</span>
         <button class="link">${open ? "hide" : "show"}</button></div>
       ${j.message ? `<div class="muted small">${esc(j.message)}</div>` : ""}
+      ${hashesPreview(j)}
       <div data-hcresults="${j.id}"></div>
       <div class="row" style="margin-top:6px"><button class="link danger" data-hcdelete="${j.id}">delete</button></div>
     </div>`;
@@ -1679,6 +1742,15 @@ views.hashcat = async () => {
     $$("[data-hchgroup]").forEach((el) => (el.onclick = () => {
       const id = Number(el.dataset.hchgroup);
       if (hcHistoryExpanded.has(id)) hcHistoryExpanded.delete(id); else hcHistoryExpanded.add(id);
+      refreshHcLive();
+    }));
+    $$("[data-hcedit]").forEach((b) => (b.onclick = () => {
+      const j = activeAndQueued.find((x) => x.id === Number(b.dataset.hcedit));
+      if (j) populateHcFormForEdit(j);
+    }));
+    $$("[data-hctoggle]").forEach((b) => (b.onclick = () => {
+      const id = Number(b.dataset.hctoggle);
+      if (hcHashesExpanded.has(id)) hcHashesExpanded.delete(id); else hcHashesExpanded.add(id);
       refreshHcLive();
     }));
     for (const id of hcHistoryExpanded) loadHcResults(id);

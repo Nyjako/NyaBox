@@ -618,8 +618,9 @@ class HashcatJobReq(BaseModel):
     priority: int = 0
 
 
-@app.post("/api/hashcat/jobs", dependencies=[Depends(require_admin)])
-def create_hashcat_job(req: HashcatJobReq):
+def _validate_hashcat_job(req: HashcatJobReq) -> list[str]:
+    """Shared by create and edit - raises the same 400s either way, returns the cleaned hash
+    lines (one per line, blanks dropped) for the caller to join back into a single string."""
     if req.attack_mode not in hashcat.ATTACK_MODES:
         raise HTTPException(400, "unknown attack mode")
     if req.device_mode not in ("auto", "cpu", "gpu"):
@@ -633,6 +634,12 @@ def create_hashcat_job(req: HashcatJobReq):
         raise HTTPException(400, "combinator mode needs a second wordlist")
     if req.attack_mode in hashcat.NEEDS_MASK and not req.mask:
         raise HTTPException(400, "this attack mode needs a mask")
+    return lines
+
+
+@app.post("/api/hashcat/jobs", dependencies=[Depends(require_admin)])
+def create_hashcat_job(req: HashcatJobReq):
+    lines = _validate_hashcat_job(req)
     jid = db.ex(
         "INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, wordlist, wordlist2, rules, "
         "mask, username, device_mode, extra_args, priority, total_hashes, created) "
@@ -641,6 +648,33 @@ def create_hashcat_job(req: HashcatJobReq):
          req.rules, req.mask, int(req.username), req.device_mode, req.extra_args, req.priority,
          len(lines), time.time()))
     return {"id": jid}
+
+
+@app.put("/api/hashcat/jobs/{jid}", dependencies=[Depends(require_admin)])
+def edit_hashcat_job(jid: int, req: HashcatJobReq):
+    """Queued (or already finished) jobs only - a running/paused/canceling one owns a live
+    hashcat process and in-flight slice leases that an edit underneath it would just orphan.
+    Rewrites the row in place rather than delete+recreate so its id (and any link to it) survives,
+    and clears its old results/slices since they belong to whatever hashes/keyspace it had before -
+    a distributed job's keyspace is only ever planned once (see remote_hashcat._plan_slices), so an
+    edit has to reset it to NULL to let that happen again against the new attack config."""
+    j = db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))
+    if not j:
+        raise HTTPException(404)
+    if j["status"] in ("running", "paused", "canceling"):
+        raise HTTPException(409, "stop the job before editing it")
+    lines = _validate_hashcat_job(req)
+    db.ex("DELETE FROM hashcat_results WHERE job_id=?", (jid,))
+    db.ex("DELETE FROM hashcat_slices WHERE job_id=?", (jid,))
+    db.ex(
+        "UPDATE hashcat_jobs SET name=?, hash_mode=?, attack_mode=?, hashes=?, wordlist=?, wordlist2=?, "
+        "rules=?, mask=?, username=?, device_mode=?, extra_args=?, priority=?, total_hashes=?, "
+        "status='queued', progress=0, speed=NULL, eta=NULL, cracked_count=0, devices_json=NULL, "
+        "keyspace=NULL, message=NULL, created=?, started=NULL, finished=NULL WHERE id=?",
+        (req.name, req.hash_mode, req.attack_mode, "\n".join(lines), req.wordlist, req.wordlist2,
+         req.rules, req.mask, int(req.username), req.device_mode, req.extra_args, req.priority,
+         len(lines), time.time(), jid))
+    return {"ok": True}
 
 
 @app.get("/api/hashcat/jobs/{jid}", dependencies=[Depends(auth)])
