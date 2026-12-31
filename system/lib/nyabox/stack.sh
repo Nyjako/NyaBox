@@ -63,6 +63,7 @@ TORRENT_PORT=$TORRENT_PORT
 EOS
 
     # Intel GPU passthrough only when a GPU exists (a VM has none -> encoder falls back to x265).
+    # The worker's /dev/dri is also what hashcat's OpenCL backend uses for GPU-mode jobs.
     if [[ -e /dev/dri/renderD128 ]]; then
         cat > "$RUN_DIR/gpu.yaml" <<'EOS'
 services:
