@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "system/opt/nyabox/mediactl"))
 
 HAVE_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
+HAVE_HASHCAT = shutil.which("hashcat")
 
 
 @pytest.fixture()
@@ -2443,6 +2444,173 @@ def test_run_dedup_scan_prunes_pair_scores_for_deleted_files(env):
     # Both rows reference at least one path that no longer exists in `files` - pruned on this fresh
     # (non-resuming) scan; a row naming only files that still exist would have been left alone.
     assert db.q("SELECT path_a, path_b FROM dup_pair_scores") == []
+
+
+# --- Hashcat ---------------------------------------------------------------------------------
+
+def test_hashcat_device_args():
+    from mediactl import hashcat
+    assert hashcat.device_args("cpu") == ["-D", "1"]
+    assert hashcat.device_args("gpu") == ["-D", "2"]
+    assert hashcat.device_args("auto") == []
+
+
+def test_hashcat_parse_status_line_reads_progress_speed_and_devices():
+    from mediactl import hashcat
+    # Captured from a real `hashcat --status-json` line (v6.2.6).
+    line = ('{ "session": "hashcat", "status": 3, "target": "hash.txt", "progress": [3, 10], '
+            '"restore_point": 0, "recovered_hashes": [0, 1], "recovered_salts": [0, 1], '
+            '"rejected": 0, "devices": [ { "device_id": 1, '
+            '"device_name": "cpu-skylake-avx512-Intel(R) Xeon(R) Processor @ 2.10GHz", '
+            '"device_type": "CPU", "speed": 4554, "util": -1 } ], '
+            '"time_start": 1798676352, "estimated_stop": 1798676353 }')
+    parsed = hashcat._parse_status_line(line)
+    assert parsed["progress"] == 30.0
+    assert parsed["speed"] == "4554 H/s"
+    assert parsed["devices"] == [{"name": "cpu-skylake-avx512-Intel(R) Xeon(R) Processor @ 2.10GHz",
+                                  "type": "CPU", "speed": 4554, "temp": None, "util": -1}]
+
+
+def test_hashcat_parse_status_line_ignores_non_json_banner_text():
+    from mediactl import hashcat
+    assert hashcat._parse_status_line("hashcat (v6.2.6) starting") is None
+    assert hashcat._parse_status_line("") is None
+
+
+def test_hashcat_build_command_straight_mode():
+    from mediactl import hashcat
+    job = {"hash_mode": 0, "attack_mode": 0, "device_mode": "cpu", "wordlist": "/w/rockyou.txt",
+           "username": 0, "extra_args": ""}
+    cmd = hashcat.build_command(job, "/scratch/h.txt", "/scratch/hashcat.potfile")
+    assert cmd == [hashcat.HASHCAT, "-m", "0", "-a", "0", "-D", "1", "--status", "--status-json",
+                   "--status-timer=2", "--potfile-path", "/scratch/hashcat.potfile",
+                   "/scratch/h.txt", "/w/rockyou.txt"]
+
+
+def test_hashcat_build_command_combinator_mode_uses_two_wordlists():
+    from mediactl import hashcat
+    job = {"hash_mode": 0, "attack_mode": 1, "device_mode": "auto", "wordlist": "/w/a.txt",
+           "wordlist2": "/w/b.txt", "username": 0, "extra_args": ""}
+    cmd = hashcat.build_command(job, "/scratch/h.txt", "/scratch/pot")
+    assert cmd[-2:] == ["/w/a.txt", "/w/b.txt"]
+
+
+def test_hashcat_build_command_brute_force_mode_uses_mask():
+    from mediactl import hashcat
+    job = {"hash_mode": 1000, "attack_mode": 3, "device_mode": "gpu", "mask": "?l?l?l?l",
+           "username": 0, "extra_args": ""}
+    cmd = hashcat.build_command(job, "/scratch/h.txt", "/scratch/pot")
+    assert "-D" in cmd and cmd[cmd.index("-D") + 1] == "2"
+    assert cmd[-1] == "?l?l?l?l"
+
+
+def test_hashcat_build_command_hybrid_modes_order_wordlist_and_mask():
+    from mediactl import hashcat
+    job6 = {"hash_mode": 0, "attack_mode": 6, "device_mode": "auto", "wordlist": "/w/a.txt",
+            "mask": "?d?d", "username": 0, "extra_args": ""}
+    assert hashcat.build_command(job6, "/s/h.txt", "/s/pot")[-2:] == ["/w/a.txt", "?d?d"]
+    job7 = {"hash_mode": 0, "attack_mode": 7, "device_mode": "auto", "wordlist": "/w/a.txt",
+            "mask": "?d?d", "username": 0, "extra_args": ""}
+    assert hashcat.build_command(job7, "/s/h.txt", "/s/pot")[-2:] == ["?d?d", "/w/a.txt"]
+
+
+def test_hashcat_build_command_includes_rules_username_and_extra_args():
+    from mediactl import hashcat
+    job = {"hash_mode": 0, "attack_mode": 0, "device_mode": "auto", "wordlist": "/w/a.txt",
+           "rules": "/r/best64.rule", "username": 1, "extra_args": "--force -O"}
+    cmd = hashcat.build_command(job, "/s/h.txt", "/s/pot")
+    assert "-r" in cmd and cmd[cmd.index("-r") + 1] == "/r/best64.rule"
+    assert "--username" in cmd
+    assert "--force" in cmd and "-O" in cmd
+
+
+def test_hashcat_show_results_parses_hash_colon_plain_lines(monkeypatch):
+    from mediactl import hashcat
+
+    def fake_run(cmd, **kw):
+        class R:
+            stdout = "5f4dcc3b5aa765d61d8327deb882cf99:password\n\n"
+        return R()
+    monkeypatch.setattr(hashcat.subprocess, "run", fake_run)
+    job = {"hash_mode": 0, "username": 0}
+    pairs = hashcat._show_results(job, "/s/h.txt", "/s/pot")
+    assert pairs == [("5f4dcc3b5aa765d61d8327deb882cf99", "password")]
+
+
+def test_hashcat_show_results_strips_username_field(monkeypatch):
+    from mediactl import hashcat
+
+    def fake_run(cmd, **kw):
+        class R:
+            stdout = "bob:5f4dcc3b5aa765d61d8327deb882cf99:password\n"
+        return R()
+    monkeypatch.setattr(hashcat.subprocess, "run", fake_run)
+    job = {"hash_mode": 0, "username": 1}
+    pairs = hashcat._show_results(job, "/s/h.txt", "/s/pot")
+    assert pairs == [("5f4dcc3b5aa765d61d8327deb882cf99", "password")]
+
+
+@pytest.mark.skipif(not HAVE_HASHCAT, reason="hashcat not installed")
+def test_hashcat_run_job_cracks_md5_with_a_wordlist(env):
+    from mediactl import db, hashcat
+    settings = db.get_settings()
+    target = __import__("hashlib").md5(b"letmein").hexdigest()
+    jid = db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, wordlist, "
+                "device_mode, total_hashes) VALUES('t', 0, 0, ?, ?, 'cpu', 1)",
+                (target, str(_write_wordlist(env, ["nope", "letmein", "also-nope"]))))
+    job = db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,))
+
+    hashcat.run_job(job, settings, should_pause=lambda: False, should_nice=lambda: False)
+
+    row = db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,))
+    assert row["status"] == "done"
+    assert row["cracked_count"] == 1
+    results = db.q("SELECT hash, plaintext FROM hashcat_results WHERE job_id=?", (jid,))
+    assert results == [{"hash": target, "plaintext": "letmein"}]
+
+
+@pytest.mark.skipif(not HAVE_HASHCAT, reason="hashcat not installed")
+def test_hashcat_run_job_reports_exhausted_when_not_cracked(env):
+    from mediactl import db, hashcat
+    settings = db.get_settings()
+    target = __import__("hashlib").md5(b"unguessable-xyz").hexdigest()
+    jid = db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, wordlist, "
+                "device_mode, total_hashes) VALUES('t', 0, 0, ?, ?, 'cpu', 1)",
+                (target, str(_write_wordlist(env, ["nope", "also-nope"]))))
+    job = db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,))
+
+    hashcat.run_job(job, settings, should_pause=lambda: False, should_nice=lambda: False)
+
+    row = db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,))
+    assert row["status"] == "done"
+    assert row["cracked_count"] == 0
+    assert "exhausted" in row["message"]
+
+
+@pytest.mark.skipif(not HAVE_HASHCAT, reason="hashcat not installed")
+def test_hashcat_run_job_can_be_canceled(env):
+    from mediactl import db, hashcat
+    settings = db.get_settings()
+    # A mask big enough that cancellation (checked every ~1s) lands mid-run rather than after.
+    jid = db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, mask, "
+                "device_mode, total_hashes) VALUES('t', 0, 3, ?, '?l?l?l?l?l?l?l', 'cpu', 1)",
+                (__import__("hashlib").md5(b"zzzzzzz").hexdigest(),))
+    job = db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,))
+
+    def cancel_soon():
+        time.sleep(1.5)
+        db.ex("UPDATE hashcat_jobs SET status='canceling' WHERE id=?", (jid,))
+    threading.Thread(target=cancel_soon, daemon=True).start()
+    hashcat.run_job(job, settings, should_pause=lambda: False, should_nice=lambda: False)
+
+    row = db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,))
+    assert row["status"] == "canceled"
+
+
+def _write_wordlist(lib_dir, words):
+    p = lib_dir.parent / "wordlist.txt"
+    p.write_text("\n".join(words) + "\n")
+    return p
 
 
 def test_parallel_workers_defaults_to_auto_and_honors_an_override(env, monkeypatch):
