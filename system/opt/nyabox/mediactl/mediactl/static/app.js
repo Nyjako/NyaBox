@@ -100,7 +100,7 @@ $("#forcePwForm").addEventListener("submit", async (e) => {
 
 // ---------------------------------------------------------------- router
 const views = {};
-const ADMIN_ONLY_VIEWS = new Set(["duplicates", "logs", "settings"]);
+const ADMIN_ONLY_VIEWS = new Set(["duplicates", "hashcat", "logs", "settings"]);
 function route() {
   const name = (location.hash || "#overview").slice(1);
   view = views[name] && !(document.body.classList.contains("viewer") && ADMIN_ONLY_VIEWS.has(name)) ? name : "overview";
@@ -183,6 +183,16 @@ views.overview = () => every(3000, async () => {
            <div class="muted small" style="margin-top:8px">${d.dedup.last_scan ? "last checked " + ago(d.dedup.last_scan) : "not checked yet"}</div>`}
       <div class="row" style="margin-top:12px"><a href="#duplicates">review ↗</a></div>
     </div>
+    ${d.hashcat ? `<div class="card"><h3>Hashcat</h3>
+      ${d.hashcat.running
+        ? `<div class="name small">${esc(d.hashcat.running.name || "job #" + d.hashcat.running.id)}</div>
+           <div class="row" style="margin:8px 0"><div style="flex:1">${pctBar(d.hashcat.running.progress, "ok")}</div><b>${(d.hashcat.running.progress || 0).toFixed(1)}%</b></div>
+           <div class="muted small">${esc(d.hashcat.running.speed || "")} · cracked ${d.hashcat.running.cracked_count}/${d.hashcat.running.total_hashes}</div>`
+        : `<div class="row between"><span class="big">${d.hashcat.cracked_total}</span>
+             <span class="muted small">cracked all-time</span></div>
+           <div class="muted small" style="margin-top:8px">${d.hashcat.queued ? d.hashcat.queued + " job(s) queued" : "Idle"}</div>`}
+      <div class="row" style="margin-top:12px"><a href="#hashcat">open ↗</a></div>
+    </div>` : ""}
   </div>
   <div class="card"><h3>Storage</h3><div class="table-wrap"><table>
     <tr><th>Mount</th><th class="hide-sm">Device</th><th style="width:35%">Used</th><th class="num">Free</th><th class="num hide-sm">Size</th></tr>
@@ -1521,13 +1531,168 @@ views.housekeeping = async () => {
   loadUnidentified();
 };
 
+// ---------------------------------------------------------------- hashcat
+const HC_ATTACK_MODES = [[0, "Straight (wordlist)"], [1, "Combinator (two wordlists)"],
+  [3, "Brute-force (mask)"], [6, "Hybrid: wordlist + mask"], [7, "Hybrid: mask + wordlist"]];
+// Mirrors hashcat.py's NEEDS_WORDLIST/NEEDS_WORDLIST2/NEEDS_MASK - which fields an attack mode
+// needs is a small, stable fact about hashcat itself, so it's duplicated here rather than fetched,
+// same as e.g. dupKindLabel above.
+const HC_NEEDS_WORDLIST = new Set([0, 1, 6, 7]);
+const HC_NEEDS_WORDLIST2 = new Set([1]);
+const HC_NEEDS_MASK = new Set([3, 6, 7]);
+let hcHistoryExpanded = new Set();
+
+views.hashcat = async () => {
+  const [devices, algos, wl, settings] = await Promise.all([
+    api("/api/hashcat/devices"), api("/api/hashcat/algorithms"),
+    api("/api/hashcat/wordlists"), api("/api/settings"),
+  ]);
+  if (view !== "hashcat") return;
+  if (!settings.hashcat_enabled) {
+    main.innerHTML = `<div class="empty">Hashcat is turned off. Enable it in <a href="#settings">Settings</a>.</div>`;
+    return;
+  }
+  const algoOptions = algos.algorithms.map((a) => `<option value="${a.mode}">${a.mode} - ${esc(a.name)}</option>`).join("");
+  const wlOptions = () => `<option value="">– choose –</option>` + wl.wordlists.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+  const ruleOptions = `<option value="">(none)</option>` + wl.rules.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+
+  main.innerHTML = `
+  <div class="card"><h2>New job</h2><div class="form">
+    <div><label>Name (optional)</label><input id="hcName" placeholder="e.g. router config backup"></div>
+    <div><label>Algorithm</label><select id="hcAlgo">${algoOptions}</select></div>
+    <div><label>…or custom mode # </label><input id="hcAlgoCustom" type="number" min="0" placeholder="e.g. 22000"></div>
+    <div><label>Attack mode</label><select id="hcAttack">${HC_ATTACK_MODES.map(([m, l]) => `<option value="${m}">${esc(l)}</option>`).join("")}</select></div>
+    <div><label>Device</label><div class="row small" style="gap:14px;margin-top:6px">
+      <label><input type="radio" name="hc_device" value="auto" checked> Auto</label>
+      <label><input type="radio" name="hc_device" value="cpu"> CPU</label>
+      <label title="${devices.has_gpu ? "" : "No GPU device found"}"><input type="radio" name="hc_device" value="gpu" ${devices.has_gpu ? "" : "disabled"}> GPU</label>
+    </div></div>
+    <div class="hc-field" data-field="wordlist"><label>Wordlist</label><select id="hcWordlist">${wlOptions()}</select></div>
+    <div class="hc-field" data-field="wordlist2"><label>Second wordlist (combinator)</label><select id="hcWordlist2">${wlOptions()}</select></div>
+    <div class="hc-field" data-field="mask"><label>Mask</label><input id="hcMask" placeholder="?l?l?l?l?l?l?l?l">
+      <div class="help">hashcat mask syntax: ?l lowercase, ?u uppercase, ?d digit, ?s symbol, ?a any.</div></div>
+    <div><label>Rules (optional)</label><select id="hcRules">${ruleOptions}</select></div>
+    <div><label style="margin-top:22px"><input type="checkbox" id="hcUsername"> Hash lines include a username (user:hash)</label></div>
+    <div class="full"><label>Extra hashcat arguments (advanced)</label><input id="hcExtra" placeholder="--force -O"></div>
+    <div class="full"><label>Hashes (one per line, all the same algorithm)</label>
+      <textarea id="hcHashes" rows="6" placeholder="5f4dcc3b5aa765d61d8327deb882cf99"></textarea>
+      <div class="help">${wl.wordlists.length === 0 ? `No wordlists found in <code>${esc(settings.hashcat_wordlists_dir)}</code> - add some there, or change the folder in <a href="#settings">Settings</a>.` : ""}</div></div>
+    <div class="full"><button class="primary" id="hcSubmit">Queue job</button></div>
+  </div></div>
+  <div id="hcLive"></div>`;
+
+  const updateFields = () => {
+    const mode = Number($("#hcAttack").value);
+    $$(".hc-field").forEach((el) => {
+      const need = { wordlist: HC_NEEDS_WORDLIST, wordlist2: HC_NEEDS_WORDLIST2, mask: HC_NEEDS_MASK }[el.dataset.field];
+      el.style.display = need.has(mode) ? "" : "none";
+    });
+  };
+  $("#hcAttack").onchange = updateFields;
+  updateFields();
+
+  $("#hcSubmit").onclick = async () => {
+    const attack_mode = Number($("#hcAttack").value);
+    const hash_mode = $("#hcAlgoCustom").value !== "" ? Number($("#hcAlgoCustom").value) : Number($("#hcAlgo").value);
+    const device_mode = $("input[name=hc_device]:checked").value;
+    const wordlistName = $("#hcWordlist").value, wordlist2Name = $("#hcWordlist2").value, rulesName = $("#hcRules").value;
+    const toPath = (dir, name) => name ? dir.replace(/\/$/, "") + "/" + name : null;
+    const body = {
+      name: $("#hcName").value, hash_mode, attack_mode, device_mode,
+      hashes: $("#hcHashes").value,
+      wordlist: toPath(settings.hashcat_wordlists_dir, wordlistName),
+      wordlist2: toPath(settings.hashcat_wordlists_dir, wordlist2Name),
+      rules: toPath(settings.hashcat_rules_dir, rulesName),
+      mask: $("#hcMask").value || null,
+      username: $("#hcUsername").checked,
+      extra_args: $("#hcExtra").value,
+    };
+    const r = await act(() => api("/api/hashcat/jobs", { method: "POST", body }), "Queued");
+    if (r) { $("#hcHashes").value = ""; refreshHcLive(); }
+  };
+
+  async function loadHcResults(id) {
+    const box = $(`[data-hcresults="${id}"]`);
+    if (!box) return;
+    box.innerHTML = '<div class="muted small">Loading…</div>';
+    const r = await api(`/api/hashcat/jobs/${id}`);
+    const box2 = $(`[data-hcresults="${id}"]`);
+    if (!box2) return;
+    box2.innerHTML = r.results.length
+      ? `<div class="table-wrap" style="margin-top:8px"><table><tr><th>Hash</th><th>Plaintext</th><th></th></tr>
+          ${r.results.map((x) => `<tr><td class="path">${esc(x.hash)}</td><td>${esc(x.plaintext)}</td>
+            <td><button class="link" data-hccopy="${esc(x.plaintext)}">copy</button></td></tr>`).join("")}</table></div>`
+      : '<div class="muted small">Nothing cracked.</div>';
+    $$("[data-hccopy]", box2).forEach((b) => (b.onclick = () => navigator.clipboard.writeText(b.dataset.hccopy).then(() => toast("Copied"))));
+  }
+
+  function hcJobLine(j) {
+    let devicesLine = "";
+    if (j.devices_json) {
+      try {
+        const ds = JSON.parse(j.devices_json);
+        devicesLine = ds.map((dv) => `${esc(dv.name || "")}${dv.speed ? " " + dv.speed + " H/s" : ""}${dv.temp != null ? " " + dv.temp + "°C" : ""}`).join(" · ");
+      } catch { /* not parseable yet */ }
+    }
+    return `<div class="job">
+      <div class="row"><div class="name" style="flex:1">${esc(j.name || "job #" + j.id)}
+        <div class="muted small">mode ${j.hash_mode} · attack ${j.attack_mode} · ${esc(j.device_mode)}</div></div>
+      <span class="pill ${j.status === "running" ? "ok" : j.status === "paused" ? "warn" : "acc"}">${esc(j.status)}</span>
+      <button class="link danger" data-hccancel="${j.id}">cancel</button></div>
+      ${["running", "paused"].includes(j.status) ? `<div class="row" style="margin-top:8px"><div style="flex:1">${pctBar(j.progress, "ok")}</div>
+        <span class="small">${(j.progress || 0).toFixed(1)}% · ${esc(j.speed || "")} · cracked ${j.cracked_count}/${j.total_hashes}</span></div>` : ""}
+      ${j.message ? `<div class="muted small">${esc(j.message)}</div>` : ""}
+      ${devicesLine ? `<div class="muted small">${devicesLine}</div>` : ""}
+    </div>`;
+  }
+
+  function hcHistoryRow(j) {
+    const open = hcHistoryExpanded.has(j.id);
+    const statusPill = { done: "ok", failed: "bad", canceled: "" };
+    return `<div class="job"><div class="row" style="cursor:pointer" data-hchgroup="${j.id}">
+        <b style="flex:1">${esc(j.name || "job #" + j.id)}</b>
+        <span class="pill ${statusPill[j.status] || ""}">${esc(j.status)}</span>
+        <span class="muted small">${ago(j.finished)}</span>
+        <button class="link">${open ? "hide" : "show"}</button></div>
+      ${j.message ? `<div class="muted small">${esc(j.message)}</div>` : ""}
+      <div data-hcresults="${j.id}"></div>
+      <div class="row" style="margin-top:6px"><button class="link danger" data-hcdelete="${j.id}">delete</button></div>
+    </div>`;
+  }
+
+  async function refreshHcLive() {
+    if (view !== "hashcat") return;
+    const d = await api("/api/hashcat/jobs");
+    if (view !== "hashcat" || !$("#hcLive")) return;
+    const activeAndQueued = [...d.running, ...d.queued];
+    $("#hcLive").innerHTML = `
+    <div class="card"><h2>Running / Queued <span class="muted small">${activeAndQueued.length}</span></h2>
+      ${activeAndQueued.length ? activeAndQueued.map(hcJobLine).join("") : '<div class="empty">No hashcat jobs running or queued.</div>'}
+    </div>
+    <div class="card"><h2>History <span class="muted small">${d.history.length}</span></h2>
+      ${d.history.length ? d.history.map(hcHistoryRow).join("") : '<div class="muted">Nothing finished yet.</div>'}
+    </div>`;
+    $$("[data-hccancel]").forEach((b) => (b.onclick = () => act(() => api(`/api/hashcat/jobs/${b.dataset.hccancel}/cancel`, { method: "POST" }), "Canceling…").then(refreshHcLive)));
+    $$("[data-hcdelete]").forEach((b) => (b.onclick = () => confirm("Delete this job and its results?") &&
+      act(() => api(`/api/hashcat/jobs/${b.dataset.hcdelete}`, { method: "DELETE" }), "Deleted").then(refreshHcLive)));
+    $$("[data-hchgroup]").forEach((el) => (el.onclick = () => {
+      const id = Number(el.dataset.hchgroup);
+      if (hcHistoryExpanded.has(id)) hcHistoryExpanded.delete(id); else hcHistoryExpanded.add(id);
+      refreshHcLive();
+    }));
+    for (const id of hcHistoryExpanded) loadHcResults(id);
+  }
+  await refreshHcLive();
+  timer = setInterval(() => { if (!document.hidden) refreshHcLive(); }, 2000);
+};
+
 // ---------------------------------------------------------------- settings
 views.settings = async () => {
   const s = await api("/api/settings");
   const opt = (name, values) => values.map((v) => `<option ${s[name] === v[0] ? "selected" : ""} value="${v[0]}">${v[1]}</option>`).join("");
   const QUICK_NAV = [["sec-library", "Library"], ["sec-storage", "Storage"], ["sec-encoding", "Encoding"],
-    ["sec-remote", "Remote workers"], ["sec-notify", "Notifications"], ["sec-services", "Services"],
-    ["sec-system", "System"], ["af", "Account"], ["qf", "qBittorrent"]];
+    ["sec-remote", "Remote workers"], ["sec-hashcat", "Hashcat"], ["sec-notify", "Notifications"],
+    ["sec-services", "Services"], ["sec-system", "System"], ["af", "Account"], ["qf", "qBittorrent"]];
   main.innerHTML = `
   <div class="card" style="margin-bottom:14px"><div class="row small" id="setnav">
     ${QUICK_NAV.map(([id, label]) => `<button type="button" class="link" data-jump="${id}">${esc(label)}</button>`).join("")}
@@ -1572,6 +1737,14 @@ views.settings = async () => {
       and enter this dashboard's password when it asks - no separate account to set up, no SMB share involved. It picks up queued encode jobs whenever it's running, downloading and uploading straight over the same connection. You can stop it any time; its current job just goes back in the queue.
       <br>Got a GPU on that computer (AMD or Intel, Linux only)? Add <code>--encoder vaapi</code> to use it instead of software encoding.</div></div>
   </div></div>
+  <div class="card" id="sec-hashcat"><h2>Hashcat</h2><div class="form">
+    <div class="full"><label><input type="checkbox" name="hashcat_enabled" ${s.hashcat_enabled ? "checked" : ""}> Enable the hashcat cracking panel</label>
+      <div class="help">Off by default - a resource-hungry feature most installs never touch. Turn this on to use the <a href="#hashcat">Hashcat</a> page.</div></div>
+    <div><label>While a duplicate scan is running</label><select name="hashcat_during_dedup">${opt("hashcat_during_dedup", [["pause", "Pause hashcat"], ["low_priority", "Keep running, lower priority"], ["always", "Run at full priority (concurrent)"]])}</select></div>
+    <div><label>While an encode job is running</label><select name="hashcat_during_encode">${opt("hashcat_during_encode", [["pause", "Pause hashcat"], ["low_priority", "Keep running, lower priority"], ["always", "Run at full priority (concurrent)"]])}</select></div>
+    <div><label>Wordlists folder</label><input name="hashcat_wordlists_dir" value="${esc(s.hashcat_wordlists_dir)}"></div>
+    <div><label>Rules folder</label><input name="hashcat_rules_dir" value="${esc(s.hashcat_rules_dir)}"></div>
+  </div></div>
   <div class="card" id="sec-notify" style="margin-bottom:14px"><h2>Notifications</h2><div class="form">
     <div class="full"><label>Webhook URL</label><input name="notify_webhook_url" value="${esc(s.notify_webhook_url)}" placeholder="https://ntfy.sh/your-topic-here">
       <div class="help">Pinged when the duplicate scan finishes or the encode queue empties out - either can now run for hours unattended. Works directly with <a href="https://ntfy.sh" target="_blank">ntfy</a> (self-hosted or ntfy.sh); for anything else, it's a plain POST with the message as the body and a Title header. Leave empty to turn off.</div>
@@ -1614,6 +1787,7 @@ views.settings = async () => {
   storageSettings();
   shareSettings();
   folderInput($("#sf [name=scratch_dir]")); folderInput($("#sf [name=default_save_root]"));
+  folderInput($("#sf [name=hashcat_wordlists_dir]")); folderInput($("#sf [name=hashcat_rules_dir]"));
   $("#sf").onsubmit = async (e) => {
     e.preventDefault();
     const f = new FormData(e.target), body = {};
