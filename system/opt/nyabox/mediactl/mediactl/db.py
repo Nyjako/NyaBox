@@ -194,6 +194,21 @@ CREATE TABLE IF NOT EXISTS hashcat_results (
     hash TEXT NOT NULL, plaintext TEXT NOT NULL, cracked REAL
 );
 CREATE INDEX IF NOT EXISTS hashcat_results_job ON hashcat_results(job_id);
+-- A wordlist pulled in from a URL (e.g. a weakpass.com direct link) - tracked the same way a
+-- hashcat job is (polled and run by the worker, one row per download) so a multi-gigabyte pull
+-- over a slow connection survives a web restart and shows live progress instead of blocking a
+-- request. filename is the name it lands under in hashcat_wordlists_dir; a compressed download
+-- (gzip/bzip2/xz/zstd) is kept exactly as downloaded - see hashcat.py's _prepared_wordlist, which
+-- feeds it to hashcat through a pipe instead of ever decompressing a copy to disk.
+CREATE TABLE IF NOT EXISTS wordlist_downloads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',  -- queued downloading done failed canceled
+    bytes_done INTEGER NOT NULL DEFAULT 0, bytes_total INTEGER,
+    message TEXT, created REAL, started REAL, finished REAL
+);
+CREATE INDEX IF NOT EXISTS wordlist_downloads_status ON wordlist_downloads(status);
 """
 
 _local = threading.local()

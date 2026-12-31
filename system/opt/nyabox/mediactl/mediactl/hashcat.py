@@ -17,11 +17,15 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +34,13 @@ from . import db
 log = logging.getLogger("mediactl.hashcat")
 
 HASHCAT = os.environ.get("HASHCAT", "hashcat")
+
+# hashcat's stdout is fully (block) buffered whenever it isn't a tty, so if it crashes mid-run -
+# as it does on at least one box, SIGSEGV while probing the OpenCL backend - whatever it had
+# printed since the last flush is lost with it, leaving only the startup banner to show for a
+# crash. Prepending this to every hashcat invocation forces line buffering instead, so each line
+# it prints survives even if the next one never comes.
+_UNBUFFERED = ["stdbuf", "-oL", "-eL"]
 
 # A curated convenience list, not a hard limit - the UI also accepts a raw numeric -m mode for
 # anything not listed here.
@@ -79,13 +90,7 @@ def list_devices() -> list[dict]:
     means an empty list, which the UI shows as "no devices found" and a `device_mode="gpu"` job
     will fail with hashcat's own error instead of silently running on the wrong hardware."""
     try:
-        # stdbuf -oL/-eL: hashcat's stdout is fully (block) buffered whenever it isn't a tty, so
-        # if it crashes mid-run - as it does on at least one box, SIGSEGV while probing the
-        # OpenCL backend - whatever it had printed since the last flush is lost with it, and the
-        # log below ends up with just the startup banner. Forcing line buffering means every line
-        # it prints survives even if the next one never comes.
-        out = subprocess.run(["stdbuf", "-oL", "-eL", HASHCAT, "-I"],
-                              capture_output=True, text=True, timeout=30)
+        out = subprocess.run([*_UNBUFFERED, HASHCAT, "-I"], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
         log.warning("hashcat -I failed: %s", e)
         return []
@@ -274,6 +279,64 @@ class Canceled(Exception):
     pass
 
 
+# Extension -> decompressor binary. gzip/bzip2/xz/zstd only - whatever a wordlist a user actually
+# downloads (e.g. from weakpass.com) tends to come as; anything else (plain text, or an unknown
+# extension) is left alone and used as a normal file.
+_DECOMPRESSORS = {".gz": "gzip", ".bz2": "bzip2", ".xz": "xz", ".zst": "zstd"}
+# Exposed for web.py's job validation: a distributed (remote-workers) job can't use one of these -
+# see _prepared_wordlist below for why.
+COMPRESSED_EXTS = frozenset(_DECOMPRESSORS)
+
+
+@contextmanager
+def _prepared_wordlist(job: dict):
+    """A compressed wordlist/wordlist2 (by extension - see _DECOMPRESSORS) is never decompressed to
+    disk: each one gets its own named pipe, fed by the matching decompressor binary in a background
+    process, and hashcat is pointed at the pipe instead of the real file - so a multi-gigabyte
+    download never needs a second, uncompressed copy sitting next to it. Reading from a FIFO blocks
+    once nothing more has been produced, so hashcat's own pause (SIGSTOP) and the decompressor's
+    pipe backpressure line up for free; nothing extra to pause/resume here.
+
+    Only used by run_job, which always reads a wordlist once, start to finish - run_slice's
+    --skip/--limit needs to seek within the file, which a pipe can't do, so a compressed wordlist is
+    refused upfront when distributed/remote workers are in play (see web.py's _validate_hashcat_job)
+    rather than silently mishandled here.
+
+    Yields a shallow copy of `job` with wordlist/wordlist2 swapped to their pipe, for build_command
+    to consume - the original `job` dict (and its real paths) is left untouched for every other use
+    (recording results, re-displaying the job, etc)."""
+    patched = dict(job)
+    procs: list[subprocess.Popen] = []
+    tmpdir: str | None = None
+    try:
+        for field in ("wordlist", "wordlist2"):
+            src = job.get(field)
+            tool = _DECOMPRESSORS.get(Path(src).suffix.lower()) if src else None
+            if not tool:
+                continue
+            if tmpdir is None:
+                tmpdir = tempfile.mkdtemp(prefix="hc-fifo-")
+            fifo = os.path.join(tmpdir, field)
+            os.mkfifo(fifo)
+            # The shell - in its own child process, not this one - does the `>` open on the FIFO:
+            # opening a FIFO for write blocks until a reader shows up, so doing that open here
+            # instead would block this worker thread until hashcat gets around to reading it.
+            procs.append(subprocess.Popen(
+                ["sh", "-c", f"exec {tool} -dc {shlex.quote(src)} > {shlex.quote(fifo)}"]))
+            patched[field] = fifo
+        yield patched
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def run_job(job: dict, settings: dict, should_pause: Callable[[], bool],
             should_nice: Callable[[], bool]) -> None:
     """Runs one hashcat_jobs row to completion, updating its DB row and hashcat_results as it
@@ -294,51 +357,52 @@ def run_job(job: dict, settings: dict, should_pause: Callable[[], bool],
 
     proc = None
     try:
-        cmd = build_command(job, hash_file, potfile)
-        log.info("hashcat job %s: %s", jid, " ".join(cmd))
-        niced = should_nice()
-        spawn_cmd = ["nice", "-n", "19", "ionice", "-c", "3", *cmd] if niced else cmd
-        with open(errlog, "w") as ef:
-            proc = subprocess.Popen(spawn_cmd, stdout=subprocess.PIPE, stderr=ef, text=True, bufsize=1)
-            status: dict = {"progress": 0.0, "speed": "", "devices": [], "_stdout_tail": deque(maxlen=10)}
-            reader = threading.Thread(target=_read_status, args=(proc.stdout, status), daemon=True)
-            reader.start()
-            paused = False
-            last_check = 0.0
-            while proc.poll() is None:
-                time.sleep(1)
-                row = db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))
-                if row and row["status"] == "canceling":
-                    if paused:
-                        proc.send_signal(signal.SIGCONT)
-                    proc.terminate()
-                    try:
-                        proc.wait(30)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    raise Canceled("canceled")
-                if time.time() - last_check > 10:
-                    last_check = time.time()
-                    want_pause = should_pause()
-                    if want_pause and not paused:
-                        proc.send_signal(signal.SIGSTOP)
-                        paused = True
-                        db.ex("UPDATE hashcat_jobs SET status='paused', "
-                              "message='paused: dedup/encode active' WHERE id=?", (jid,))
-                    elif not want_pause and paused:
-                        proc.send_signal(signal.SIGCONT)
-                        paused = False
-                        db.ex("UPDATE hashcat_jobs SET status='running', message=NULL WHERE id=?", (jid,))
-                    want_nice = should_nice()
-                    if want_nice != niced:
-                        niced = want_nice
-                        _renice(proc.pid, niced)
-                    cracked = _record_results(jid, job, hash_file, potfile)
-                    db.ex("UPDATE hashcat_jobs SET cracked_count=? WHERE id=?", (cracked, jid))
-                if not paused:
-                    db.ex("UPDATE hashcat_jobs SET progress=?, speed=?, devices_json=? WHERE id=?",
-                          (status["progress"], status["speed"], json.dumps(status["devices"]), jid))
-            reader.join(5)
+        with _prepared_wordlist(job) as runjob:
+            cmd = build_command(runjob, hash_file, potfile)
+            log.info("hashcat job %s: %s", jid, " ".join(cmd))
+            niced = should_nice()
+            spawn_cmd = ["nice", "-n", "19", "ionice", "-c", "3", *_UNBUFFERED, *cmd] if niced else [*_UNBUFFERED, *cmd]
+            with open(errlog, "w") as ef:
+                proc = subprocess.Popen(spawn_cmd, stdout=subprocess.PIPE, stderr=ef, text=True, bufsize=1)
+                status: dict = {"progress": 0.0, "speed": "", "devices": [], "_stdout_tail": deque(maxlen=10)}
+                reader = threading.Thread(target=_read_status, args=(proc.stdout, status), daemon=True)
+                reader.start()
+                paused = False
+                last_check = 0.0
+                while proc.poll() is None:
+                    time.sleep(1)
+                    row = db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))
+                    if row and row["status"] == "canceling":
+                        if paused:
+                            proc.send_signal(signal.SIGCONT)
+                        proc.terminate()
+                        try:
+                            proc.wait(30)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        raise Canceled("canceled")
+                    if time.time() - last_check > 10:
+                        last_check = time.time()
+                        want_pause = should_pause()
+                        if want_pause and not paused:
+                            proc.send_signal(signal.SIGSTOP)
+                            paused = True
+                            db.ex("UPDATE hashcat_jobs SET status='paused', "
+                                  "message='paused: dedup/encode active' WHERE id=?", (jid,))
+                        elif not want_pause and paused:
+                            proc.send_signal(signal.SIGCONT)
+                            paused = False
+                            db.ex("UPDATE hashcat_jobs SET status='running', message=NULL WHERE id=?", (jid,))
+                        want_nice = should_nice()
+                        if want_nice != niced:
+                            niced = want_nice
+                            _renice(proc.pid, niced)
+                        cracked = _record_results(jid, job, hash_file, potfile)
+                        db.ex("UPDATE hashcat_jobs SET cracked_count=? WHERE id=?", (cracked, jid))
+                    if not paused:
+                        db.ex("UPDATE hashcat_jobs SET progress=?, speed=?, devices_json=? WHERE id=?",
+                              (status["progress"], status["speed"], json.dumps(status["devices"]), jid))
+                reader.join(5)
 
         returncode = proc.returncode
         cracked = _record_results(jid, job, hash_file, potfile)
@@ -413,7 +477,7 @@ def run_slice(job: dict, settings: dict, skip: int, limit: int, should_pause: Ca
         if limit:
             cmd += ["--limit", str(limit)]
         niced = should_nice()
-        spawn_cmd = ["nice", "-n", "19", "ionice", "-c", "3", *cmd] if niced else cmd
+        spawn_cmd = ["nice", "-n", "19", "ionice", "-c", "3", *_UNBUFFERED, *cmd] if niced else [*_UNBUFFERED, *cmd]
         with open(errlog, "w") as ef:
             proc = subprocess.Popen(spawn_cmd, stdout=subprocess.PIPE, stderr=ef, text=True, bufsize=1)
             status: dict = {"progress": 0.0, "speed": "", "devices": [], "_stdout_tail": deque(maxlen=10)}

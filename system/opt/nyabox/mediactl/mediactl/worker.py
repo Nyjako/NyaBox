@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import db, hashcat, logsetup, notify, remote_hashcat
+from . import db, hashcat, logsetup, notify, remote_hashcat, wordlist_dl
 from .bench import BenchmarkError, compare as bench_compare
 from .clients import Jellyfin
 from .dedup import run_dedup_scan
@@ -183,18 +183,36 @@ def _hashcat_loop() -> None:
         time.sleep(2)
 
 
+def _wordlist_download_loop() -> None:
+    while not _stop:
+        try:
+            row = db.q1("SELECT * FROM wordlist_downloads WHERE status='queued' ORDER BY id LIMIT 1")
+            if row:
+                def is_canceled() -> bool:
+                    r = db.q1("SELECT status FROM wordlist_downloads WHERE id=?", (row["id"],))
+                    return bool(r) and r["status"] == "canceling"
+                wordlist_dl.run_download(row, db.get_settings(), is_canceled)
+                continue
+        except Exception:  # noqa: BLE001 - must never take the thread down
+            log.exception("wordlist download loop iteration failed")
+        time.sleep(2)
+
+
 def main() -> None:
     logsetup.configure()
     signal.signal(signal.SIGTERM, _on_term)
     _detect_devices()
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
     threading.Thread(target=_hashcat_loop, daemon=True).start()
+    threading.Thread(target=_wordlist_download_loop, daemon=True).start()
 
     # Jobs left "running" by a crash/reboot go back to the queue.
     db.ex("UPDATE jobs SET status='queued', progress=0 WHERE status IN ('running','paused')")
     db.ex("UPDATE jobs SET status='canceled' WHERE status='canceling'")
     db.ex("UPDATE hashcat_jobs SET status='queued', progress=0 WHERE status IN ('running','paused')")
     db.ex("UPDATE hashcat_jobs SET status='canceled' WHERE status='canceling'")
+    db.ex("UPDATE wordlist_downloads SET status='queued' WHERE status='downloading'")
+    db.ex("UPDATE wordlist_downloads SET status='canceled' WHERE status='canceling'")
     db.set_state("scan", {"running": False})
     clean_scratch(db.get_settings())
     last_housekeeping = 0.0

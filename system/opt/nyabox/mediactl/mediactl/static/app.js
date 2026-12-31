@@ -1563,6 +1563,21 @@ views.hashcat = async () => {
   const ruleOptions = `<option value="">(none)</option>` + wl.rules.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
 
   main.innerHTML = `
+  <div class="card"><h2>Wordlists</h2>
+    <div class="form">
+      <div><label>URL, magnet link, or .torrent URL (e.g. a weakpass.com link)</label>
+        <input id="hcDlUrl" placeholder="https://... or magnet:?xt=urn:btih:…"></div>
+      <div><label>Save as (optional, ignored for a torrent)</label><input id="hcDlName" placeholder="leave blank to use the URL's own name"></div>
+      <div class="full"><button class="primary" id="hcDlSubmit">Download</button>
+        <div class="help">A direct link is downloaded in the background by the worker, so a large
+          file over a slow connection won't block the dashboard; a compressed one (.gz/.bz2/.xz/.zst)
+          is kept compressed - hashcat reads it straight through a pipe, no decompressing it yourself.
+          A magnet or .torrent link instead goes through qBittorrent, saved to this same folder -
+          track its progress on the <a href="#downloads">Downloads</a> page.</div>
+      </div>
+    </div>
+    <div id="hcDownloads"></div>
+  </div>
   <div class="card"><h2>New job</h2><div class="form">
     <div><label>Name (optional)</label><input id="hcName" placeholder="e.g. router config backup"></div>
     <div><label>Algorithm</label><select id="hcAlgo">${algoOptions}</select></div>
@@ -1599,6 +1614,53 @@ views.hashcat = async () => {
   };
   $("#hcAttack").onchange = updateFields;
   updateFields();
+
+  function renderWordlistOptions() {
+    const rOptions = `<option value="">(none)</option>` + wl.rules.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+    for (const [sel, html] of [[$("#hcWordlist"), wlOptions()], [$("#hcWordlist2"), wlOptions()], [$("#hcRules"), rOptions]]) {
+      if (!sel) continue;
+      const v = sel.value;
+      sel.innerHTML = html;
+      if ([...sel.options].some((o) => o.value === v)) sel.value = v;
+    }
+  }
+
+  $("#hcDlSubmit").onclick = async () => {
+    const url = $("#hcDlUrl").value.trim();
+    if (!url) return;
+    const r = await act(() => api("/api/hashcat/wordlists/download", {
+      method: "POST", body: { url, filename: $("#hcDlName").value.trim() },
+    }));
+    if (r) {
+      toast(r.torrent ? "Sent to qBittorrent - see the Downloads page" : "Download queued");
+      $("#hcDlUrl").value = ""; $("#hcDlName").value = ""; refreshHcLive();
+    }
+  };
+
+  function dlSizeLine(d) {
+    const mb = (n) => (n / 1e6).toFixed(1) + " MB";
+    if (d.status === "downloading" && d.bytes_total) {
+      const pct = (100 * d.bytes_done / d.bytes_total).toFixed(1);
+      return `${pctBar(Number(pct), "ok")}<span class="small">${pct}% · ${mb(d.bytes_done)} / ${mb(d.bytes_total)}</span>`;
+    }
+    if (d.status === "downloading") return `<span class="small">${mb(d.bytes_done)} downloaded (size unknown)</span>`;
+    if (d.status === "done") return `<span class="small">${mb(d.bytes_done)}</span>`;
+    return "";
+  }
+
+  function dlLine(d) {
+    const statusPill = { done: "ok", failed: "bad", canceled: "", canceling: "warn" };
+    return `<div class="job">
+      <div class="row"><b style="flex:1">${esc(d.filename)}</b>
+        <span class="pill ${statusPill[d.status] || "acc"}">${esc(d.status)}</span>
+        ${["queued", "downloading"].includes(d.status) ? `<button class="link danger" data-dlcancel="${d.id}">cancel</button>` : ""}
+        ${["done", "failed", "canceled"].includes(d.status) ? `<button class="link danger" data-dldelete="${d.id}">clear</button>` : ""}
+      </div>
+      <div class="muted small" style="word-break:break-all">${esc(d.url)}</div>
+      ${dlSizeLine(d)}
+      ${d.message ? `<div class="muted small">${esc(d.message)}</div>` : ""}
+    </div>`;
+  }
 
   const toPath = (dir, name) => name ? dir.replace(/\/$/, "") + "/" + name : null;
   const fromPath = (dir, path) => path && path.startsWith(dir.replace(/\/$/, "") + "/") ? path.slice(dir.replace(/\/$/, "").length + 1) : "";
@@ -1726,8 +1788,21 @@ views.hashcat = async () => {
 
   async function refreshHcLive() {
     if (view !== "hashcat") return;
-    const d = await api("/api/hashcat/jobs");
+    const [d, dl, freshWl] = await Promise.all([
+      api("/api/hashcat/jobs"), api("/api/hashcat/wordlists/downloads"), api("/api/hashcat/wordlists"),
+    ]);
     if (view !== "hashcat" || !$("#hcLive")) return;
+    wl.wordlists = freshWl.wordlists;
+    wl.rules = freshWl.rules;
+    renderWordlistOptions();
+    if ($("#hcDownloads")) {
+      $("#hcDownloads").innerHTML = dl.downloads.length
+        ? dl.downloads.map(dlLine).join("") : '<div class="muted small">No downloads yet.</div>';
+      $$("[data-dlcancel]").forEach((b) => (b.onclick = () =>
+        act(() => api(`/api/hashcat/wordlists/downloads/${b.dataset.dlcancel}/cancel`, { method: "POST" }), "Canceling…").then(refreshHcLive)));
+      $$("[data-dldelete]").forEach((b) => (b.onclick = () =>
+        act(() => api(`/api/hashcat/wordlists/downloads/${b.dataset.dldelete}`, { method: "DELETE" }), "Cleared").then(refreshHcLive)));
+    }
     const activeAndQueued = [...d.running, ...d.queued];
     $("#hcLive").innerHTML = `
     <div class="card"><h2>Running / Queued <span class="muted small">${activeAndQueued.length}</span></h2>

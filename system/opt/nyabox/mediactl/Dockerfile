@@ -20,9 +20,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # IGC/LLVM toolchain (libigc1, libllvmspirvlib11, libopencl-clang11, ...) alongside the one
 # Jellyfin's own NEO build already depends on - two incompatible compiler stacks sharing the
 # same OpenCL runtime is a known crash. Just add hashcat; the Intel runtime is already there.
+# bzip2/xz-utils/zstd: decompressors for a downloaded wordlist hashcat.py feeds it through a pipe
+# without ever writing out an uncompressed copy (gzip's already part of every Debian image).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv util-linux procps smbclient \
-    hashcat \
+    hashcat bzip2 xz-utils zstd \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/venv
 

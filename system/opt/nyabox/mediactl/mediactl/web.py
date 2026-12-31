@@ -593,6 +593,73 @@ def hashcat_wordlists():
     return {"wordlists": listing(s["hashcat_wordlists_dir"]), "rules": listing(s["hashcat_rules_dir"])}
 
 
+class WordlistDownloadReq(BaseModel):
+    url: str
+    filename: str = ""
+
+
+@app.post("/api/hashcat/wordlists/download", dependencies=[Depends(require_admin)])
+def download_wordlist(req: WordlistDownloadReq):
+    """Queues a URL (e.g. a weakpass.com direct link) for the worker to pull into
+    hashcat_wordlists_dir in the background - see wordlist_dl.py. A compressed download is kept
+    exactly as it arrives; hashcat.py reads it through a pipe when a job actually uses it, so there
+    is no separate "decompress" step anywhere in this flow.
+
+    A magnet link, or a URL to a .torrent file, goes through qBittorrent instead (already on this
+    box for media downloads, so no reason to reimplement its progress/resume/multi-file handling
+    here) - same destination folder, but tracked on the Downloads page rather than this one."""
+    url = req.url.strip()
+    wl_dir = db.get_settings()["hashcat_wordlists_dir"]
+    if url.startswith("magnet:") or url.lower().split("?", 1)[0].endswith(".torrent"):
+        _ensure_dir(wl_dir)
+        _svc(lambda: qbit.add_magnet(url, wl_dir))
+        return {"torrent": True}
+    if not url.lower().startswith(("http://", "https://")):
+        raise HTTPException(400, "paste a direct download link, a magnet link, or a .torrent URL")
+    name = req.filename.strip() or url.rsplit("/", 1)[-1].split("?", 1)[0]
+    name = os.path.basename(name)
+    if not name or "/" in name or name.startswith("."):
+        raise HTTPException(400, "couldn't work out a filename - set one explicitly")
+    # Rather than overwrite (or collide mid-download with) an existing file of the same name.
+    base, ext = os.path.splitext(name)
+    candidate, n = name, 1
+    existing = {e.name for e in os.scandir(wl_dir)} if os.path.isdir(wl_dir) else set()
+    while candidate in existing or (candidate + ".part") in existing:
+        n += 1
+        candidate = f"{base} ({n}){ext}"
+    rid = db.ex("INSERT INTO wordlist_downloads(url, filename, created) VALUES(?,?,?)",
+                (url, candidate, time.time()))
+    return {"id": rid, "filename": candidate}
+
+
+@app.get("/api/hashcat/wordlists/downloads", dependencies=[Depends(auth)])
+def list_wordlist_downloads():
+    return {"downloads": db.q("SELECT * FROM wordlist_downloads ORDER BY id DESC LIMIT 100")}
+
+
+@app.post("/api/hashcat/wordlists/downloads/{did}/cancel", dependencies=[Depends(require_admin)])
+def cancel_wordlist_download(did: int):
+    row = db.q1("SELECT status FROM wordlist_downloads WHERE id=?", (did,))
+    if not row:
+        raise HTTPException(404)
+    if row["status"] == "queued":
+        db.ex("UPDATE wordlist_downloads SET status='canceled', finished=? WHERE id=?", (time.time(), did))
+    elif row["status"] == "downloading":
+        db.ex("UPDATE wordlist_downloads SET status='canceling' WHERE id=?", (did,))
+    return {"ok": True}
+
+
+@app.delete("/api/hashcat/wordlists/downloads/{did}", dependencies=[Depends(require_admin)])
+def delete_wordlist_download(did: int):
+    row = db.q1("SELECT status FROM wordlist_downloads WHERE id=?", (did,))
+    if not row:
+        raise HTTPException(404)
+    if row["status"] in ("queued", "downloading", "canceling"):
+        raise HTTPException(409, "cancel it first")
+    db.ex("DELETE FROM wordlist_downloads WHERE id=?", (did,))
+    return {"ok": True}
+
+
 @app.get("/api/hashcat/jobs", dependencies=[Depends(auth)])
 def hashcat_jobs():
     running = db.q("SELECT * FROM hashcat_jobs WHERE status IN ('running','paused','canceling') "
@@ -634,6 +701,14 @@ def _validate_hashcat_job(req: HashcatJobReq) -> list[str]:
         raise HTTPException(400, "combinator mode needs a second wordlist")
     if req.attack_mode in hashcat.NEEDS_MASK and not req.mask:
         raise HTTPException(400, "this attack mode needs a mask")
+    # A compressed wordlist is streamed through a pipe that only ever reads start-to-finish (see
+    # hashcat.py's _prepared_wordlist) - fine for a job run whole by one worker, but a distributed
+    # job's --skip/--limit slices need to seek within the file, which a pipe can't do.
+    compressed = [p for p in (req.wordlist, req.wordlist2)
+                  if p and Path(p).suffix.lower() in hashcat.COMPRESSED_EXTS]
+    if compressed and db.get_settings()["hashcat_remote_workers_enabled"]:
+        raise HTTPException(400, "a compressed wordlist can't be used with remote workers enabled "
+                                  "- turn those off for this job, or decompress the wordlist first")
     return lines
 
 
