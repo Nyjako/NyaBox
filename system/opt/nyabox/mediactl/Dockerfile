@@ -14,17 +14,30 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # VAAPI tone-mapping (jellyfin-metapackages' Dockerfile.amd64 dpkg -i's intel-opencl-icd straight
 # from Intel's GitHub releases, deliberately bypassing Debian's apt package - their own comment:
 # "Do not use the intel-opencl-icd package from repo since they will not build with
-# RELEASE_WITH_REGKEYS enabled"). Installing apt's intel-opencl-icd on top (as this line used to)
-# segfaulted hashcat -I on real hardware: when apt's candidate outranks the version Jellyfin
-# pinned, `apt-get install` silently upgrades it, pulling in a second, independently-versioned
-# IGC/LLVM toolchain (libigc1, libllvmspirvlib11, libopencl-clang11, ...) alongside the one
-# Jellyfin's own NEO build already depends on - two incompatible compiler stacks sharing the
-# same OpenCL runtime is a known crash. Just add hashcat; the Intel runtime is already there.
+# RELEASE_WITH_REGKEYS enabled"). An earlier version of this line also apt-installed Debian's own
+# intel-opencl-icd on top, which risked a second, independently-versioned IGC/LLVM toolchain
+# alongside Jellyfin's - that's fixed by just not doing that; the Intel runtime is already there.
+#
+# That alone didn't fix it, though: Debian's own `hashcat` package (6.2.6, itself years behind
+# upstream) segfaults in -I - the simplest possible invocation - with no OpenCL device or ICD
+# involved at all (confirmed on real hardware: still crashes with OCL_ICD_FILENAMES pointed at a
+# path that doesn't exist, so there's nothing for it to even probe). That's a bug in Debian's
+# build, not the GPU runtime - installing upstream's own release instead sidesteps it entirely
+# (and brings ~160 unrelated bug fixes along with it over such an old packaged version).
+ARG HASHCAT_VERSION=8.1.0
 # bzip2/xz-utils/zstd: decompressors for a downloaded wordlist hashcat.py feeds it through a pipe
 # without ever writing out an uncompressed copy (gzip's already part of every Debian image).
+# p7zip-full/curl: only needed to fetch+extract the hashcat release below, kept installed
+# afterward too - both are small and harmless to have around in a box that already runs attached
+# to the internet for RSS/torrents.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv util-linux procps smbclient \
-    hashcat bzip2 xz-utils zstd \
+    bzip2 xz-utils zstd p7zip-full curl \
+ && curl -fsSL -o /tmp/hashcat.7z \
+    "https://github.com/hashcat/hashcat/releases/download/v${HASHCAT_VERSION}/hashcat-${HASHCAT_VERSION}.7z" \
+ && 7zr x -o/opt /tmp/hashcat.7z \
+ && ln -s "/opt/hashcat-${HASHCAT_VERSION}/hashcat.bin" /usr/local/bin/hashcat \
+ && rm -f /tmp/hashcat.7z \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/venv
 

@@ -10,7 +10,14 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg shellcheck nftables hashcat
+          sudo apt-get install -y -qq ffmpeg shellcheck nftables p7zip-full
+          # Distro-packaged hashcat is years behind upstream and (confirmed on real hardware)
+          # segfaults in -I - see the Dockerfile for the full story. Install the same upstream
+          # release the production image uses, so CI exercises the same binary that ships.
+          curl -fsSL -o /tmp/hashcat.7z \
+            "https://github.com/hashcat/hashcat/releases/download/v8.1.0/hashcat-8.1.0.7z"
+          sudo 7zr x -o/opt /tmp/hashcat.7z
+          sudo ln -s /opt/hashcat-8.1.0/hashcat.bin /usr/local/bin/hashcat
           pip install fastapi uvicorn httpx psutil python-multipart pytest
       - name: Shellcheck
         run: make lint
