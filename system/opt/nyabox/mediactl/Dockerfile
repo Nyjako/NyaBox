@@ -10,13 +10,19 @@ ENV DEBIAN_FRONTEND=noninteractive \
     FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe \
     MEDIACTL_DATA=/srv/nyabox/mediactl
 
-# intel-opencl-icd (Debian/Ubuntu's Intel Compute Runtime) gives hashcat's OpenCL backend access
-# to the same iGPU this image already passes through for Quick Sync (see stack.sh's /dev/dri
-# passthrough) - separate silicon (EU/shader array vs. the media engine), so the two don't compete
-# for the same fixed-function hardware, only general memory bandwidth/thermal headroom.
+# hashcat's OpenCL backend reuses the same Intel GPU runtime this base image already carries for
+# VAAPI tone-mapping (jellyfin-metapackages' Dockerfile.amd64 dpkg -i's intel-opencl-icd straight
+# from Intel's GitHub releases, deliberately bypassing Debian's apt package - their own comment:
+# "Do not use the intel-opencl-icd package from repo since they will not build with
+# RELEASE_WITH_REGKEYS enabled"). Installing apt's intel-opencl-icd on top (as this line used to)
+# segfaulted hashcat -I on real hardware: when apt's candidate outranks the version Jellyfin
+# pinned, `apt-get install` silently upgrades it, pulling in a second, independently-versioned
+# IGC/LLVM toolchain (libigc1, libllvmspirvlib11, libopencl-clang11, ...) alongside the one
+# Jellyfin's own NEO build already depends on - two incompatible compiler stacks sharing the
+# same OpenCL runtime is a known crash. Just add hashcat; the Intel runtime is already there.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv util-linux procps smbclient \
-    hashcat intel-opencl-icd \
+    hashcat \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/venv
 
