@@ -1643,6 +1643,136 @@ def test_dismiss_job_404_for_unknown_id(web_client):
     assert client.delete("/api/jobs/9999").status_code == 404
 
 
+# ------------------------------------------------------------------ hashcat API
+def test_hashcat_devices_and_algorithms_are_well_formed(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.get("/api/hashcat/devices")
+    assert r.status_code == 200
+    body = r.json()
+    assert "devices" in body and "has_gpu" in body
+
+    r = client.get("/api/hashcat/algorithms")
+    assert r.status_code == 200
+    algos = r.json()["algorithms"]
+    assert {"mode": 0, "name": "MD5"} in algos
+
+
+def test_hashcat_wordlists_lists_files_under_the_configured_dirs(web_client, tmp_path):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    wdir = tmp_path / "wordlists"; wdir.mkdir()
+    rdir = tmp_path / "rules"; rdir.mkdir()
+    (wdir / "rockyou.txt").write_text("a\n")
+    (wdir / ".hidden").write_text("x\n")
+    (rdir / "best64.rule").write_text(":\n")
+    web.db.set_settings({"hashcat_wordlists_dir": str(wdir), "hashcat_rules_dir": str(rdir)})
+
+    r = client.get("/api/hashcat/wordlists")
+    assert r.status_code == 200
+    assert r.json() == {"wordlists": ["rockyou.txt"], "rules": ["best64.rule"]}
+
+
+def test_create_hashcat_job_rejects_unknown_attack_mode(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/hashcat/jobs", json={"hash_mode": 0, "attack_mode": 9, "hashes": "abc"})
+    assert r.status_code == 400
+
+
+def test_create_hashcat_job_rejects_empty_hashes(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/hashcat/jobs", json={"hash_mode": 0, "attack_mode": 0,
+                                                "hashes": "  \n  ", "wordlist": "/w/a.txt"})
+    assert r.status_code == 400
+
+
+def test_create_hashcat_job_requires_mask_for_brute_force(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/hashcat/jobs", json={"hash_mode": 0, "attack_mode": 3, "hashes": "abc"})
+    assert r.status_code == 400
+
+
+def test_create_hashcat_job_requires_wordlist_for_straight_mode(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/hashcat/jobs", json={"hash_mode": 0, "attack_mode": 0, "hashes": "abc"})
+    assert r.status_code == 400
+
+
+def test_create_hashcat_job_requires_second_wordlist_for_combinator(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    r = client.post("/api/hashcat/jobs", json={"hash_mode": 0, "attack_mode": 1, "hashes": "abc",
+                                                "wordlist": "/w/a.txt"})
+    assert r.status_code == 400
+
+
+def test_hashcat_job_create_list_get_cancel_delete_round_trip(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+
+    r = client.post("/api/hashcat/jobs", json={
+        "name": "test job", "hash_mode": 0, "attack_mode": 0,
+        "hashes": "aaa\nbbb\n\n", "wordlist": "/w/rockyou.txt"})
+    assert r.status_code == 200
+    jid = r.json()["id"]
+    row = web.db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,))
+    assert row["status"] == "queued" and row["total_hashes"] == 2 and row["hashes"] == "aaa\nbbb"
+
+    listed = client.get("/api/hashcat/jobs").json()
+    assert any(j["id"] == jid for j in listed["queued"])
+
+    got = client.get(f"/api/hashcat/jobs/{jid}").json()
+    assert got["job"]["id"] == jid and got["results"] == []
+
+    assert client.post(f"/api/hashcat/jobs/{jid}/cancel").status_code == 200
+    assert web.db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "canceled"
+
+    assert client.delete(f"/api/hashcat/jobs/{jid}").status_code == 200
+    assert web.db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,)) is None
+
+
+def test_cancel_running_hashcat_job_marks_it_canceling_not_canceled(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    jid = web.db.ex("INSERT INTO hashcat_jobs(name, hash_mode, hashes, status) "
+                     "VALUES('t', 0, 'x', 'running')")
+    assert client.post(f"/api/hashcat/jobs/{jid}/cancel").status_code == 200
+    assert web.db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "canceling"
+
+
+def test_delete_running_hashcat_job_is_refused(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    jid = web.db.ex("INSERT INTO hashcat_jobs(name, hash_mode, hashes, status) "
+                     "VALUES('t', 0, 'x', 'running')")
+    r = client.delete(f"/api/hashcat/jobs/{jid}")
+    assert r.status_code == 409
+    assert web.db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,)) is not None
+
+
+def test_hashcat_job_404_for_unknown_id(web_client):
+    client, _web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.get("/api/hashcat/jobs/9999").status_code == 404
+    assert client.post("/api/hashcat/jobs/9999/cancel").status_code == 404
+    assert client.delete("/api/hashcat/jobs/9999").status_code == 404
+
+
+def test_overview_includes_hashcat_only_when_enabled(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    assert client.get("/api/overview").json()["hashcat"] is None
+
+    web.db.set_settings({"hashcat_enabled": True})
+    web.db.ex("INSERT INTO hashcat_results(job_id, hash, plaintext, cracked) VALUES(1,'a','b',0)")
+    body = client.get("/api/overview").json()["hashcat"]
+    assert body["cracked_total"] == 1 and body["queued"] == 0 and body["running"] is None
+
+
 def test_clear_history_scoped_to_one_status_leaves_the_rest(web_client):
     client, web, *_ = web_client
     client.post("/api/login", json={"password": "changeme"})
