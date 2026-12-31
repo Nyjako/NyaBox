@@ -461,6 +461,7 @@ def run_slice(job: dict, settings: dict, skip: int, limit: int, should_pause: Ca
             f.write("\n")
 
     proc = None
+    failed = False
     seen: set[str] = set()
 
     def report_new() -> None:
@@ -517,14 +518,19 @@ def run_slice(job: dict, settings: dict, skip: int, limit: int, should_pause: Ca
         report_new()
         if returncode in (0, 1):
             return "done", ""
+        failed = True
         return "failed", _failure_tail(errlog, status)
     except Canceled:
         return "canceled", "canceled"
     except Exception as e:  # noqa: BLE001 - a bad slice must never crash the worker
         log.exception("hashcat slice of job %s failed", jid)
+        failed = True
         return "failed", str(e)[:500]
     finally:
-        if errlog.exists():
+        # Kept on failure (same as run_job's own errlog) - the "failed" message is only ever a
+        # truncated 3-line tail (see _failure_tail), and a GPU/OpenCL backend crash is exactly the
+        # kind of failure where the full output actually matters for diagnosing it afterward.
+        if errlog.exists() and not failed:
             errlog.unlink(missing_ok=True)
 
 
