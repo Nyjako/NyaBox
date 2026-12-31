@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import db, logsetup, notify
+from . import db, hashcat, logsetup, notify
 from .bench import BenchmarkError, compare as bench_compare
 from .clients import Jellyfin
 from .dedup import run_dedup_scan
@@ -92,14 +92,59 @@ def _heartbeat_loop() -> None:
         time.sleep(15)
 
 
+def _hashcat_blocked_reason(settings: dict) -> str | None:
+    """None means a queued hashcat job may start, or an already-running one may keep going at
+    normal priority, right now. "pause" is the only thing that can block/suspend a job outright -
+    "low_priority" is handled by _hashcat_should_nice instead, and "always" never blocks or nices."""
+    if settings["hashcat_during_dedup"] == "pause" and db.get_state("dedup_scan", {}).get("running"):
+        return "paused: dedup scan active"
+    if settings["hashcat_during_encode"] == "pause" and db.q1(
+            "SELECT 1 FROM jobs WHERE status='running' LIMIT 1"):
+        return "paused: encode job active"
+    return None
+
+
+def _hashcat_should_nice(settings: dict) -> bool:
+    if settings["hashcat_during_dedup"] == "low_priority" and db.get_state("dedup_scan", {}).get("running"):
+        return True
+    if settings["hashcat_during_encode"] == "low_priority" and db.q1(
+            "SELECT 1 FROM jobs WHERE status='running' LIMIT 1"):
+        return True
+    return False
+
+
+def _hashcat_loop() -> None:
+    """Hashcat gets its own thread rather than a slot in the main loop above: the whole point of
+    the during_dedup/during_encode="always" setting is for it to run genuinely concurrently with
+    a dedup scan or an encode job, which the main loop's one-thing-at-a-time design can't express."""
+    while not _stop:
+        try:
+            settings = db.get_settings()
+            if settings["hashcat_enabled"] and _hashcat_blocked_reason(settings) is None:
+                job = db.q1("SELECT * FROM hashcat_jobs WHERE status='queued' "
+                            "ORDER BY priority DESC, id LIMIT 1")
+                if job:
+                    hashcat.run_job(
+                        job, settings,
+                        should_pause=lambda: _hashcat_blocked_reason(db.get_settings()) is not None,
+                        should_nice=lambda: _hashcat_should_nice(db.get_settings()))
+                    continue
+        except Exception:  # noqa: BLE001 - must never take the thread down
+            log.exception("hashcat loop iteration failed")
+        time.sleep(2)
+
+
 def main() -> None:
     logsetup.configure()
     signal.signal(signal.SIGTERM, _on_term)
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
+    threading.Thread(target=_hashcat_loop, daemon=True).start()
 
     # Jobs left "running" by a crash/reboot go back to the queue.
     db.ex("UPDATE jobs SET status='queued', progress=0 WHERE status IN ('running','paused')")
     db.ex("UPDATE jobs SET status='canceled' WHERE status='canceling'")
+    db.ex("UPDATE hashcat_jobs SET status='queued', progress=0 WHERE status IN ('running','paused')")
+    db.ex("UPDATE hashcat_jobs SET status='canceled' WHERE status='canceling'")
     db.set_state("scan", {"running": False})
     clean_scratch(db.get_settings())
     last_housekeeping = 0.0
