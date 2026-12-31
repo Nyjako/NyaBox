@@ -47,6 +47,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Remote encode workers: a separate machine on the LAN can claim queued encode jobs over
     # /api/remote/* (see remote.py), reusing the dashboard's own admin password and SMB share.
     "remote_workers_enabled": False,
+    # Hashcat (see hashcat.py) - opt-in, off by default: a resource-hungry feature most installs
+    # never touch. "_during_dedup"/"_during_encode" each control what a hashcat job does while
+    # that OTHER workload is active: pause (don't start / SIGSTOP if already running), low_priority
+    # (keep running, but reniced/ioniced down so it stays out of the way) or always (full priority,
+    # genuinely concurrent).
+    "hashcat_enabled": False,
+    "hashcat_during_dedup": "low_priority",   # pause | low_priority | always
+    "hashcat_during_encode": "low_priority",  # pause | low_priority | always
+    "hashcat_wordlists_dir": "/srv/wordlists",
+    "hashcat_rules_dir": "/srv/wordlists/rules",
     # Integrations
     "jellyfin_api_key": "",
     "default_save_root": "/srv/media",
@@ -136,6 +146,35 @@ CREATE TABLE IF NOT EXISTS feed_rules (
 -- Torrent hashes the RSS completion watcher has already handled, so a torrent left behind after
 -- auto_move/auto_encode without auto_remove isn't moved/queued again on the next poll.
 CREATE TABLE IF NOT EXISTS feed_handled (hash TEXT PRIMARY KEY, handled REAL NOT NULL);
+-- One hashcat job can target many hashes at once (all of the same algorithm - a hashcat
+-- constraint, not ours), tracked together: hashes is newline-joined, written to a scratch file
+-- only when the job actually runs (see hashcat.py). wordlist2 is only used by attack_mode 1
+-- (combinator); mask is only used by 3/6/7; rules/username are optional on any mode.
+CREATE TABLE IF NOT EXISTS hashcat_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    hash_mode INTEGER NOT NULL,               -- hashcat -m
+    attack_mode INTEGER NOT NULL DEFAULT 0,   -- hashcat -a (0,1,3,6,7)
+    hashes TEXT NOT NULL,
+    wordlist TEXT, wordlist2 TEXT, rules TEXT, mask TEXT,
+    username INTEGER NOT NULL DEFAULT 0,      -- hashcat --username
+    device_mode TEXT NOT NULL DEFAULT 'auto', -- auto | cpu | gpu
+    extra_args TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',    -- queued running paused canceling done failed canceled
+    progress REAL DEFAULT 0, speed TEXT, eta REAL,
+    total_hashes INTEGER DEFAULT 0, cracked_count INTEGER DEFAULT 0,
+    devices_json TEXT,                        -- latest per-device name/speed/temp/util snapshot
+    message TEXT, created REAL, started REAL, finished REAL
+);
+CREATE INDEX IF NOT EXISTS hashcat_jobs_status ON hashcat_jobs(status);
+-- Kept separate from hashcat_jobs so a cracked result survives clearing job history.
+CREATE TABLE IF NOT EXISTS hashcat_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES hashcat_jobs(id),
+    hash TEXT NOT NULL, plaintext TEXT NOT NULL, cracked REAL
+);
+CREATE INDEX IF NOT EXISTS hashcat_results_job ON hashcat_results(job_id);
 """
 
 _local = threading.local()
@@ -247,7 +286,9 @@ def validate_settings(values: dict[str, Any]) -> dict[str, Any]:
         out[k] = v
     enums = {"encoder": {"qsv", "x265"}, "ten_bit": {"auto", "always", "never"},
              "schedule_mode": {"always", "window"},
-             "preset": {"veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"}}
+             "preset": {"veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"},
+             "hashcat_during_dedup": {"pause", "low_priority", "always"},
+             "hashcat_during_encode": {"pause", "low_priority", "always"}}
     for k, allowed in enums.items():
         if k in out and out[k] not in allowed:
             raise ValueError(f"{k} must be one of {sorted(allowed)}")
