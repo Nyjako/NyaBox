@@ -2790,6 +2790,359 @@ def _write_wordlist(lib_dir, words):
     return p
 
 
+# --- Remote hashcat workers --------------------------------------------------------------------
+def _hashcat_job(mask="?l?l?l", total_hashes=1):
+    from mediactl import db
+    return db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, mask, "
+                 "device_mode, total_hashes, created) VALUES('t', 0, 3, 'deadbeef', ?, 'auto', ?, ?)",
+                 (mask, total_hashes, time.time()))
+
+
+def test_remote_hashcat_plan_slices_covers_keyspace_without_gaps_or_overlap(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "SLICES_PER_JOB", 4)
+    jid = _hashcat_job()
+    remote_hashcat._plan_slices(jid, 10)
+    rows = db.q("SELECT skip, limit_ FROM hashcat_slices WHERE job_id=? ORDER BY skip", (jid,))
+    assert rows == [{"skip": 0, "limit_": 3}, {"skip": 3, "limit_": 3},
+                     {"skip": 6, "limit_": 3}, {"skip": 9, "limit_": 1}]
+    assert all(r["status"] == "pending" for r in db.q("SELECT status FROM hashcat_slices WHERE job_id=?", (jid,)))
+
+
+def test_remote_hashcat_plan_slices_handles_unknown_keyspace_as_one_slice(env):
+    from mediactl import db, remote_hashcat
+    jid = _hashcat_job()
+    remote_hashcat._plan_slices(jid, 0)
+    rows = db.q("SELECT skip, limit_ FROM hashcat_slices WHERE job_id=?", (jid,))
+    assert rows == [{"skip": 0, "limit_": 0}]
+
+
+def test_remote_hashcat_claim_next_slice_assigns_worker_and_plans_on_first_claim(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 10)
+    monkeypatch.setattr(remote_hashcat, "SLICES_PER_JOB", 2)
+    jid = _hashcat_job()
+
+    claim = remote_hashcat.claim_next_slice("pc1")
+    assert claim == {"slice_id": claim["slice_id"], "job_id": jid, "name": "t", "hash_mode": 0,
+                      "attack_mode": 3, "hashes": "deadbeef", "wordlist": None, "wordlist2": None,
+                      "rules": None, "mask": "?l?l?l", "username": 0, "extra_args": "",
+                      "skip": 0, "limit": 5, "lease_seconds": remote_hashcat.LEASE_SECONDS}
+    row = db.q1("SELECT status, keyspace FROM hashcat_jobs WHERE id=?", (jid,))
+    assert row == {"status": "running", "keyspace": 10}
+    assert db.q1("SELECT status, worker FROM hashcat_slices WHERE id=?", (claim["slice_id"],)) == \
+        {"status": "running", "worker": "pc1"}
+
+
+def test_remote_hashcat_claim_next_slice_returns_none_once_everything_is_claimed(env, monkeypatch):
+    from mediactl import remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    monkeypatch.setattr(remote_hashcat, "SLICES_PER_JOB", 2)
+    _hashcat_job()
+    assert remote_hashcat.claim_next_slice("pc1") is not None
+    assert remote_hashcat.claim_next_slice("pc2") is not None
+    assert remote_hashcat.claim_next_slice("pc3") is None
+
+
+def test_remote_hashcat_release_expired_leases_resets_slice_to_pending(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    jid = _hashcat_job()
+    claim = remote_hashcat.claim_next_slice("pc1")
+    db.ex("UPDATE hashcat_slices SET lease_expires=? WHERE id=?", (time.time() - 1, claim["slice_id"]))
+
+    remote_hashcat.release_expired_leases()
+
+    row = db.q1("SELECT status, worker, lease_expires FROM hashcat_slices WHERE id=?", (claim["slice_id"],))
+    assert row == {"status": "pending", "worker": None, "lease_expires": None}
+    assert db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "running"
+
+
+def test_remote_hashcat_heartbeat_rejects_a_worker_that_does_not_own_the_slice(env, monkeypatch):
+    from mediactl import remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    _hashcat_job()
+    claim = remote_hashcat.claim_next_slice("pc1")
+    with pytest.raises(remote_hashcat.RemoteHashcatError):
+        remote_hashcat.heartbeat(claim["job_id"], claim["slice_id"], "someone-else")
+
+
+def test_remote_hashcat_heartbeat_updates_job_progress_speed_and_devices(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    jid = _hashcat_job()
+    claim = remote_hashcat.claim_next_slice("pc1")
+
+    remote_hashcat.heartbeat(jid, claim["slice_id"], "pc1", 42.5, "1337 MH/s", [{"name": "cpu0"}])
+
+    row = db.q1("SELECT progress, speed, devices_json FROM hashcat_jobs WHERE id=?", (jid,))
+    assert row["progress"] == 42.5 and row["speed"] == "1337 MH/s"
+    assert __import__("json").loads(row["devices_json"]) == [{"name": "cpu0"}]
+
+
+def test_remote_hashcat_report_cracked_dedupes_against_existing_results(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    jid = _hashcat_job(total_hashes=2)
+
+    cracked = remote_hashcat.report_cracked(jid, "pc1", [("hash1", "plain1")])
+    assert cracked == 1
+    cracked = remote_hashcat.report_cracked(jid, "pc2", [("hash1", "plain1"), ("hash2", "plain2")])
+    assert cracked == 2  # hash1 wasn't re-inserted, hash2 is new
+
+    rows = db.q("SELECT hash, plaintext FROM hashcat_results WHERE job_id=? ORDER BY hash", (jid,))
+    assert rows == [{"hash": "hash1", "plaintext": "plain1"}, {"hash": "hash2", "plaintext": "plain2"}]
+    assert db.q1("SELECT cracked_count FROM hashcat_jobs WHERE id=?", (jid,))["cracked_count"] == 2
+
+
+def test_remote_hashcat_slice_done_settles_job_once_every_slice_is_done(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    monkeypatch.setattr(remote_hashcat, "SLICES_PER_JOB", 2)
+    jid = _hashcat_job(total_hashes=1)
+    c1 = remote_hashcat.claim_next_slice("pc1")
+    c2 = remote_hashcat.claim_next_slice("pc2")
+
+    remote_hashcat.slice_done(jid, c1["slice_id"], "pc1")
+    assert db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "running"  # one left
+
+    remote_hashcat.slice_done(jid, c2["slice_id"], "pc2")
+    row = db.q1("SELECT status, message FROM hashcat_jobs WHERE id=?", (jid,))
+    assert row["status"] == "done" and "exhausted" in row["message"]
+
+
+def test_remote_hashcat_slice_failed_puts_the_range_back_up_for_reclaim(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    monkeypatch.setattr(remote_hashcat, "SLICES_PER_JOB", 1)
+    _hashcat_job()
+    c1 = remote_hashcat.claim_next_slice("pc1")
+
+    remote_hashcat.slice_failed(c1["job_id"], c1["slice_id"], "pc1", "boom")
+
+    assert db.q1("SELECT status FROM hashcat_slices WHERE id=?", (c1["slice_id"],))["status"] == "pending"
+    c2 = remote_hashcat.claim_next_slice("pc2")
+    assert c2["slice_id"] == c1["slice_id"] and c2["skip"] == c1["skip"] and c2["limit"] == c1["limit"]
+
+
+def test_remote_hashcat_release_slice_puts_the_range_back_up_for_reclaim(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    monkeypatch.setattr(remote_hashcat, "SLICES_PER_JOB", 1)
+    _hashcat_job()
+    c1 = remote_hashcat.claim_next_slice("pc1")
+
+    remote_hashcat.release_slice(c1["job_id"], c1["slice_id"], "pc1")
+
+    row = db.q1("SELECT status, worker FROM hashcat_slices WHERE id=?", (c1["slice_id"],))
+    assert row == {"status": "pending", "worker": None}
+
+
+def test_remote_hashcat_cancel_job_settles_right_away_when_nothing_is_running(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    monkeypatch.setattr(remote_hashcat, "SLICES_PER_JOB", 1)
+    jid = _hashcat_job()
+    remote_hashcat.claim_next_slice("pc1")  # plans the one slice, still 'pending' after this
+    db.ex("UPDATE hashcat_slices SET status='pending', worker=NULL, lease_expires=NULL WHERE job_id=?", (jid,))
+    db.ex("UPDATE hashcat_jobs SET status='canceling' WHERE id=?", (jid,))
+
+    remote_hashcat.cancel_job(jid)
+
+    assert db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "canceled"
+
+
+def test_remote_hashcat_cancel_job_waits_for_a_still_running_slice(env, monkeypatch):
+    from mediactl import db, remote_hashcat
+    monkeypatch.setattr(remote_hashcat, "_keyspace", lambda job: 4)
+    monkeypatch.setattr(remote_hashcat, "SLICES_PER_JOB", 1)
+    jid = _hashcat_job()
+    claim = remote_hashcat.claim_next_slice("pc1")  # stays 'running'
+    db.ex("UPDATE hashcat_jobs SET status='canceling' WHERE id=?", (jid,))
+
+    remote_hashcat.cancel_job(jid)
+    assert db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "canceling"
+
+    remote_hashcat.release_slice(jid, claim["slice_id"], "pc1")  # worker notices and stops
+    assert db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "canceled"
+
+
+def test_remote_hashcat_settle_leaves_a_non_distributed_job_alone(env):
+    """A plain single-machine hashcat_jobs row (no hashcat_slices rows at all) is owned entirely
+    by hashcat.run_job - _settle_job_if_finished must never touch it, or a local cancel would be
+    "consumed" here before run_job's own 1s poll ever sees 'canceling'."""
+    from mediactl import db, remote_hashcat
+    jid = _hashcat_job()
+    db.ex("UPDATE hashcat_jobs SET status='canceling' WHERE id=?", (jid,))
+
+    remote_hashcat._settle_job_if_finished(jid)
+
+    assert db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "canceling"
+
+
+def test_remote_hashcat_api_needs_the_right_password_and_both_features_on(web_client):
+    client, web, *_ = web_client
+    r = client.get("/api/remote/hashcat/next-slice")
+    assert r.status_code == 401  # no credentials at all
+
+    import base64
+    def basic(user, pw):
+        return {"Authorization": "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode()}
+
+    r = client.get("/api/remote/hashcat/next-slice", headers=basic("pc1", "wrong"))
+    assert r.status_code == 401
+
+    r = client.get("/api/remote/hashcat/next-slice", headers=basic("pc1", "changeme"))
+    assert r.status_code == 403  # both hashcat_enabled and hashcat_remote_workers_enabled default off
+
+    web.db.set_settings({"hashcat_enabled": True})
+    r = client.get("/api/remote/hashcat/next-slice", headers=basic("pc1", "changeme"))
+    assert r.status_code == 403  # hashcat_remote_workers_enabled still off
+
+    web.db.set_settings({"hashcat_remote_workers_enabled": True})
+    r = client.get("/api/remote/hashcat/next-slice", headers=basic("pc1", "changeme"))
+    assert r.status_code == 200 and r.json() == {"slice": None}  # nothing queued yet
+
+
+def _hashcat_remote_auth(user="pc1", pw="changeme"):
+    import base64
+    return {"Authorization": "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode()}
+
+
+def test_remote_hashcat_next_slice_over_http_claims_a_queued_job(web_client):
+    client, web, *_ = web_client
+    web.db.set_settings({"hashcat_enabled": True, "hashcat_remote_workers_enabled": True})
+    web.db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, mask, device_mode, "
+              "total_hashes, created) VALUES('t', 0, 3, 'deadbeef', '?l?l', 'auto', 1, ?)", (time.time(),))
+
+    r = client.get("/api/remote/hashcat/next-slice", headers=_hashcat_remote_auth())
+    assert r.status_code == 200
+    sl = r.json()["slice"]
+    assert sl["mask"] == "?l?l" and sl["hashes"] == "deadbeef" and sl["skip"] == 0
+
+
+def test_remote_hashcat_wordlist_download_over_http(web_client, tmp_path):
+    client, web, *_ = web_client
+    wdir = tmp_path / "wordlists"; wdir.mkdir()
+    (wdir / "common.txt").write_bytes(b"letmein\npassword\n")
+    web.db.set_settings({"hashcat_enabled": True, "hashcat_remote_workers_enabled": True,
+                         "hashcat_wordlists_dir": str(wdir)})
+    headers = _hashcat_remote_auth()
+
+    r = client.get("/api/remote/hashcat/wordlist-info", params={"kind": "wordlist", "name": "common.txt"},
+                   headers=headers)
+    assert r.status_code == 200 and r.json()["size"] == len(b"letmein\npassword\n")
+
+    r = client.get("/api/remote/hashcat/wordlist", params={"kind": "wordlist", "name": "common.txt"},
+                   headers=headers)
+    assert r.status_code == 200 and r.content == b"letmein\npassword\n"
+
+    r = client.get("/api/remote/hashcat/wordlist", params={"kind": "wordlist", "name": "missing.txt"},
+                   headers=headers)
+    assert r.status_code == 404
+
+    r = client.get("/api/remote/hashcat/wordlist", params={"kind": "wordlist", "name": "../etc/passwd"},
+                   headers=headers)
+    assert r.status_code == 400
+
+
+def test_remote_hashcat_heartbeat_cracked_and_slice_done_round_trip_over_http(web_client):
+    client, web, *_ = web_client
+    web.db.set_settings({"hashcat_enabled": True, "hashcat_remote_workers_enabled": True})
+    web.db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, mask, device_mode, "
+              "total_hashes, created) VALUES('t', 0, 3, 'deadbeef', '?l', 'auto', 1, ?)", (time.time(),))
+    headers = _hashcat_remote_auth()
+    sl = client.get("/api/remote/hashcat/next-slice", headers=headers).json()["slice"]
+    jid, slice_id = sl["job_id"], sl["slice_id"]
+
+    r = client.post(f"/api/remote/hashcat/{jid}/heartbeat", params={"slice_id": slice_id},
+                    json={"progress": 10.0, "speed": "5 MH/s", "devices": []}, headers=headers)
+    assert r.status_code == 200
+
+    r = client.post(f"/api/remote/hashcat/{jid}/cracked", json={"pairs": [["deadbeef", "letmein"]]},
+                    headers=headers)
+    assert r.status_code == 200 and r.json()["cracked_count"] == 1
+
+    r = client.post(f"/api/remote/hashcat/{jid}/slice-done", params={"slice_id": slice_id}, headers=headers)
+    assert r.status_code == 200
+    assert web.db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "done"
+
+
+def test_remote_hashcat_slice_failed_and_release_over_http(web_client):
+    client, web, *_ = web_client
+    web.db.set_settings({"hashcat_enabled": True, "hashcat_remote_workers_enabled": True})
+    web.db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, mask, device_mode, "
+              "total_hashes, created) VALUES('t', 0, 3, 'deadbeef', '?l', 'auto', 1, ?)", (time.time(),))
+    headers = _hashcat_remote_auth()
+    sl = client.get("/api/remote/hashcat/next-slice", headers=headers).json()["slice"]
+    jid, slice_id = sl["job_id"], sl["slice_id"]
+
+    r = client.post(f"/api/remote/hashcat/{jid}/slice-failed", params={"slice_id": slice_id},
+                    json={"message": "boom"}, headers=headers)
+    assert r.status_code == 200
+    assert web.db.q1("SELECT status FROM hashcat_slices WHERE id=?", (slice_id,))["status"] == "pending"
+
+    sl2 = client.get("/api/remote/hashcat/next-slice", headers=headers).json()["slice"]
+    r = client.post(f"/api/remote/hashcat/{jid}/slice-release", params={"slice_id": sl2["slice_id"]},
+                    headers=headers)
+    assert r.status_code == 200
+    assert web.db.q1("SELECT status FROM hashcat_slices WHERE id=?", (sl2["slice_id"],))["status"] == "pending"
+
+
+def test_cancel_hashcat_job_with_slices_settles_immediately_when_nothing_is_running(web_client):
+    """A distributed job with every slice still 'pending' (nothing actively claimed) must still
+    reach 'canceled' right away - nothing else would ever settle it otherwise."""
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"hashcat_enabled": True, "hashcat_remote_workers_enabled": True})
+    web.db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, mask, device_mode, "
+              "total_hashes, created) VALUES('t', 0, 3, 'deadbeef', '?l', 'auto', 1, ?)", (time.time(),))
+    headers = _hashcat_remote_auth()
+    sl = client.get("/api/remote/hashcat/next-slice", headers=headers).json()["slice"]
+    jid, slice_id = sl["job_id"], sl["slice_id"]
+    web.db.ex("UPDATE hashcat_slices SET status='pending', worker=NULL, lease_expires=NULL WHERE id=?",
+             (slice_id,))
+
+    r = client.post(f"/api/hashcat/jobs/{jid}/cancel")
+    assert r.status_code == 200
+    assert web.db.q1("SELECT status FROM hashcat_jobs WHERE id=?", (jid,))["status"] == "canceled"
+
+
+def test_delete_hashcat_job_also_cleans_up_its_slices(web_client):
+    client, web, *_ = web_client
+    client.post("/api/login", json={"password": "changeme"})
+    web.db.set_settings({"hashcat_enabled": True, "hashcat_remote_workers_enabled": True})
+    web.db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, mask, device_mode, "
+              "total_hashes, status, created, finished) VALUES('t', 0, 3, 'deadbeef', '?l', 'auto', "
+              "1, 'done', ?, ?)", (time.time(), time.time()))
+    jid = web.db.q1("SELECT id FROM hashcat_jobs")["id"]
+    web.db.ex("INSERT INTO hashcat_slices(job_id, skip, limit_, status, created) "
+             "VALUES(?,0,0,'done',?)", (jid, time.time()))
+
+    r = client.delete(f"/api/hashcat/jobs/{jid}")
+    assert r.status_code == 200
+    assert web.db.q("SELECT * FROM hashcat_slices WHERE job_id=?", (jid,)) == []
+
+
+@pytest.mark.skipif(not HAVE_HASHCAT, reason="hashcat not installed")
+def test_hashcat_run_slice_cracks_md5_and_reports_via_callback(env):
+    from mediactl import db, hashcat
+    settings = db.get_settings()
+    target = __import__("hashlib").md5(b"letmein").hexdigest()
+    jid = db.ex("INSERT INTO hashcat_jobs(name, hash_mode, attack_mode, hashes, wordlist, "
+                "device_mode, total_hashes) VALUES('t', 0, 0, ?, ?, 'cpu', 1)",
+                (target, str(_write_wordlist(env, ["nope", "letmein", "also-nope"]))))
+    job = db.q1("SELECT * FROM hashcat_jobs WHERE id=?", (jid,))
+    cracked: list[tuple[str, str]] = []
+
+    outcome, message = hashcat.run_slice(
+        job, settings, skip=0, limit=0, should_pause=lambda: False, should_nice=lambda: False,
+        is_canceled=lambda: False, on_cracked=cracked.extend)
+
+    assert outcome == "done" and message == ""
+    assert cracked == [(target, "letmein")]
+
+
 def test_parallel_workers_defaults_to_auto_and_honors_an_override(env, monkeypatch):
     from mediactl import db, dedup
     monkeypatch.setattr(dedup.os, "cpu_count", lambda: 8)

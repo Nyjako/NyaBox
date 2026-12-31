@@ -129,18 +129,27 @@ def build_command(job: dict, hash_file: str, potfile: str) -> list[str]:
     if job.get("extra_args"):
         cmd += job["extra_args"].split()
     cmd.append(hash_file)
+    cmd += attack_positional_args(job)
+    return cmd
+
+
+def attack_positional_args(job: dict) -> list[str]:
+    """The attack-mode-specific positional args that come after the hash file: wordlist for
+    straight/hybrid modes, mask for brute-force/hybrid, both wordlists for combinator. Split out of
+    build_command so remote_hashcat.py's `--keyspace` probe (which takes the same args but no hash
+    file at all) can reuse it instead of duplicating this mapping."""
     mode = job["attack_mode"]
     if mode == 0:
-        cmd.append(job["wordlist"])
-    elif mode == 1:
-        cmd += [job["wordlist"], job["wordlist2"]]
-    elif mode == 3:
-        cmd.append(job["mask"])
-    elif mode == 6:
-        cmd += [job["wordlist"], job["mask"]]
-    elif mode == 7:
-        cmd += [job["mask"], job["wordlist"]]
-    return cmd
+        return [job["wordlist"]]
+    if mode == 1:
+        return [job["wordlist"], job["wordlist2"]]
+    if mode == 3:
+        return [job["mask"]]
+    if mode == 6:
+        return [job["wordlist"], job["mask"]]
+    if mode == 7:
+        return [job["mask"], job["wordlist"]]
+    return []
 
 
 def _parse_status_line(line: str) -> dict | None:
@@ -323,5 +332,102 @@ def run_job(job: dict, settings: dict, should_pause: Callable[[], bool],
             errlog.unlink(missing_ok=True)
 
 
+def run_slice(job: dict, settings: dict, skip: int, limit: int, should_pause: Callable[[], bool],
+              should_nice: Callable[[], bool], is_canceled: Callable[[], bool],
+              on_cracked: Callable[[list[tuple[str, str]]], None],
+              on_status: Callable[[dict], None] | None = None) -> tuple[str, str]:
+    """Runs one --skip/--limit keyspace slice of a distributable job (see remote_hashcat.py) -
+    used by the local worker thread's own share of one. Deliberately separate from run_job rather
+    than a parameterized variant of it: run_job owns a hashcat_jobs row outright and writes
+    straight to it and to hashcat_results, while a slice is one of possibly several workers (local
+    and remote) sharing a job, so it never touches either table directly - new cracks go through
+    on_cracked instead, letting the caller decide where they land (hashcat_results, for the local
+    slice - see worker.py; POSTed back to the server for a remote one, see scripts/nyahashworker.py).
+    on_status, if given, is called every ~10s with this slice's own {"progress", "speed",
+    "devices"} - just this one slice's view, not a true job-wide aggregate across every worker,
+    but still live-ish feedback for the common case of one worker at a time touching a job.
+    Returns (outcome, message): outcome is "done" (this slice's range is exhausted, cracked or
+    not), "canceled", or "failed"."""
+    jid = job["id"]
+    scratch = Path(settings["scratch_dir"])
+    scratch.mkdir(parents=True, exist_ok=True)
+    hash_file = str(scratch / f"hashcat_job{jid}.hashes")
+    potfile = str(scratch / "hashcat.potfile")
+    errlog = scratch / f"hashcat_job{jid}_slice.log"
+    with open(hash_file, "w") as f:
+        f.write(job["hashes"])
+        if not job["hashes"].endswith("\n"):
+            f.write("\n")
+
+    proc = None
+    seen: set[str] = set()
+
+    def report_new() -> None:
+        pairs = [(h, p) for h, p in _show_results(job, hash_file, potfile) if h not in seen]
+        if pairs:
+            seen.update(h for h, _ in pairs)
+            on_cracked(pairs)
+
+    try:
+        # limit=0 means "to the end of the keyspace" (see remote_hashcat._plan_slices) - hashcat
+        # itself refuses a literal "--limit 0" ("Invalid --limit value specified"), so it's only
+        # passed when there's an actual upper bound.
+        cmd = build_command(job, hash_file, potfile) + ["--skip", str(skip)]
+        if limit:
+            cmd += ["--limit", str(limit)]
+        niced = should_nice()
+        spawn_cmd = ["nice", "-n", "19", "ionice", "-c", "3", *cmd] if niced else cmd
+        with open(errlog, "w") as ef:
+            proc = subprocess.Popen(spawn_cmd, stdout=subprocess.PIPE, stderr=ef, text=True, bufsize=1)
+            status: dict = {"progress": 0.0, "speed": "", "devices": []}
+            reader = threading.Thread(target=_read_status, args=(proc.stdout, status), daemon=True)
+            reader.start()
+            paused = False
+            last_check = 0.0
+            while proc.poll() is None:
+                time.sleep(1)
+                if is_canceled():
+                    if paused:
+                        proc.send_signal(signal.SIGCONT)
+                    proc.terminate()
+                    try:
+                        proc.wait(30)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise Canceled("canceled")
+                if time.time() - last_check > 10:
+                    last_check = time.time()
+                    want_pause = should_pause()
+                    if want_pause and not paused:
+                        proc.send_signal(signal.SIGSTOP)
+                        paused = True
+                    elif not want_pause and paused:
+                        proc.send_signal(signal.SIGCONT)
+                        paused = False
+                    want_nice = should_nice()
+                    if want_nice != niced:
+                        niced = want_nice
+                        _renice(proc.pid, niced)
+                    report_new()
+                    if on_status:
+                        on_status(dict(status))
+            reader.join(5)
+        returncode = proc.returncode
+        report_new()
+        if returncode in (0, 1):
+            return "done", ""
+        tail = errlog.read_text(errors="replace").strip().splitlines()[-3:]
+        return "failed", ("hashcat failed: " + " | ".join(tail))[:500]
+    except Canceled:
+        return "canceled", "canceled"
+    except Exception as e:  # noqa: BLE001 - a bad slice must never crash the worker
+        log.exception("hashcat slice of job %s failed", jid)
+        return "failed", str(e)[:500]
+    finally:
+        if errlog.exists():
+            errlog.unlink(missing_ok=True)
+
+
 __all__ = ["ALGORITHMS", "ALGORITHM_NAMES", "ATTACK_MODES", "NEEDS_WORDLIST", "NEEDS_WORDLIST2",
-           "NEEDS_MASK", "list_devices", "device_args", "build_command", "run_job"]
+           "NEEDS_MASK", "list_devices", "device_args", "build_command", "attack_positional_args",
+           "run_job", "run_slice"]

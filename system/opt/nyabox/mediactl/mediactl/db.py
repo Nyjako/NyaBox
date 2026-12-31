@@ -57,6 +57,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "hashcat_during_encode": "low_priority",  # pause | low_priority | always
     "hashcat_wordlists_dir": "/srv/wordlists",
     "hashcat_rules_dir": "/srv/wordlists/rules",
+    # A separate machine can help crack a job's keyspace too (see remote_hashcat.py) - its own flag,
+    # not reusing remote_workers_enabled, since a box might want one without the other.
+    "hashcat_remote_workers_enabled": False,
     # Integrations
     "jellyfin_api_key": "",
     "default_save_root": "/srv/media",
@@ -165,9 +168,25 @@ CREATE TABLE IF NOT EXISTS hashcat_jobs (
     progress REAL DEFAULT 0, speed TEXT, eta REAL,
     total_hashes INTEGER DEFAULT 0, cracked_count INTEGER DEFAULT 0,
     devices_json TEXT,                        -- latest per-device name/speed/temp/util snapshot
+    keyspace INTEGER,                         -- total candidate count (hashcat --keyspace), set
+                                               -- once on first slice claim - see remote_hashcat.py
     message TEXT, created REAL, started REAL, finished REAL
 );
 CREATE INDEX IF NOT EXISTS hashcat_jobs_status ON hashcat_jobs(status);
+-- A distributable job's whole keyspace is carved into these up front, the first time any worker
+-- claims a slice of it (see remote_hashcat.py's _plan_slices) - every row for a job always exists
+-- from that point on, covering its keyspace with no gaps or overlaps. A row then just moves
+-- pending -> running -> done; an expired lease, a failed attempt, or a worker releasing cleanly
+-- all just reset a 'running' row back to 'pending' so its range is immediately claimable again,
+-- rather than tracking retries separately. The job is "done" once every one of its slices is.
+CREATE TABLE IF NOT EXISTS hashcat_slices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES hashcat_jobs(id),
+    skip INTEGER NOT NULL, limit_ INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',   -- pending running done
+    worker TEXT, lease_expires REAL, created REAL
+);
+CREATE INDEX IF NOT EXISTS hashcat_slices_job ON hashcat_slices(job_id, status);
 -- Kept separate from hashcat_jobs so a cracked result survives clearing job history.
 CREATE TABLE IF NOT EXISTS hashcat_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
