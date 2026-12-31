@@ -100,6 +100,12 @@ def list_devices() -> list[dict]:
             cur["name"] = s.split(":", 1)[1].strip()
     if cur:
         devices.append(cur)
+    if not devices:
+        # hashcat ran (no exception above) but found nothing to parse - log what it actually
+        # said, since otherwise "no devices" and "hashcat is broken/can't see the GPU" look
+        # identical from the dashboard's /api/hashcat/devices response.
+        log.warning("hashcat -I found no devices (exit %s): %s", out.returncode,
+                    " | ".join((out.stdout + out.stderr).strip().splitlines()) or "<empty output>")
     return devices
 
 
