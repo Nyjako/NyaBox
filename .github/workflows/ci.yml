@@ -10,14 +10,28 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg shellcheck nftables p7zip-full
+          sudo apt-get install -y -qq ffmpeg shellcheck nftables p7zip-full pocl-opencl-icd
           # Distro-packaged hashcat is years behind upstream and (confirmed on real hardware)
           # segfaults in -I - see the Dockerfile for the full story. Install the same upstream
           # release the production image uses, so CI exercises the same binary that ships.
+          # pocl-opencl-icd: a CPU OpenCL runtime for the suite's device_mode='cpu' tests - the
+          # distro hashcat .deb we used to install depended on it (`pocl-opencl-icd | opencl-icd`),
+          # so apt pulled it in automatically; the upstream binary has no apt dependencies at all,
+          # so without this the runner has no CPU-type OpenCL device and those tests fail.
           curl -fsSL -o /tmp/hashcat.7z \
             "https://github.com/hashcat/hashcat/releases/download/v8.1.0/hashcat-8.1.0.7z"
           sudo 7zr x -o/opt /tmp/hashcat.7z
           sudo ln -s /opt/hashcat-8.1.0/hashcat.bin /usr/local/bin/hashcat
+          # It writes lock/state files straight into its own install dir on every run and
+          # hard-fails with "Permission denied" if it can't - extracted as root above, but the
+          # steps below (and production's worker container) run as an unprivileged user. Worse,
+          # the release .7z itself embeds a POSIX ACL with a named entry for a user called
+          # "runner" (almost certainly baked in from hashcat's own GitHub Actions release build),
+          # capped by an r-x mask - which 7zr faithfully restores and which then applies, by name,
+          # to this very runner user, overriding the otherwise-permissive "other" bits. setfacl -b
+          # strips that back to plain POSIX permissions first.
+          sudo setfacl -b -R /opt/hashcat-8.1.0
+          sudo chmod -R 777 /opt/hashcat-8.1.0
           pip install fastapi uvicorn httpx psutil python-multipart pytest
       - name: Shellcheck
         run: make lint
