@@ -1402,6 +1402,53 @@ def test_encode_job_waiting_false_when_encoding_is_blocked(env):
     assert worker._encode_job_waiting() is False
 
 
+def _hashcat_settings(during_dedup="pause", during_encode="pause"):
+    return {"hashcat_enabled": True, "hashcat_during_dedup": during_dedup,
+            "hashcat_during_encode": during_encode}
+
+
+def test_hashcat_blocked_reason_none_when_nothing_else_is_active(env):
+    from mediactl import worker
+    assert worker._hashcat_blocked_reason(_hashcat_settings("pause", "pause")) is None
+
+
+def test_hashcat_blocked_reason_pause_during_dedup(env):
+    from mediactl import db, worker
+    db.set_state("dedup_scan", {"running": True})
+    assert worker._hashcat_blocked_reason(_hashcat_settings(during_dedup="pause")) is not None
+    assert worker._hashcat_blocked_reason(_hashcat_settings(during_dedup="low_priority")) is None
+    assert worker._hashcat_blocked_reason(_hashcat_settings(during_dedup="always")) is None
+
+
+def test_hashcat_blocked_reason_pause_during_encode(env):
+    from mediactl import db, worker
+    db.ex("INSERT INTO jobs(path, status, priority, created) VALUES(?, 'running', 0, 0)", ("/x.mkv",))
+    assert worker._hashcat_blocked_reason(_hashcat_settings(during_encode="pause")) is not None
+    assert worker._hashcat_blocked_reason(_hashcat_settings(during_encode="low_priority")) is None
+    assert worker._hashcat_blocked_reason(_hashcat_settings(during_encode="always")) is None
+
+
+def test_hashcat_should_nice_during_dedup(env):
+    from mediactl import db, worker
+    db.set_state("dedup_scan", {"running": True})
+    assert worker._hashcat_should_nice(_hashcat_settings(during_dedup="low_priority")) is True
+    assert worker._hashcat_should_nice(_hashcat_settings(during_dedup="pause")) is False
+    assert worker._hashcat_should_nice(_hashcat_settings(during_dedup="always")) is False
+
+
+def test_hashcat_should_nice_during_encode(env):
+    from mediactl import db, worker
+    db.ex("INSERT INTO jobs(path, status, priority, created) VALUES(?, 'running', 0, 0)", ("/x.mkv",))
+    assert worker._hashcat_should_nice(_hashcat_settings(during_encode="low_priority")) is True
+    assert worker._hashcat_should_nice(_hashcat_settings(during_encode="pause")) is False
+    assert worker._hashcat_should_nice(_hashcat_settings(during_encode="always")) is False
+
+
+def test_hashcat_should_nice_false_when_nothing_else_is_active(env):
+    from mediactl import worker
+    assert worker._hashcat_should_nice(_hashcat_settings("low_priority", "low_priority")) is False
+
+
 def test_notify_send_posts_message_as_body_with_title_header(monkeypatch):
     from mediactl import notify
     seen = {}
