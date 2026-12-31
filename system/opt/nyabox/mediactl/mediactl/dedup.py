@@ -16,7 +16,10 @@ cover (see run_dedup_scan):
     cluster small enough gets every pair compared directly; a cluster too large for that (see
     _MAX_VISUAL_CLUSTER - a single very common episode length can mean thousands of otherwise
     unrelated files) is instead fingerprinted per file and only the resulting candidate pairs are
-    compared - see _fingerprint_candidates
+    compared - see _fingerprint_candidates. Every pair's score, once computed, is cached in
+    dup_pair_scores (keyed to each file's own size/mtime) - see _cached_pair_score - so a scan that
+    keeps getting interrupted partway through a big cluster (see run_dedup_scan/should_yield) picks
+    up where it left off instead of re-running the same ffmpeg comparisons over and over
 
 Runs on its own schedule (dedup_scan_interval_hours), separate from the regular library scan:
 hashing/comparing a whole NAS library is much heavier than probing codec/bitrate, so it needs a
@@ -539,6 +542,38 @@ def _fingerprint_candidates(fingerprints: dict[int, int]) -> list[tuple[int, int
     return sorted(candidates)
 
 
+def _canonical_pair(path_a: str, size_a, mtime_a, path_b: str, size_b, mtime_b):
+    """dup_pair_scores is keyed regardless of which file was passed as `a` vs `b` - a vs b and b vs
+    a must land on the same row, so always store/look up under the lexicographically smaller path
+    first."""
+    if path_a <= path_b:
+        return path_a, size_a, mtime_a, path_b, size_b, mtime_b
+    return path_b, size_b, mtime_b, path_a, size_a, mtime_a
+
+
+def _cached_pair_score(path_a: str, size_a, mtime_a, path_b: str, size_b, mtime_b,
+                        threshold: float) -> float | None:
+    """A previously computed frame_similarity score for this exact pair, still good as long as
+    neither file's size/mtime has changed since and the same similarity threshold was used (a
+    different threshold can sample a different number of frames - see frame_similarity's quick-
+    reject). None means "not cached, go compute it" - never confused with a real 0% score."""
+    a, sa, ma, b, sb, mb = _canonical_pair(path_a, size_a, mtime_a, path_b, size_b, mtime_b)
+    row = db.q1("SELECT score FROM dup_pair_scores WHERE path_a=? AND path_b=? AND size_a IS ? AND "
+                "mtime_a IS ? AND size_b IS ? AND mtime_b IS ? AND threshold IS ?",
+                (a, b, sa, ma, sb, mb, threshold))
+    return row["score"] if row else None
+
+
+def _store_pair_score(path_a: str, size_a, mtime_a, path_b: str, size_b, mtime_b,
+                       threshold: float, score: float) -> None:
+    a, sa, ma, b, sb, mb = _canonical_pair(path_a, size_a, mtime_a, path_b, size_b, mtime_b)
+    db.ex("INSERT INTO dup_pair_scores(path_a, path_b, size_a, mtime_a, size_b, mtime_b, threshold, "
+          "score, checked) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path_a, path_b) DO UPDATE SET "
+          "size_a=excluded.size_a, mtime_a=excluded.mtime_a, size_b=excluded.size_b, "
+          "mtime_b=excluded.mtime_b, threshold=excluded.threshold, score=excluded.score, "
+          "checked=excluded.checked", (a, b, sa, ma, sb, mb, threshold, score, time.time()))
+
+
 def _parallel_workers() -> int:
     """How many ffmpeg comparisons/fingerprints to run at once. Defaults to one less than all
     cores - this is CPU-bound subprocess work (SSIM/frame decode), so a scan that used to run
@@ -586,7 +621,15 @@ def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMIL
     or just the fingerprint-matched candidates for a cluster too large to compare exhaustively (see
     find_visual_duplicates) - comparing fewer pairs just means a transitive match has fewer paths
     to be found through, never a wrong one recorded. Stopping early for the same reason, partway
-    through, only costs a few more missed paths - it never records a wrong group either."""
+    through, only costs a few more missed paths - it never records a wrong group either.
+
+    Each pair's score is looked up in (and, once computed, saved to) dup_pair_scores - see
+    _cached_pair_score - so a pair already compared in an earlier attempt (a previous yield/resume,
+    or even last week's scan, if neither file has changed since) is never re-run through ffmpeg.
+    Without this, a cluster that keeps getting interrupted before it fully resolves - a steady
+    trickle of encode jobs preempting it via should_yield, say - would redo most of its comparisons
+    from scratch every time, since only fully-confirmed groups (not individual pair scores)
+    otherwise survive a yield."""
     n = len(cluster)
     parent = list(range(n))
 
@@ -600,8 +643,16 @@ def _match_cluster_visually(cluster: list[dict], threshold: float = VISUAL_SIMIL
         pairs = [(a, b) for a in range(n) for b in range(a + 1, n)]
 
     def compare(a: int, b: int) -> float | None:
-        return frame_similarity(cluster[a]["path"], cluster[a]["duration"],
-                                 cluster[b]["path"], cluster[b]["duration"], threshold=threshold)
+        fa, fb = cluster[a], cluster[b]
+        cached = _cached_pair_score(fa["path"], fa.get("size"), fa.get("mtime"),
+                                     fb["path"], fb.get("size"), fb.get("mtime"), threshold)
+        if cached is not None:
+            return cached
+        score = frame_similarity(fa["path"], fa["duration"], fb["path"], fb["duration"], threshold=threshold)
+        if score is not None:
+            _store_pair_score(fa["path"], fa.get("size"), fa.get("mtime"),
+                               fb["path"], fb.get("size"), fb.get("mtime"), threshold, score)
+        return score
 
     scores_list, yielded = _parallel_map(compare, pairs, _parallel_workers(), should_yield)
     scores: dict[tuple[int, int], float] = {}
@@ -691,7 +742,7 @@ def find_visual_duplicates(exclude: set[str] | None = None, threshold: float = V
     attempt instead of treating this one as a complete pass."""
     busy = busy_paths()
     exclude = exclude or set()
-    rows = [r for r in db.q("SELECT path, duration, phash FROM files")
+    rows = [r for r in db.q("SELECT path, duration, phash, size, mtime FROM files")
             if r["path"] not in busy and r["path"] not in exclude and r["duration"]
             and not under_excluded_dir(r["path"], excluded_dirs)]
     rows.sort(key=lambda r: r["duration"])
@@ -790,6 +841,14 @@ def run_dedup_scan(settings: dict | None = None, force: bool = False,
         else:
             db.ex("DELETE FROM dup_members")
             db.ex("DELETE FROM dup_groups")
+            # Garbage-collect dup_pair_scores rows for files that no longer exist (deleted, moved,
+            # renamed) - harmless to leave around (a stale row just never matches on lookup, since
+            # it's keyed on the file's own size/mtime too), but otherwise accumulates forever. Only
+            # worth doing here, at the start of a fresh scan - a resume is meant to be cheap, and
+            # the library's file list won't have meaningfully changed since the attempt it's
+            # resuming.
+            db.ex("DELETE FROM dup_pair_scores WHERE path_a NOT IN (SELECT path FROM files) "
+                  "OR path_b NOT IN (SELECT path FROM files)")
             db.set_state("dedup_scan_resume_since", time.time())
 
         def report(stage: str, checked: int, total: int) -> None:
