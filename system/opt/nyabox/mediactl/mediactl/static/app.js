@@ -234,6 +234,7 @@ views.logs = () => {
       <select id="logsvc" style="width:auto">
         <option value="web">Dashboard</option>
         <option value="worker">Encoder</option>
+        <option value="hashcat">Hashcat</option>
         <option value="jellyfin">Jellyfin</option>
         <option value="qbittorrent">qBittorrent</option>
       </select>

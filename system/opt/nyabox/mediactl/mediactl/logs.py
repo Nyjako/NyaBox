@@ -14,7 +14,7 @@ JELLYFIN_LOG_DIR = Path(os.environ.get("NYABOX_JELLYFIN_LOG_DIR", "/srv/nyabox/j
 QBIT_LOG = Path(os.environ.get("NYABOX_QBIT_LOG", "/srv/nyabox/qbittorrent/qBittorrent/logs/qbittorrent.log"))
 
 TAIL_BYTES = 64 * 1024  # how much of the file to show on first load (offset=0)
-SERVICES = ("web", "worker", "jellyfin", "qbittorrent")
+SERVICES = ("web", "worker", "hashcat", "jellyfin", "qbittorrent")
 
 
 def _latest_jellyfin_log() -> Path | None:
@@ -27,6 +27,8 @@ def log_path(service: str) -> Path | None:
         return MEDIACTL_DIR / "web.log"
     if service == "worker":
         return MEDIACTL_DIR / "worker.log"
+    if service == "hashcat":
+        return MEDIACTL_DIR / "hashcat.log"
     if service == "jellyfin":
         return _latest_jellyfin_log()
     if service == "qbittorrent":

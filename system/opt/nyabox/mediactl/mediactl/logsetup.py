@@ -25,3 +25,20 @@ def configure() -> None:
                                                          backupCount=BACKUP_COUNT)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s",
                          handlers=[logging.StreamHandler(), file_handler])
+
+    # hashcat gets its own log file instead of landing in worker.log (the encode queue's log,
+    # named "Encoder" on the dashboard) - the two have nothing to do with each other, and a
+    # cracking job's chatter would otherwise bury encode activity and vice versa. propagate=False
+    # keeps it out of worker.log's handlers above; its own handlers (added once, since
+    # configure() can run more than once e.g. under a reloader) cover both the file the
+    # dashboard's log viewer tails (see logs.py) and stdout (docker logs).
+    formatter = logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+    hashcat_file = logging.handlers.RotatingFileHandler(DATA_DIR / "hashcat.log", maxBytes=MAX_BYTES,
+                                                         backupCount=BACKUP_COUNT)
+    hashcat_file.setFormatter(formatter)
+    hashcat_stream = logging.StreamHandler()
+    hashcat_stream.setFormatter(formatter)
+    for name in ("mediactl.hashcat", "mediactl.remote_hashcat"):
+        logger = logging.getLogger(name)
+        logger.handlers = [hashcat_file, hashcat_stream]
+        logger.propagate = False

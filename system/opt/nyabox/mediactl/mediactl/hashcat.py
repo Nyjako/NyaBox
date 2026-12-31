@@ -78,7 +78,13 @@ def list_devices() -> list[dict]:
     means an empty list, which the UI shows as "no devices found" and a `device_mode="gpu"` job
     will fail with hashcat's own error instead of silently running on the wrong hardware."""
     try:
-        out = subprocess.run([HASHCAT, "-I"], capture_output=True, text=True, timeout=30)
+        # stdbuf -oL/-eL: hashcat's stdout is fully (block) buffered whenever it isn't a tty, so
+        # if it crashes mid-run - as it does on at least one box, SIGSEGV while probing the
+        # OpenCL backend - whatever it had printed since the last flush is lost with it, and the
+        # log below ends up with just the startup banner. Forcing line buffering means every line
+        # it prints survives even if the next one never comes.
+        out = subprocess.run(["stdbuf", "-oL", "-eL", HASHCAT, "-I"],
+                              capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
         log.warning("hashcat -I failed: %s", e)
         return []
@@ -104,7 +110,13 @@ def list_devices() -> list[dict]:
         # hashcat ran (no exception above) but found nothing to parse - log what it actually
         # said, since otherwise "no devices" and "hashcat is broken/can't see the GPU" look
         # identical from the dashboard's /api/hashcat/devices response.
-        log.warning("hashcat -I found no devices (exit %s): %s", out.returncode,
+        reason = f"exit {out.returncode}"
+        if out.returncode < 0:
+            try:
+                reason = f"killed by {signal.Signals(-out.returncode).name}"
+            except ValueError:
+                pass
+        log.warning("hashcat -I found no devices (%s): %s", reason,
                     " | ".join((out.stdout + out.stderr).strip().splitlines()) or "<empty output>")
     return devices
 
