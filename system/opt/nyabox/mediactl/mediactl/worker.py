@@ -92,6 +92,16 @@ def _heartbeat_loop() -> None:
         time.sleep(15)
 
 
+def _detect_devices() -> None:
+    """hashcat -I can only see the GPU from in here - /dev/dri is passed through to the worker
+    container, not to web (see stack.sh's gpu.yaml) - so web.py's /api/hashcat/devices reads this
+    back from the "worker" state instead of running hashcat -I itself. Detected once at startup
+    since the hardware doesn't change while the worker is running."""
+    cur = db.get_state("worker", {}) or {}
+    cur["devices"] = hashcat.list_devices()
+    db.set_state("worker", cur)
+
+
 def _hashcat_blocked_reason(settings: dict) -> str | None:
     """None means a queued hashcat job may start, or an already-running one may keep going at
     normal priority, right now. "pause" is the only thing that can block/suspend a job outright -
@@ -176,6 +186,7 @@ def _hashcat_loop() -> None:
 def main() -> None:
     logsetup.configure()
     signal.signal(signal.SIGTERM, _on_term)
+    _detect_devices()
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
     threading.Thread(target=_hashcat_loop, daemon=True).start()
 

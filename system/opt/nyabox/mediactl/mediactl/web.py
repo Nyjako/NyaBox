@@ -568,7 +568,11 @@ def dismiss_job(jid: int):
 # ------------------------------------------------------------------ hashcat
 @app.get("/api/hashcat/devices", dependencies=[Depends(auth)])
 def hashcat_devices():
-    devices = hashcat.list_devices()
+    # `hashcat -I` has to run in the worker container, not here - /dev/dri (so OpenCL can see the
+    # GPU) is only passed through to worker (see stack.sh's gpu.yaml), never to web. The worker
+    # detects its own devices and stores them in the "worker" state (see worker.py), same as its
+    # heartbeat; this just reads that back.
+    devices = db.get_state("worker", {}).get("devices") or []
     return {"devices": devices, "has_gpu": any(d["type"] == "GPU" for d in devices)}
 
 
